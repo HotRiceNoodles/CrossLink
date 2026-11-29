@@ -656,7 +656,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		FallbackCount:       result.FallbackCount,
 		RetryCount:          totalRetries,
 		ReasoningTokens:     extractReasoningTokens(resp.Usage.CompletionTokensDetails),
-		CacheReadTokens:     extractCacheReadTokens(resp.Usage.PromptTokensDetails),
+		CacheReadTokens:     domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens),
 		CacheCreationTokens: resp.Usage.CacheCreationTokens,
 		SessionID:           sessionID,
 		TemplateID:          templateID,
@@ -841,7 +841,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Status(http.StatusOK)
 
 	var inputTokens, outputTokens int
-	var reasoningTokens, cacheReadTokens int
+	var reasoningTokens, cacheReadTokens, cacheCreationTokens int
 	var outputEstimate int
 	var modelRespBuf strings.Builder
 	var streamToolNames []string // tool names seen in streamed tool_calls deltas (toolset profiling)
@@ -950,9 +950,10 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				if chunk.Chunk.Usage.CompletionTokensDetails != nil {
 					reasoningTokens = chunk.Chunk.Usage.CompletionTokensDetails.ReasoningTokens
 				}
-				if chunk.Chunk.Usage.PromptTokensDetails != nil {
-					cacheReadTokens = chunk.Chunk.Usage.PromptTokensDetails.CachedTokens
-				}
+				cacheReadTokens = domain.CacheReadTokensOf(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens)
+				// 断点 B 修复:reverse_stream 翻译器设置了 CacheCreationTokens,
+				// 流式此前只读 read 不读 creation。
+				cacheCreationTokens = chunk.Chunk.Usage.CacheCreationTokens
 			}
 			if len(chunk.Chunk.Choices) > 0 {
 				content := chunk.Chunk.Choices[0].Delta.Content
@@ -1025,9 +1026,10 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				if chunk.Chunk.Usage.CompletionTokensDetails != nil {
 					reasoningTokens = chunk.Chunk.Usage.CompletionTokensDetails.ReasoningTokens
 				}
-				if chunk.Chunk.Usage.PromptTokensDetails != nil {
-					cacheReadTokens = chunk.Chunk.Usage.PromptTokensDetails.CachedTokens
-				}
+				cacheReadTokens = domain.CacheReadTokensOf(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens)
+				// 断点 B 修复:reverse_stream 翻译器设置了 CacheCreationTokens,
+				// 流式此前只读 read 不读 creation。
+				cacheCreationTokens = chunk.Chunk.Usage.CacheCreationTokens
 			}
 			if len(chunk.Chunk.Choices) > 0 {
 				content := chunk.Chunk.Choices[0].Delta.Content
@@ -1100,14 +1102,15 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		LatencyMs:      latency,
 		FirstTokenMs:   firstTokenMsValue(start, firstTokenAt),
 		// M0: strips audit rides the attempts timeline even on success.
-		Attempts:        attemptsJSON(result.Attempts),
-		FallbackCount:   result.FallbackCount,
-		RetryCount:      totalRetries,
-		ReasoningTokens: reasoningTokens,
-		CacheReadTokens: cacheReadTokens,
-		SessionID:       sessionID,
-		TemplateID:      templateID,
-		PriceMultiplier: priceMult,
+		Attempts:            attemptsJSON(result.Attempts),
+		FallbackCount:       result.FallbackCount,
+		RetryCount:          totalRetries,
+		ReasoningTokens:     reasoningTokens,
+		CacheReadTokens:     cacheReadTokens,
+		CacheCreationTokens: cacheCreationTokens,
+		SessionID:           sessionID,
+		TemplateID:          templateID,
+		PriceMultiplier:     priceMult,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if h.latencySvc != nil {
@@ -1174,13 +1177,6 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 func extractReasoningTokens(d *domain.CompletionTokensDetails) int {
 	if d != nil {
 		return d.ReasoningTokens
-	}
-	return 0
-}
-
-func extractCacheReadTokens(d *domain.PromptTokensDetails) int {
-	if d != nil {
-		return d.CachedTokens
 	}
 	return 0
 }

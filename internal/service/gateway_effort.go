@@ -84,10 +84,22 @@ func routeProviderName(r *router.RouteResult) string {
 // the actual upstream combination — checklist "首发范围收敛") AND adapter
 // family capability (anthropic: registered version caps; openai_compatible:
 // reasoning_effort translation; everything else conservatively incompatible).
+// openaiWireAdapters are the adapter families that speak the OpenAI chat
+// wire natively — an openai-NATIVE effort carry (reasoning_effort envelope-
+// ized at admission) is a native param for them and must not gate, or the
+// reverse mapping would regress pre-existing azure/ollama traffic (community
+// test caught the miss 2026-11-28: the exemption first covered only
+// openai_compatible).
+var openaiWireAdapters = map[string]bool{
+	"openai_compatible": true,
+	"azure_openai":      true,
+	"ollama":            true,
+}
+
 func effortSkipReason(r *router.RouteResult, openaiNative bool) string {
 	row := r.ProviderRow
-	if row != nil && openaiNative && row.AdapterType == "openai_compatible" {
-		// Reverse mapping: openai-native effort on its native protocol — no
+	if row != nil && openaiNative && openaiWireAdapters[row.AdapterType] {
+		// Reverse mapping: openai-native effort on its native wire — no
 		// cross-protocol act, no gate (pre-existing traffic).
 		return ""
 	}

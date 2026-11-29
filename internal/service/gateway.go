@@ -215,7 +215,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		FallbackCount:       result.FallbackCount,
 		RetryCount:          totalRetries,
 		ReasoningTokens:     extractReasoningTokens(openaiResp.Usage.CompletionTokensDetails),
-		CacheReadTokens:     extractCacheReadTokens(openaiResp.Usage.PromptTokensDetails),
+		CacheReadTokens:     domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
 		CacheCreationTokens: openaiResp.Usage.CacheCreationTokens,
 	}, nil
 }
@@ -482,13 +482,6 @@ func (e *RouteError) Unwrap() error {
 func extractReasoningTokens(d *domain.CompletionTokensDetails) int {
 	if d != nil {
 		return d.ReasoningTokens
-	}
-	return 0
-}
-
-func extractCacheReadTokens(d *domain.PromptTokensDetails) int {
-	if d != nil {
-		return d.CachedTokens
 	}
 	return 0
 }

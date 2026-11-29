@@ -585,10 +585,13 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		RetryCount:      result.RetryCount,
 		ReasoningTokens: result.ReasoningTokens,
 		CacheReadTokens: result.CacheReadTokens,
-		SessionID:       sessionID,
-		TemplateID:      templateID,
-		PriceMultiplier: priceMult,
-		PrecomputedCost: cost,
+		// 断点 A 修复(非流+流式):成本已按 1.25× 计(anthropicCacheAdjustedCost),
+		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
+		CacheCreationTokens: result.CacheCreationTokens,
+		SessionID:           sessionID,
+		TemplateID:          templateID,
+		PriceMultiplier:     priceMult,
+		PrecomputedCost:     cost,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1076,10 +1079,13 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		RetryCount:      result.RetryCount,
 		ReasoningTokens: result.ReasoningTokens,
 		CacheReadTokens: result.CacheReadTokens,
-		SessionID:       sessionID,
-		TemplateID:      templateID,
-		PriceMultiplier: priceMult,
-		PrecomputedCost: cost,
+		// 断点 A 修复(非流+流式):成本已按 1.25× 计(anthropicCacheAdjustedCost),
+		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
+		CacheCreationTokens: result.CacheCreationTokens,
+		SessionID:           sessionID,
+		TemplateID:          templateID,
+		PriceMultiplier:     priceMult,
+		PrecomputedCost:     cost,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
