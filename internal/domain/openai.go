@@ -236,6 +236,11 @@ type OpenAIUsage struct {
 	TotalTokens             int                      `json:"total_tokens"`
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	// PromptCacheHitTokens is the DeepSeek DIALECT field (usage top level,
+	// prompt_cache_hit_tokens) — same semantic as
+	// prompt_tokens_details.cached_tokens, normalized at the read sites via
+	// cacheReadTokensOf. Harmless zero elsewhere.
+	PromptCacheHitTokens int `json:"prompt_cache_hit_tokens,omitempty"`
 	// CacheCreationTokens carries Anthropic cache_creation_input_tokens through
 	// the internal pipeline (billing); never serialized to clients (json:"-").
 	CacheCreationTokens int `json:"-"`
@@ -251,6 +256,16 @@ type CompletionTokensDetails struct {
 
 type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens"`
+}
+
+// CacheReadTokensOf normalizes the upstream prompt-cache HIT tokens: the
+// standard prompt_tokens_details.cached_tokens wins; absent/zero falls back
+// to the DeepSeek dialect top-level prompt_cache_hit_tokens (断点 E).
+func CacheReadTokensOf(details *PromptTokensDetails, dialectHit int) int {
+	if details != nil && details.CachedTokens > 0 {
+		return details.CachedTokens
+	}
+	return dialectHit
 }
 
 // OpenAIChunk is a single SSE chunk from the streaming response.
@@ -308,6 +323,8 @@ type OpenAIChunkUsage struct {
 	TotalTokens             int                      `json:"total_tokens"`
 	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	// PromptCacheHitTokens: DeepSeek dialect (see OpenAIUsage).
+	PromptCacheHitTokens int `json:"prompt_cache_hit_tokens,omitempty"`
 	// CacheCreationTokens carries Anthropic cache_creation_input_tokens through
 	// the internal pipeline (billing); never serialized to clients (json:"-").
 	CacheCreationTokens int `json:"-"`

@@ -230,6 +230,8 @@ func ResponsesUsageFromOpenAI(u domain.OpenAIUsage) domain.ResponsesUsage {
 		InputTokens:  u.PromptTokens,
 		OutputTokens: u.CompletionTokens,
 		TotalTokens:  u.TotalTokens,
+		// 断点 D 修复(翻译半边):cache_creation 此前无域承载、无映射。
+		CacheCreationTokens: u.CacheCreationTokens,
 	}
 	if u.PromptTokensDetails != nil {
 		ru.InputTokensDetails = &domain.ResponsesInputTokensDetails{CachedTokens: u.PromptTokensDetails.CachedTokens}

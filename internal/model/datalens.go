@@ -8,21 +8,26 @@ import (
 
 // DataLensHourlyMetric is a row in the hourly pre-aggregation table.
 type DataLensHourlyMetric struct {
-	ID                    int64     `gorm:"primaryKey" json:"id"`
-	OrgID                 int64     `gorm:"not null;index:idx_dhm_org_hour" json:"org_id"`
-	AggLevel              string    `gorm:"size:16;not null" json:"agg_level"`
-	TeamID                *int64    `gorm:"index:idx_dhm_team_hour" json:"team_id"`
-	APIKeyID              *int64    `gorm:"index:idx_dhm_key_hour" json:"api_key_id"`
-	ProviderID            *int64    `gorm:"index:idx_dhm_provider_hour" json:"provider_id"`
-	ModelName             *string   `gorm:"size:128;index:idx_dhm_model_hour" json:"model_name"`
-	RouteType             *string   `gorm:"size:16" json:"route_type"`
-	StatusGroup           int       `gorm:"not null;default:200" json:"status_group"`
-	HourBucket            time.Time `gorm:"not null;index:idx_dhm_org_hour" json:"hour_bucket"`
-	RequestCount          int       `gorm:"not null;default:0" json:"request_count"`
-	InputTokens           int64     `gorm:"not null;default:0" json:"input_tokens"`
-	OutputTokens          int64     `gorm:"not null;default:0" json:"output_tokens"`
-	ReasoningTokens       int64     `gorm:"not null;default:0" json:"reasoning_tokens"`
-	CacheReadTokens       int64     `gorm:"not null;default:0" json:"cache_read_tokens"`
+	ID              int64     `gorm:"primaryKey" json:"id"`
+	OrgID           int64     `gorm:"not null;index:idx_dhm_org_hour" json:"org_id"`
+	AggLevel        string    `gorm:"size:16;not null" json:"agg_level"`
+	TeamID          *int64    `gorm:"index:idx_dhm_team_hour" json:"team_id"`
+	APIKeyID        *int64    `gorm:"index:idx_dhm_key_hour" json:"api_key_id"`
+	ProviderID      *int64    `gorm:"index:idx_dhm_provider_hour" json:"provider_id"`
+	ModelName       *string   `gorm:"size:128;index:idx_dhm_model_hour" json:"model_name"`
+	RouteType       *string   `gorm:"size:16" json:"route_type"`
+	StatusGroup     int       `gorm:"not null;default:200" json:"status_group"`
+	HourBucket      time.Time `gorm:"not null;index:idx_dhm_org_hour" json:"hour_bucket"`
+	RequestCount    int       `gorm:"not null;default:0" json:"request_count"`
+	InputTokens     int64     `gorm:"not null;default:0" json:"input_tokens"`
+	OutputTokens    int64     `gorm:"not null;default:0" json:"output_tokens"`
+	ReasoningTokens int64     `gorm:"not null;default:0" json:"reasoning_tokens"`
+	CacheReadTokens int64     `gorm:"not null;default:0" json:"cache_read_tokens"`
+	// Billing observability (方案批次二 + KV-cache P2): creation-side cache
+	// tokens, tier-flagged and tool-carrying request counts.
+	CacheCreationTokens   int64     `gorm:"not null;default:0" json:"cache_creation_tokens"`
+	TieredRequests        int       `gorm:"not null;default:0" json:"tiered_requests"`
+	ToolRequests          int       `gorm:"not null;default:0" json:"tool_requests"`
 	TotalCost             float64   `gorm:"type:decimal(20,8);not null;default:0" json:"total_cost"`
 	TotalLatencyMs        int64     `gorm:"not null;default:0" json:"total_latency_ms"`
 	MinLatencyMs          int       `gorm:"not null;default:0" json:"min_latency_ms"`
@@ -65,21 +70,26 @@ func (DataLensHourlyMetric) TableName() string { return "datalens_hourly_metrics
 
 // DataLensDailyMetric — same structure, day_bucket instead of hour_bucket.
 type DataLensDailyMetric struct {
-	ID                    int64     `gorm:"primaryKey" json:"id"`
-	OrgID                 int64     `gorm:"not null" json:"org_id"`
-	AggLevel              string    `gorm:"size:16;not null" json:"agg_level"`
-	TeamID                *int64    `json:"team_id"`
-	APIKeyID              *int64    `json:"api_key_id"`
-	ProviderID            *int64    `json:"provider_id"`
-	ModelName             *string   `gorm:"size:128" json:"model_name"`
-	RouteType             *string   `gorm:"size:16" json:"route_type"`
-	StatusGroup           int       `gorm:"not null;default:200" json:"status_group"`
-	DayBucket             time.Time `gorm:"not null;type:date" json:"day_bucket"`
-	RequestCount          int       `gorm:"not null;default:0" json:"request_count"`
-	InputTokens           int64     `gorm:"not null;default:0" json:"input_tokens"`
-	OutputTokens          int64     `gorm:"not null;default:0" json:"output_tokens"`
-	ReasoningTokens       int64     `gorm:"not null;default:0" json:"reasoning_tokens"`
-	CacheReadTokens       int64     `gorm:"not null;default:0" json:"cache_read_tokens"`
+	ID              int64     `gorm:"primaryKey" json:"id"`
+	OrgID           int64     `gorm:"not null" json:"org_id"`
+	AggLevel        string    `gorm:"size:16;not null" json:"agg_level"`
+	TeamID          *int64    `json:"team_id"`
+	APIKeyID        *int64    `json:"api_key_id"`
+	ProviderID      *int64    `json:"provider_id"`
+	ModelName       *string   `gorm:"size:128" json:"model_name"`
+	RouteType       *string   `gorm:"size:16" json:"route_type"`
+	StatusGroup     int       `gorm:"not null;default:200" json:"status_group"`
+	DayBucket       time.Time `gorm:"not null;type:date" json:"day_bucket"`
+	RequestCount    int       `gorm:"not null;default:0" json:"request_count"`
+	InputTokens     int64     `gorm:"not null;default:0" json:"input_tokens"`
+	OutputTokens    int64     `gorm:"not null;default:0" json:"output_tokens"`
+	ReasoningTokens int64     `gorm:"not null;default:0" json:"reasoning_tokens"`
+	CacheReadTokens int64     `gorm:"not null;default:0" json:"cache_read_tokens"`
+	// Billing observability (方案批次二 + KV-cache P2): creation-side cache
+	// tokens, tier-flagged and tool-carrying request counts.
+	CacheCreationTokens   int64     `gorm:"not null;default:0" json:"cache_creation_tokens"`
+	TieredRequests        int       `gorm:"not null;default:0" json:"tiered_requests"`
+	ToolRequests          int       `gorm:"not null;default:0" json:"tool_requests"`
 	TotalCost             float64   `gorm:"type:decimal(20,8);not null;default:0" json:"total_cost"`
 	TotalLatencyMs        int64     `gorm:"not null;default:0" json:"total_latency_ms"`
 	MinLatencyMs          int       `gorm:"not null;default:0" json:"min_latency_ms"`

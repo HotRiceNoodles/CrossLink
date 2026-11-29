@@ -21,6 +21,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -259,4 +260,54 @@ func assertAggregatorLifecycle(t *testing.T, db *gorm.DB, svc *DataLensAggregato
 	assert.Equal(t, int64(14), n, "rerun: 7 levels × 2 status groups, no duplicates")
 	db.Raw(`SELECT COUNT(*) FROM datalens_tool_daily_metrics`).Scan(&tools)
 	assert.Equal(t, int64(1), tools, "rerun: tool rollup not duplicated")
+}
+
+// 批次二 + KV-cache P2: billing-observability columns must flow through the
+// hourly aggregation AND the daily rollup — cache_creation_tokens (SUM),
+// tiered_requests / tool_requests (conditional counts from usage_logs).
+func TestAggregatorBillingObservationSQLite(t *testing.T) {
+	db := newAggSQLite(t)
+	org := int64(1)
+	key := int64(7)
+	y := time.Now().UTC().AddDate(0, 0, -1)
+	yesterday := time.Date(y.Year(), y.Month(), y.Day(), 14, 5, 0, 0, time.UTC)
+	tools := datatypes.JSON(`{"requested":["web_search"],"executed":["web_search_call"],"cost":{"tool_cost":10}}`)
+
+	usage := []model.UsageLog{
+		// Rich row: cache both sides, priority tier, tool-carrying.
+		{RequestID: "bo1", APIKeyID: &key, RouteType: "responses", ModelRequested: "gpt-x", ModelUsed: "gpt-x",
+			InputTokens: 100, OutputTokens: 10, Cost: 0.01, LatencyMs: 50, StatusCode: 200,
+			Currency: "CNY", OrgID: &org, CreatedAt: yesterday,
+			CacheReadTokens: 640, CacheCreationTokens: 96, ServiceTier: "priority", ToolsUsed: tools},
+		// Plain row: none of the observability fields set.
+		{RequestID: "bo2", APIKeyID: &key, RouteType: "chat", ModelRequested: "gpt-x", ModelUsed: "gpt-x",
+			InputTokens: 50, OutputTokens: 5, Cost: 0.01, LatencyMs: 40, StatusCode: 200,
+			Currency: "CNY", OrgID: &org, CreatedAt: yesterday.Add(time.Minute)},
+	}
+	for i := range usage {
+		require.NoError(t, db.Create(&usage[i]).Error, "usage %d", i)
+	}
+
+	d := dialect.NewSQLiteDialect(dialect.DBConfig{})
+	svc := NewDataLensAggregatorService(db, d, config.DataLensConfig{
+		Agg: config.DataLensAggConfig{BackfillDays: 1}, // yesterday: backfill covers the completed day
+	})
+	svc.backfill(context.Background())
+	require.NoError(t, svc.AggregateOnce(context.Background()))
+
+	for _, table := range []string{"datalens_hourly_metrics", "datalens_daily_metrics"} {
+		var cc int64
+		var tiered, toolReq int
+		bucket := "hour_bucket"
+		if table == "datalens_daily_metrics" {
+			bucket = "day_bucket"
+		}
+		row := db.Raw(fmt.Sprintf(
+			`SELECT COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(tiered_requests),0), COALESCE(SUM(tool_requests),0)
+			FROM %s WHERE agg_level='global' AND org_id=1 AND date(%s)=date(?)`, table, bucket), yesterday).Row()
+		require.NoError(t, row.Scan(&cc, &tiered, &toolReq))
+		assert.Equal(t, int64(96), cc, "%s cache_creation_tokens", table)
+		assert.Equal(t, 1, tiered, "%s tiered_requests (priority row only)", table)
+		assert.Equal(t, 1, toolReq, "%s tool_requests (tools_used row only)", table)
+	}
 }

@@ -102,9 +102,8 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 			if chunk.Usage.CompletionTokensDetails != nil {
 				t.reasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
 			}
-			if chunk.Usage.PromptTokensDetails != nil {
-				t.cacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
+			// 断点 E:方言归一(DeepSeek prompt_cache_hit_tokens fallback)。
+			t.cacheReadTokens = domain.CacheReadTokensOf(chunk.Usage.PromptTokensDetails, chunk.Usage.PromptCacheHitTokens)
 			t.cacheCreationTokens = chunk.Usage.CacheCreationTokens
 		}
 		return events
@@ -221,9 +220,8 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 			if chunk.Usage.CompletionTokensDetails != nil {
 				t.reasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
 			}
-			if chunk.Usage.PromptTokensDetails != nil {
-				t.cacheReadTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-			}
+			// 断点 E:方言归一(DeepSeek prompt_cache_hit_tokens fallback)。
+			t.cacheReadTokens = domain.CacheReadTokensOf(chunk.Usage.PromptTokensDetails, chunk.Usage.PromptCacheHitTokens)
 			t.cacheCreationTokens = chunk.Usage.CacheCreationTokens
 		}
 

@@ -236,6 +236,23 @@ func initMetricDefs() {
 			Label:  "Cache Read Tokens",
 			Format: "number",
 		},
+		// Billing observability (方案批次二 + KV-cache P2): creation-side cache
+		// tokens and the tier/tool-carrying request counts.
+		"cache_creation_tokens": {
+			Expr:   "SUM(cache_creation_tokens)",
+			Label:  "Cache Creation Tokens",
+			Format: "number",
+		},
+		"tiered_requests": {
+			Expr:   "SUM(tiered_requests)",
+			Label:  "Tiered Requests",
+			Format: "number",
+		},
+		"tool_requests": {
+			Expr:   "SUM(tool_requests)",
+			Label:  "Tool-Carrying Requests",
+			Format: "number",
+		},
 		"avg_latency": {
 			Expr:   "CASE WHEN SUM(latency_samples) > 0 THEN SUM(total_latency_ms) / SUM(latency_samples) ELSE 0 END",
 			Label:  "Avg Latency",

@@ -78,9 +78,15 @@ type ResponsesResponse struct {
 }
 
 type ResponsesUsage struct {
-	InputTokens         int                           `json:"input_tokens"`
-	OutputTokens        int                           `json:"output_tokens"`
-	TotalTokens         int                           `json:"total_tokens"`
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+	// CacheCreationTokens carries the Anthropic prompt-cache write count from
+	// the upstream chat usage (3B translated path) — internal observability
+	// only, never serialized to the client (the Responses wire format has no
+	// such field). Mirrors the domain.OpenAIUsage.CacheCreationTokens
+	// precedent (json:"-").
+	CacheCreationTokens int                           `json:"-"`
 	InputTokensDetails  *ResponsesInputTokensDetails  `json:"input_tokens_details,omitempty"`
 	OutputTokensDetails *ResponsesOutputTokensDetails `json:"output_tokens_details,omitempty"`
 }
