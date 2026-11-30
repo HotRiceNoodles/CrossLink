@@ -153,3 +153,47 @@ func TestLoginHandler_CaptchaDisabled_OldFlow(t *testing.T) {
 	w := callLogin(t, handler, map[string]any{"username": "alice", "password": "pass1234"})
 	assert.Equal(t, http.StatusOK, w.Code, "no captcha fields needed when disabled; body=%s", w.Body.String())
 }
+
+// A device remembered for one user is not remembered for another: with
+// ?username= the issue endpoint answers "trusted" only for the user the trust
+// cookie was issued to. Answering trusted for everyone on the IP left the login
+// demanding a captcha that the page — told the device was trusted — never
+// rendered, so a second account could not sign in from that browser.
+func TestCaptchaIssueHandler_TrustIsBoundToTheNamedUser(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	db := setupLoginTestDB(t)
+	alice := seedLoginUser(t, db, "alice", "pass-1234567")
+	bob := &model.User{Username: "bob", PasswordHash: "x", DisplayName: "bob", RoleID: alice.RoleID, Status: 1}
+	require.NoError(t, db.Create(bob).Error)
+	gate, _ := newTestGate(t)
+	cookieFor := func(userID int64) *http.Cookie {
+		return &http.Cookie{Name: captcha.TrustCookieName, Value: gate.IssueTrustCookie(userID, "192.0.2.10")}
+	}
+	issue := func(query string, cookie *http.Cookie) map[string]any {
+		t.Helper()
+		r := gin.New()
+		r.GET("/admin/api/auth/captcha/issue", CaptchaIssueHandler(gate, repository.NewUserRepo(db)))
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/captcha/issue"+query, nil)
+		req.RemoteAddr = "192.0.2.10:1234"
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		return body.Data
+	}
+
+	aliceCookie := cookieFor(alice.ID)
+	assert.Equal(t, true, issue("?username=alice", aliceCookie)["trusted"], "the device is trusted for its own user")
+	assert.NotEmpty(t, issue("?username=bob", aliceCookie)["captcha_id"], "another user still gets a challenge")
+	assert.NotEmpty(t, issue("?username=nobody", aliceCookie)["captcha_id"], "so does an unknown username — no account enumeration")
+	assert.Equal(t, true, issue("", aliceCookie)["trusted"], "without a username the cookie alone decides")
+	assert.NotEmpty(t, issue("?username=alice", nil)["captcha_id"], "no cookie, no trust")
+	assert.Empty(t, issue("?username=alice", cookieFor(alice.ID))["captcha_id"])
+}

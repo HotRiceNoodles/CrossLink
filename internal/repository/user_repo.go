@@ -6,6 +6,7 @@ import (
 
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrUserNotFound = errors.New("user not found")
@@ -44,8 +45,11 @@ func (r *UserRepo) Create(ctx context.Context, u *model.User) error {
 	return r.db.WithContext(ctx).Create(u).Error
 }
 
+// Update saves the user's own columns only. GetByID and GetByUsername preload
+// Role, and a plain Save copies the preloaded role's primary key back onto
+// role_id before writing, which drops a role change made by the caller.
 func (r *UserRepo) Update(ctx context.Context, u *model.User) error {
-	return r.db.WithContext(ctx).Save(u).Error
+	return r.db.WithContext(ctx).Omit(clause.Associations).Save(u).Error
 }
 
 // UpdateColumnsByID 定向列更新（个人中心自助资料：仅白名单列，

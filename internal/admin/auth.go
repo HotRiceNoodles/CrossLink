@@ -24,6 +24,7 @@ import (
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
@@ -117,6 +118,11 @@ type Claims struct {
 	TeamID      int64  `json:"team_id,omitempty"`
 	OrgID       int64  `json:"org_id,omitempty"`
 	OrgRole     string `json:"org_role,omitempty"`
+	// TokenVersion mirrors users.token_version at issue time; a token whose
+	// version no longer matches the user's row has been revoked (audit #15).
+	// Absent on tokens minted before the field existed — they read as 0, the
+	// column default, and stay valid until they expire.
+	TokenVersion int `json:"tv,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -142,14 +148,15 @@ func GenerateToken(user *model.User, roleName string, teamID int64, orgID int64,
 func generateTokenWithSessionID(user *model.User, roleName string, teamID int64, orgID int64, orgRole string, sessionID string, cfg config.AdminConfig, cp crypto.CryptoProvider) (string, error) {
 	expiry := time.Duration(cfg.TokenExpiry) * time.Hour
 	claims := Claims{
-		UserID:      user.ID,
-		Username:    user.Username,
-		DisplayName: user.DisplayName,
-		RoleID:      user.RoleID,
-		RoleName:    roleName,
-		TeamID:      teamID,
-		OrgID:       orgID,
-		OrgRole:     orgRole,
+		UserID:       user.ID,
+		Username:     user.Username,
+		DisplayName:  user.DisplayName,
+		RoleID:       user.RoleID,
+		RoleName:     roleName,
+		TeamID:       teamID,
+		OrgID:        orgID,
+		OrgRole:      orgRole,
+		TokenVersion: user.TokenVersion,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        sessionID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),
@@ -162,16 +169,38 @@ func generateTokenWithSessionID(user *model.User, roleName string, teamID int64,
 }
 
 func JWTAuthMiddleware(cfg config.AdminConfig, db *gorm.DB, cp crypto.CryptoProvider) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// Try cookie first, fall back to Authorization header
-		tokenStr, _ := c.Cookie("admin_token")
-		if tokenStr == "" {
-			tokenStr = c.GetHeader("Authorization")
-			if strings.HasPrefix(tokenStr, "Bearer ") {
-				tokenStr = strings.TrimPrefix(tokenStr, "Bearer ")
-			}
-		}
+	return JWTAuthMiddlewareWithRevocation(cfg, db, cp, nil)
+}
 
+// adminToken returns the admin credential a request presents: the admin_token
+// cookie first, then the Authorization header. A browser request made from the
+// logged-in page therefore authenticates as the cookie whatever bearer it
+// carries — logout resolves the session to revoke by the same rule.
+func adminToken(c *gin.Context) string {
+	if tokenStr, _ := c.Cookie("admin_token"); tokenStr != "" {
+		return tokenStr
+	}
+	auth := c.GetHeader("Authorization")
+	if strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimPrefix(auth, "Bearer ")
+	}
+	return auth
+}
+
+// JWTAuthMiddlewareWithRevocation is JWTAuthMiddleware plus server-side
+// session revocation (audit #15 — logout used to only clear the cookie, and
+// nothing on the server ever invalidated a token):
+//
+//   - users.token_version: bumping the row (password change, privilege loss,
+//     disablement) revokes every token issued to that user before the bump,
+//     including the copies the near-expiry auto-refresh keeps alive;
+//   - a Redis denylist keyed by session id (jti) for single-session logout.
+//     The auto-refresh reuses the jti, so a refreshed copy stays revoked.
+//
+// rdb == nil disables the denylist only; the version check always applies.
+func JWTAuthMiddlewareWithRevocation(cfg config.AdminConfig, db *gorm.DB, cp crypto.CryptoProvider, rdb *redis.Client) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tokenStr := adminToken(c)
 		if tokenStr == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing authorization header"})
 			return
@@ -191,21 +220,37 @@ func JWTAuthMiddleware(cfg config.AdminConfig, db *gorm.DB, cp crypto.CryptoProv
 			return
 		}
 
+		if rdb != nil {
+			// A token without a session id cannot be revoked individually.
+			// Every token minted today carries one, so with revocation enabled
+			// the pre-jti leftovers must re-login.
+			if claims.ID == "" {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session expired, please re-login"})
+				return
+			}
+			if sessionIsRevoked(c.Request.Context(), rdb, claims.ID) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session revoked"})
+				return
+			}
+		}
+
 		// Always resolve fresh role and status from DB
 		roleID := claims.RoleID
 		roleName := claims.RoleName
 		userStatus := int16(1)
 		forcePasswordChange := false
 		passwordHash := ""
+		tokenVersion := 0 // a failed lookup reads as version 0: non-zero-claim tokens then fail closed below
 		if db != nil {
 			var user model.User
-			err := db.WithContext(c.Request.Context()).Select("role_id", "status", "force_password_change", "password_hash").First(&user, claims.UserID).Error
+			err := db.WithContext(c.Request.Context()).Select("role_id", "status", "force_password_change", "password_hash", "token_version").First(&user, claims.UserID).Error
 			switch {
 			case err == nil:
 				roleID = user.RoleID
 				userStatus = user.Status
 				forcePasswordChange = user.ForcePasswordChange
 				passwordHash = user.PasswordHash
+				tokenVersion = user.TokenVersion
 				var role model.Role
 				// Audit item 2 (final boundary): the role NAME is authorization
 				// data — an unresolvable role (query error OR missing row) must
@@ -239,6 +284,13 @@ func JWTAuthMiddleware(cfg config.AdminConfig, db *gorm.DB, cp crypto.CryptoProv
 		// Reject disabled users immediately
 		if userStatus == 0 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "account disabled"})
+			return
+		}
+
+		// A token minted under an older token_version has been revoked — by a
+		// password change, a privilege loss, a disablement (audit #15).
+		if claims.TokenVersion != tokenVersion {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session revoked"})
 			return
 		}
 
@@ -344,7 +396,7 @@ func JWTAuthMiddleware(cfg config.AdminConfig, db *gorm.DB, cp crypto.CryptoProv
 		// are UPGRADED with a fresh jti at refresh — their credential
 		// rotates anyway, and from then on they enjoy the stable identity.
 		if claims.ExpiresAt != nil && time.Until(claims.ExpiresAt.Time) < 5*time.Minute {
-			u := &model.User{ID: claims.UserID, Username: claims.Username, RoleID: roleID}
+			u := &model.User{ID: claims.UserID, Username: claims.Username, RoleID: roleID, TokenVersion: claims.TokenVersion}
 			var newToken string
 			var err error
 			if claims.ID == "" {
@@ -362,8 +414,19 @@ func JWTAuthMiddleware(cfg config.AdminConfig, db *gorm.DB, cp crypto.CryptoProv
 	}
 }
 
-// dummyBcryptHash is used to normalize response timing when a username is not found.
-const dummyBcryptHash = "$2a$10$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+// dummyHash stands in for the stored hash when there is none to compare
+// against (an unknown username). It is generated at the working cost: a
+// cut-price stand-in made "no such user" answer measurably faster than
+// "wrong password" (audit #32).
+var dummyHash = func() []byte {
+	h, err := bcrypt.GenerateFromPassword([]byte("timing-equalizer"), bcryptCost)
+	if err != nil {
+		// Unreachable for a short password and a valid cost; keep a
+		// well-formed hash rather than none.
+		return []byte("$2a$12$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	}
+	return h
+}()
 
 func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, roleRepo *repository.RoleRepo, orgRepo *repository.OrgRepo, cfg config.AdminConfig, auditSvc *service.AuditService, cp crypto.CryptoProvider, gate *captcha.Gate, readiness *ReadinessChecker) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -404,8 +467,10 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 		}
 
 		if user == nil {
-			// Dummy bcrypt to normalize response timing
-			bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(input.Password))
+			// Unknown username: run the password verification a wrong
+			// password would run, against the stand-in hash, so the response
+			// time does not reveal which accounts exist.
+			verifyPassword(input.Password, string(dummyHash))
 			if auditSvc != nil {
 				auditSvc.Log(&model.AuditLog{
 					UserID:       0,
@@ -527,12 +592,25 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 	}
 }
 
+// verifyPassword reports whether password matches a stored hash. A failure
+// always costs two bcrypt comparisons at bcryptCost, whatever the row holds,
+// so a caller cannot tell from the timing which step failed.
 func verifyPassword(password, hash string) bool {
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err == nil {
+	legacy := isLegacyHash(hash)
+	// A legacy SHA-256 row is not a bcrypt hash; comparing against it
+	// returns at once. The stand-in keeps that step at full price.
+	stored := dummyHash
+	if !legacy {
+		stored = []byte(hash)
+	}
+	matched := bcrypt.CompareHashAndPassword(stored, []byte(password)) == nil
+	if matched && !legacy {
 		return true
 	}
-	// Fallback to legacy SHA-256 — always run bcrypt against dummy first to normalize timing
-	bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(password))
+	bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
+	if !legacy {
+		return false
+	}
 	h := sha256.Sum256([]byte(password))
 	return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(h[:])), []byte(hash)) == 1
 }
@@ -644,28 +722,21 @@ func GetPermissionsHandler(roleRepo *repository.RoleRepo, readiness *ReadinessCh
 	}
 }
 
-func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService) gin.HandlerFunc {
+func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService, rdb *redis.Client) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		uid, username := int64(0), ""
+		// Best-effort identity recovery: logout is public (pre-auth), so the
+		// acting user comes from the credential being discarded — the cookie a
+		// browser sends, or the bearer token of an API client, read the same way
+		// the auth middleware reads them. An already-invalid/expired credential
+		// still logs the event, just with an empty identity.
+		if tokenStr := adminToken(c); tokenStr != "" {
+			// Clearing the cookie is not enough — the token itself stays
+			// valid until it expires, so the session is denylisted too
+			// (audit #15).
+			uid, username = revokeSessionOfToken(c.Request.Context(), rdb, cfg, tokenStr)
+		}
 		if auditSvc != nil {
-			// Best-effort identity recovery: logout is public (pre-auth), so
-			// the acting user comes from the JWT cookie being cleared. An
-			// already-invalid/expired cookie still logs the event, just with
-			// an empty identity.
-			uid := int64(0)
-			username := ""
-			if tokenStr, _ := c.Cookie("admin_token"); tokenStr != "" {
-				claims := &Claims{}
-				if token, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-					switch t.Method.Alg() {
-					case "HS256", "HS384", "HS512", "HMACSM3":
-					default:
-						return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-					}
-					return []byte(cfg.JWTSecret), nil
-				}); err == nil && token.Valid {
-					uid, username = claims.UserID, claims.Username
-				}
-			}
 			auditSvc.Log(&model.AuditLog{
 				UserID:       uid,
 				Username:     username,
@@ -688,16 +759,32 @@ func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService) gin.H
 // Responses:
 //   - 404 captcha_disabled      — gate off
 //   - 200 {"data":{"trusted":true}} — device already trusted (valid trust
-//     cookie); client should NOT render the slider
+//
+// cookie); client should NOT render the slider
 //   - 200 {"data":<Challenge>}     — challenge issued; client renders slider
-func CaptchaIssueHandler(gate *captcha.Gate) gin.HandlerFunc {
+//
+// A trust cookie is bound to one user. When the request names who is about to
+// sign in (?username=), "trusted" means trusted FOR THAT USER: a device
+// remembered for user A is handed a real challenge for user B. Answering
+// trusted for B as well left the login demanding a captcha the page, told the
+// device was trusted, never rendered. Without a username the cookie alone
+// decides, as before. The answer is the same for an unknown username and for
+// another user's, so nothing here enumerates accounts.
+func CaptchaIssueHandler(gate *captcha.Gate, userRepo *repository.UserRepo) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if gate == nil || !gate.Enabled() {
 			errorResp(c, http.StatusNotFound, "captcha_disabled", "captcha disabled")
 			return
 		}
 		trustCookie, _ := c.Cookie(captcha.TrustCookieName)
-		if gate.HasValidTrust(trustCookie, c.ClientIP()) {
+		username := strings.TrimSpace(c.Query("username"))
+		trusted := false
+		if username == "" || userRepo == nil {
+			trusted = gate.HasValidTrust(trustCookie, c.ClientIP())
+		} else if user, err := userRepo.GetByUsername(c.Request.Context(), username); err == nil {
+			trusted = gate.WaivedByTrust(trustCookie, user.ID, c.ClientIP())
+		}
+		if trusted {
 			c.JSON(http.StatusOK, gin.H{"data": gin.H{"trusted": true}})
 			return
 		}
@@ -710,9 +797,16 @@ func CaptchaIssueHandler(gate *captcha.Gate) gin.HandlerFunc {
 	}
 }
 
+// ChangeForcedPasswordHandler lets a signed-in user replace their own
+// password (first-login forced change, or a voluntary change). The CURRENT
+// password is required: holding a session proves nothing about knowing the
+// password, and without this check a stolen or forged JWT was enough to set
+// an attacker-known password and keep the account (audit #24). Same rule as
+// the guard binary's handler and the system password change.
 func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *repository.RoleRepo, orgRepo *repository.OrgRepo, teamRepo *repository.TeamRepo, cfg config.AdminConfig, auditSvc *service.AuditService, cp crypto.CryptoProvider) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var input struct {
+			CurrentPassword string `json:"current_password" binding:"required"`
 			NewPassword     string `json:"new_password" binding:"required"`
 			ConfirmPassword string `json:"confirm_password" binding:"required"`
 		}
@@ -749,6 +843,14 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 			return
 		}
 
+		if !verifyPassword(input.CurrentPassword, user.PasswordHash) {
+			if auditSvc != nil {
+				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", fmt.Sprintf("%d", user.ID), user.Username, service.AuditDetail(map[string]any{"reason": "wrong_current_password"}))
+			}
+			errorResp(c, http.StatusForbidden, ErrIncorrectOldPassword, "current password is incorrect")
+			return
+		}
+
 		hash, err := bcrypt.GenerateFromPassword([]byte(input.NewPassword), bcryptCost)
 		if err != nil {
 			if auditSvc != nil {
@@ -760,6 +862,10 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 
 		user.PasswordHash = string(hash)
 		user.ForcePasswordChange = false
+		// A password change ends every other session of this user: the stored
+		// version moves on, so tokens issued before it stop validating
+		// (audit #15 / #24). The token minted below carries the new version.
+		user.TokenVersion++
 		if err := userRepo.Update(c.Request.Context(), user); err != nil {
 			if auditSvc != nil {
 				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", fmt.Sprintf("%d", user.ID), user.Username, service.AuditDetail(map[string]any{"reason": "update_failed", "error": err.Error()}))
