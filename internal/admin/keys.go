@@ -472,6 +472,7 @@ func (h *KeyHandler) Import(c *gin.Context) {
 		Items:       input.Keys,
 		CreatedByID: GetUserID(c),
 		OrgID:       GetOrgID(c),
+		TeamID:      GetTeamID(c),
 	})
 
 	created := 0

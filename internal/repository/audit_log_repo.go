@@ -91,14 +91,18 @@ func (f *AuditFilter) apply(query *gorm.DB, dia dialect.Dialect) *gorm.DB {
 				dia.ILike("action", "?")+" OR "+dia.ILike("resource_id", "?")+" OR id = ?",
 			like, like, like, like, idOrMinusOne)
 	}
+	// start_date / end_date are calendar dates in the statistics timezone
+	// (midnight to midnight). Audit rows are stored in UTC, and SQLite
+	// compares them as text, so the bound goes in as UTC too: the same
+	// instant everywhere, and the same clock as the rows on SQLite.
 	if f.StartDate != "" {
-		if t, err := time.Parse("2006-01-02", f.StartDate); err == nil {
-			query = query.Where("created_at >= ?", t)
+		if t, err := time.ParseInLocation("2006-01-02", f.StartDate, statsLocation()); err == nil {
+			query = query.Where("created_at >= ?", t.UTC())
 		}
 	}
 	if f.EndDate != "" {
-		if t, err := time.Parse("2006-01-02", f.EndDate); err == nil {
-			query = query.Where("created_at < ?", t.AddDate(0, 0, 1))
+		if t, err := time.ParseInLocation("2006-01-02", f.EndDate, statsLocation()); err == nil {
+			query = query.Where("created_at < ?", t.AddDate(0, 0, 1).UTC())
 		}
 	}
 	return query

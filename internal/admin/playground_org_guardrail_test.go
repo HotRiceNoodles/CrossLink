@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,7 +71,7 @@ func TestPlaygroundOrganizationResponseRules(t *testing.T) {
 				case "stream":
 					h.StreamChat(c)
 				case "responses-native":
-					pgCopySSEGuarded(c, strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"138\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"00138000后文\"}\n\ndata: [DONE]\n\n"), gs, "test-model")
+					pgCopySSEGuarded(c, io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"138\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"00138000后文\"}\n\ndata: [DONE]\n\n")), gs, "test-model")
 				default:
 					h.Responses(c)
 				}

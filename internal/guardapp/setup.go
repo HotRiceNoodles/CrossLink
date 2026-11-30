@@ -211,12 +211,12 @@ func Run(migrateOnly bool, configDir string) error {
 	}
 	// 流式分片缓冲：空闲终检走 SubmitAsync（fire-and-forget，与镜像终检
 	// 同语义）；治理参数与配对窗口共用 trace_store 配置段。
-	a.Streams = NewStreamStore(time.Duration(cfg.Guard.TraceStore.TTLMinutes)*time.Minute, cfg.Guard.TraceStore.MaxEntries,
+	a.Streams = NewStreamStore(time.Duration(cfg.Guard.TraceStore.TTLMinutes)*time.Minute, cfg.Guard.TraceStore.MaxEntries, cfg.Guard.TraceStore.MaxTraceBytes,
 		func(req *DetectRequest) { a.Pipeline.SubmitAsync(req) })
 	a.Guardrail.RefreshSettings(context.Background())
 
-	// 可观测面：/metrics（与网关同款认证——gateway.auth_key 为空=放行，
-	// 与网关默认部署姿态一致；生产应配置）+ 检测池深度 gauge + 每日留存
+	// 可观测面：/metrics（与网关同款认证——gateway.auth_key 为空=一律拒绝，
+	// fail-closed；需要采集时必须配置）+ 检测池深度 gauge + 每日留存
 	// 清理（retention_days<=0 关闭）。清理随进程退出取消，不进优雅停机
 	// 预算（无在途状态，下一轮补删）。
 	registerQueueDepthGauge(detectorPool)
@@ -323,7 +323,7 @@ func (a *App) newRouter() *gin.Engine {
 	})
 	// /metrics：prometheus 默认注册表（guard 指标 + worker 池指标 + Go 运行
 	// 时）。认证复用网关 GatewayMetricsAuth（gateway.auth_key，Bearer 或
-	// x-api-key；为空=放行——内网部署默认姿态，公网暴露必须配置）。
+	// x-api-key；为空=一律拒绝，fail-closed——需要采集时必须配置）。
 	r.GET("/metrics", middleware.GatewayMetricsAuth(a.Cfg.Gateway.AuthKey), gin.WrapH(promhttp.Handler()))
 	a.registerIngestRoutes(r)
 	a.registerMirrorRoutes(r)

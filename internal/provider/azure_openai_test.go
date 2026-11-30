@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/crosslink/internal/debug/upstream"
 	"github.com/crosslink/internal/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,6 +56,42 @@ func TestAzureOpenAI_MissingDeployment(t *testing.T) {
 	_, err := NewAzureOpenAIProvider("azure", "https://example.com", "key", nil, 10*time.Second)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "deployment_name is required")
+}
+
+// Audit #2 regression: Azure sends its key in the `api-key` header, which does
+// NOT canonicalize to the redacted `X-Api-Key`. With debug capture on, the
+// upstream key used to land verbatim in the debug buffer and, from there, in
+// the admin debug API. The credential must reach the upstream — never the
+// capture.
+func TestAzureOpenAI_ApiKeyNotCapturedByDebugTransport(t *testing.T) {
+	t.Parallel()
+
+	upstreamKey := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamKey <- r.Header.Get("Api-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","model":"dep","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`))
+	}))
+	defer server.Close()
+
+	extraConfig, _ := json.Marshal(map[string]string{"deployment_name": "dep"})
+	p, err := NewAzureOpenAIProvider("azure", server.URL, "", extraConfig, 10*time.Second)
+	require.NoError(t, err)
+
+	collector := &upstream.UpstreamCollector{}
+	ctx := upstream.WithUpstreamCollector(context.Background(), collector)
+	_, err = p.Embeddings(ctx, &domain.EmbeddingsRequest{Model: "dep", Input: "hi"}, "azure-secret-key")
+	require.NoError(t, err)
+
+	// The upstream did receive the credential under exactly that header name …
+	assert.Equal(t, "azure-secret-key", <-upstreamKey)
+	// … but the captured request headers must not carry it.
+	calls := collector.Calls()
+	require.Len(t, calls, 1)
+	for name, values := range calls[0].ReqHeaders {
+		assert.NotEqual(t, "Api-Key", name)
+		assert.NotContains(t, values, "azure-secret-key")
+	}
 }
 
 func TestAzureOpenAI_StreamChat_Success(t *testing.T) {

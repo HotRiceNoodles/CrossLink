@@ -25,6 +25,10 @@ func (f patKeyListerFunc) List(ctx context.Context, orgID int64) ([]model.APIKey
 	return f(ctx, orgID)
 }
 
+func (f patKeyListerFunc) ListByTeam(ctx context.Context, teamID int64) ([]model.APIKey, error) {
+	return nil, nil
+}
+
 type patUsageSummerFunc func(ctx context.Context, keyIDs []int64) (map[int64]UsageAgg, error)
 
 func (f patUsageSummerFunc) TodayByKey(ctx context.Context, keyIDs []int64) (map[int64]UsageAgg, error) {

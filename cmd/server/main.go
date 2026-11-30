@@ -209,7 +209,7 @@ func main() {
 			if ext.Deps.KeySvc != nil {
 				mcpKeyValidator = ext.Deps.KeySvc
 			}
-			mcpGroup.Use(mcp.MCPAuth(cfg.Gateway.AuthKey, mcpKeyValidator, ext.KeyWindowPolicy))
+			mcpGroup.Use(mcp.MCPAuth(cfg.Gateway.AuthKey, mcpKeyValidator, ext.Deps.RDB, ext.IPPolicy, ext.KeyWindowPolicy, ext.Deps.OrgCache))
 			if cfg.MCP.RateLimitEnabled {
 				rpm := cfg.MCP.RateLimitDefaultRPM
 				if rpm <= 0 {

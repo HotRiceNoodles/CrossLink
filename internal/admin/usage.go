@@ -583,11 +583,27 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 		Joins("LEFT JOIN api_keys k ON k.id = u.api_key_id").
 		Where("u.created_at >= ?", time.Now().AddDate(0, 0, -days))
 
-	if keyIDStr != "" {
-		q = q.Where("u.api_key_id = ?", keyIDStr)
+	// Tenant scope — the same rule as every other usage query (see
+	// applyTeamScope / applyOrgScope), which this export used to skip: any
+	// member/viewer could export every team's rows (audit #12). The
+	// conditions must be qualified because the LEFT JOIN exposes api_keys'
+	// team_id / org_id columns too. Rows without an org (pre-attribution
+	// history) are therefore visible to the platform admin only.
+	if !IsAdmin(c) {
+		if tid := GetTeamID(c); tid > 0 {
+			q = q.Where("u.team_id = ?", tid)
+		} else {
+			q = q.Where("1 = 0")
+		}
 	}
 	if orgID := GetOrgID(c); orgID != 0 {
-		q = q.Where("u.org_id = ? OR u.org_id IS NULL", orgID)
+		q = q.Where("u.org_id = ?", orgID)
+	}
+
+	if keyIDStr != "" {
+		// No ownership lookup needed: usage rows of another team's key
+		// already fail the team condition above.
+		q = q.Where("u.api_key_id = ?", keyIDStr)
 	}
 
 	var rows []reconciliationRow

@@ -133,7 +133,7 @@ func (h *SsrfAllowlistHandler) Reauth(c *gin.Context) {
 		u, err := h.users.GetByID(context.Background(), uid)
 		if err != nil || u == nil {
 			// Dummy compare keeps timing uniform for unknown users.
-			return verifyPassword(password, dummyBcryptHash)
+			return verifyPassword(password, string(dummyHash))
 		}
 		return verifyPassword(password, u.PasswordHash)
 	}

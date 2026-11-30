@@ -25,10 +25,22 @@ var loginCheckAndIncrScript = redis.NewScript(`
 	return new_count
 `)
 
-// LoginRateLimit creates middleware that limits failed login attempts per IP.
+// LoginRateLimit creates middleware that limits login attempts per IP.
 // Uses an atomic Lua script to check-and-increment before the handler runs,
-// eliminating the TOCTOU race between GET and INCR. On success the key is deleted.
-func LoginRateLimit(rdb *redis.Client, maxAttempts int, window time.Duration) gin.HandlerFunc {
+// eliminating the TOCTOU race between GET and INCR. On success the key is
+// deleted.
+//
+// scope names the counter's key space (e.g. "login", "sso_login"). Every
+// route using this limiter must pass its own: they used to share one key per
+// IP, and because the limiter clears that key on any 200 response, a single
+// call to the public captcha-issue route — which answers 200 whenever the
+// captcha is enabled — reset the failed-login counter, so the per-IP login
+// limit never held and the captcha-issue limit never accumulated (audit #4).
+// Routes that must not reset on success use AdminRateLimit instead.
+func LoginRateLimit(rdb *redis.Client, maxAttempts int, window time.Duration, scope string) gin.HandlerFunc {
+	if scope == "" {
+		scope = "login"
+	}
 	return func(c *gin.Context) {
 		if rdb == nil || maxAttempts <= 0 {
 			c.Next()
@@ -36,7 +48,7 @@ func LoginRateLimit(rdb *redis.Client, maxAttempts int, window time.Duration) gi
 		}
 
 		ip := c.ClientIP()
-		key := "login_limit:" + ip
+		key := "login_limit:" + scope + ":" + ip
 		ctx := context.Background()
 
 		// Atomically check limit and increment. This reserves a slot before the handler.

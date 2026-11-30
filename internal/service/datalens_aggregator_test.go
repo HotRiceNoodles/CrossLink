@@ -208,7 +208,6 @@ func TestAggregatorHourlyContextColumns(t *testing.T) {
 			Cost:           0.01,
 			LatencyMs:      200,
 			StatusCode:     200,
-			Currency:       "CNY",
 			RouteType:      "weighted",
 			CreatedAt:      hourStart,
 		}
@@ -362,7 +361,6 @@ func TestQueryBasicMetrics(t *testing.T) {
 				AggLevel:       "by_model",
 				ModelName:      &name,
 				HourBucket:     bucket,
-				Currency:       "CNY",
 				RequestCount:   100 + i*10,
 				InputTokens:    int64(1000 + i*100),
 				OutputTokens:   int64(500 + i*50),

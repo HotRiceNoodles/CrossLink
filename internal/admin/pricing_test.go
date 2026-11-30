@@ -229,6 +229,70 @@ func TestUsage_ReconciliationExport_KeyFilter(t *testing.T) {
 	assert.NotContains(t, body, "m1", "key1's model should NOT appear")
 }
 
+// Audit #12: the reconciliation export was the only usage query without the
+// team scope — any member/viewer (usage:stats by default) exported every
+// team's key names, models, tokens, cost and profit, plus org-less history.
+func TestUsage_ReconciliationExport_ScopedToCaller(t *testing.T) {
+	t.Parallel()
+	db := setupUsagePricingDB(t)
+	org := int64(7)
+	teamA, teamB := int64(1), int64(2)
+	keyA, keyB, keyLegacy := int64(1), int64(2), int64(3)
+	for _, k := range []struct {
+		id   int64
+		name string
+		team *int64
+	}{
+		{keyA, "team-a-key", &teamA},
+		{keyB, "team-b-key", &teamB},
+		{keyLegacy, "legacy-key", nil},
+	} {
+		require.NoError(t, db.Create(&model.APIKey{
+			ID: k.id, Name: k.name, KeyPrefix: "cl-x", KeyHash: "h" + k.name, Status: 1, OrgID: &org, TeamID: k.team,
+		}).Error)
+	}
+	seed := func(modelUsed string, keyID int64, team, rowOrg *int64) {
+		require.NoError(t, db.Create(&model.UsageLog{
+			ModelUsed: modelUsed, Cost: 0.01, BillableCost: 0.02, APIKeyID: &keyID, TeamID: team, OrgID: rowOrg,
+		}).Error)
+	}
+	seed("model-a", keyA, &teamA, &org)
+	seed("model-b", keyB, &teamB, &org)
+	seed("model-legacy", keyLegacy, nil, &org) // no team
+	seed("model-noorg", keyA, &teamA, nil)     // pre-attribution history row
+
+	export := func(roleName string, teamID int64, withOrg bool, query string) string {
+		c, w := newTestContext(t, http.MethodGet, "/admin/api/usage/reconciliation/export?days=30"+query, nil)
+		setAdminContext(c, 1, 1, roleName)
+		c.Set("team_id", teamID)
+		if withOrg {
+			c.Set("org_id", org)
+		}
+		NewUsageHandler(db, "", nil).ReconciliationExport(c)
+		require.Equal(t, http.StatusOK, w.Code)
+		return w.Body.String()
+	}
+
+	// A team member sees their own team only.
+	member := export("member", teamA, true, "")
+	assert.Contains(t, member, "model-a")
+	assert.NotContains(t, member, "model-b", "another team's usage leaked")
+	assert.NotContains(t, member, "team-b-key", "another team's key name leaked")
+	assert.NotContains(t, member, "model-legacy", "a teamless row leaked")
+	assert.NotContains(t, member, "model-noorg", "an org-less history row leaked")
+	// Narrowing to another team's key yields nothing.
+	assert.NotContains(t, export("member", teamA, true, "&key_id=2"), "model-b")
+	// A non-admin without a team sees nothing.
+	assert.NotContains(t, export("viewer", 0, true, ""), "model-")
+	// The platform admin sees both teams; org-less history needs the platform
+	// scope (no org context).
+	inOrg := export("admin", 0, true, "")
+	assert.Contains(t, inOrg, "model-a")
+	assert.Contains(t, inOrg, "model-b")
+	assert.NotContains(t, inOrg, "model-noorg")
+	assert.Contains(t, export("admin", 0, false, ""), "model-noorg")
+}
+
 // --- helpers ---
 
 func setupUsagePricingDB(t *testing.T) *gorm.DB {

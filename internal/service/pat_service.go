@@ -38,6 +38,7 @@ type PatTokenRepo interface {
 	Create(ctx context.Context, t *model.PatToken) error
 	GetByID(ctx context.Context, id int64) (*model.PatToken, error)
 	Revoke(ctx context.Context, id int64) error
+	RevokeByUser(ctx context.Context, userID int64) error
 	TouchLastUsed(ctx context.Context, id int64) error
 }
 
@@ -143,8 +144,8 @@ func (s *PatService) TouchLastUsed(ctx context.Context, id int64) error {
 	return s.repo.TouchLastUsed(ctx, id)
 }
 
-// Revoke revokes a PAT owned by userID. Ownership is enforced; admin
-// overrides are the handler's concern.
+// Revoke revokes a PAT owned by userID. Ownership is enforced unless userID
+// is 0, which is the platform-admin override the handler decides on.
 func (s *PatService) Revoke(ctx context.Context, id, userID int64) error {
 	tok, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -153,8 +154,14 @@ func (s *PatService) Revoke(ctx context.Context, id, userID int64) error {
 		}
 		return err
 	}
-	if tok.UserID != userID {
+	if userID != 0 && tok.UserID != userID {
 		return ErrPatTokenNotFound
 	}
 	return s.repo.Revoke(ctx, id)
+}
+
+// RevokeAllForUser ends every active PAT of a user — for role loss,
+// disablement, deletion and password resets.
+func (s *PatService) RevokeAllForUser(ctx context.Context, userID int64) error {
+	return s.repo.RevokeByUser(ctx, userID)
 }

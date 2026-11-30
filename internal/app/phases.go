@@ -18,7 +18,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// buildAuth validates admin config and seeds admin user + permissions.
+// buildAuth validates the bootstrap credentials (admin and the gateway root
+// key) and seeds admin user + permissions.
 func buildAuth(db *gorm.DB, cfg *config.Config) {
 	admin.LoadAdminPassword(db, &cfg.Admin)
 	if cfg.Admin.IsDefaultJWTSecret() {
@@ -31,6 +32,10 @@ func buildAuth(db *gorm.DB, cfg *config.Config) {
 	}
 	if cfg.Admin.IsDefaultPassword() {
 		slog.Error("insecure default admin password detected: change admin.password in config or set CL_ADMIN_PASSWORD env var")
+		os.Exit(1)
+	}
+	if cfg.Gateway.IsDefaultAuthKey() {
+		slog.Error("insecure default gateway auth key detected: change gateway.auth_key in config or set CL_GATEWAY_AUTH_KEY env var (empty disables this credential)")
 		os.Exit(1)
 	}
 	ensureAdminUser(db, &cfg.Admin)

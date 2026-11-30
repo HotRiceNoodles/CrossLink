@@ -271,6 +271,21 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 	} else {
 		input.Provider.BaseURL = providerBaseURL
 	}
+	// The same (model_name, provider_model) twice in one submission would
+	// reach the unique index as one batch and come back as a 409 about the
+	// provider's name. Name the pair instead, before anything is written.
+	seenModels := make(map[[2]string]int, len(input.Models))
+	for i, m := range input.Models {
+		pair := [2]string{m.ModelName, m.ProviderModel}
+		if j, dup := seenModels[pair]; dup {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "onboarding:commit", "provider", "", input.Provider.Name, service.AuditDetail(map[string]any{"reason": "duplicate_model"}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, fmt.Sprintf("models[%d]: duplicates models[%d] (%s / %s)", i, j, m.ModelName, m.ProviderModel))
+			return
+		}
+		seenModels[pair] = i
+	}
 	for i, m := range input.Models {
 		if m.InputPrice < 0 || m.OutputPrice < 0 {
 			if h.auditSvc != nil {
@@ -486,7 +501,7 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 
 	// M0/M4: pre-persist validation — an invalid api_version or timeout must
 	// fail the wizard transaction, not leave a row the runtime refuses to load.
-	if err := provider.ValidateCommonExtraConfig(input.Provider.ExtraConfig); err != nil {
+	if err := provider.ValidateCommonExtraConfig(input.Provider.AdapterType, input.Provider.ExtraConfig); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "onboarding:commit", "provider", "", input.Provider.Name, service.AuditDetail(map[string]any{"reason": "provider_api_version_invalid", "error": err.Error()}))
 		}
@@ -656,7 +671,10 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 		return nil
 	})
 	if txErr != nil {
-		if isDuplicateNameErr(txErr) {
+		// Only the provider's own insert says anything about its name: a
+		// unique violation elsewhere in the transaction (a model, the key)
+		// must not offer to "reuse the provider" as if the name were taken.
+		if failedStep(txErr) == "create provider" && isDuplicateNameErr(txErr) {
 			if h.auditSvc != nil {
 				h.auditSvc.LogFailure(c, "onboarding:commit", "provider", "", p.Name, service.AuditDetail(map[string]any{"reason": "provider_exists"}))
 			}
@@ -844,10 +862,30 @@ func (h *OnboardingHandler) syncRegistry(p *model.Provider) error {
 	return nil
 }
 
+// wizardStepError is a failed write of the wizard's transaction, tagged with
+// the step it belonged to.
+type wizardStepError struct {
+	step string
+	err  error
+}
+
+func (e *wizardStepError) Error() string { return e.step + ": " + e.err.Error() }
+func (e *wizardStepError) Unwrap() error { return e.err }
+
+// failedStep names the wizard step err came from, or "" when it did not come
+// from a tagged write.
+func failedStep(err error) string {
+	var se *wizardStepError
+	if errors.As(err, &se) {
+		return se.step
+	}
+	return ""
+}
+
 // classifyCreateErr annotates a GORM create error with which step failed while
 // preserving the original for duplicate-name detection upstream.
 func classifyCreateErr(err error, step string) error {
-	return fmt.Errorf("%s: %w", step, err)
+	return &wizardStepError{step: step, err: err}
 }
 
 // isDuplicateNameErr reports whether err is a unique-constraint violation

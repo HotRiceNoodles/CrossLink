@@ -1,8 +1,10 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -56,13 +58,15 @@ func (h *Handler) guardrailActive() bool {
 	return h.guard != nil && h.guard.IsEnabled()
 }
 
-// checkToolCallParams inspects tools/call params (name + arguments) before the
-// call is forwarded. Params are canonicalized (decode + re-encode) first so
-// JSON-escaped payloads (\uXXXX) are checked in decoded form. It returns a
-// JSON-RPC error to return to the client when the call must not proceed, and
-// may rewrite req.Params in place for mask actions.
+// checkToolCallParams inspects the request params before anything is
+// forwarded: tools/call arguments by tool name, and the params of every
+// method enabled beyond the core tool protocol. Params are canonicalized
+// (decode + re-encode) first so JSON-escaped payloads (\uXXXX) are checked in
+// decoded form. It returns a JSON-RPC error to return to the client when the
+// call must not proceed, and may rewrite req.Params in place for mask actions.
 func (h *Handler) checkToolCallParams(c *gin.Context, req *JSONRPCRequest) *JSONRPCError {
-	if !h.guardrailActive() || req.Method != MethodToolsCall || len(req.Params) == 0 {
+	if !h.guardrailActive() || len(req.Params) == 0 ||
+		!(req.Method == MethodToolsCall || isExtendedMethod(req.Method)) {
 		return nil
 	}
 	apiKeyID, teamID, orgID := mcpIdentity(c)
@@ -121,8 +125,12 @@ func (h *Handler) checkToolCallResult(c *gin.Context, req *JSONRPCRequest, resp 
 	if !h.guardrailActive() || resp == nil || resp.Result == nil || resp.Error != nil {
 		return
 	}
-	// Only tools/call results carry tool content.
+	// tools/call results carry tool content; the other checked methods go
+	// through the generic string-leaf path.
 	if req.Method != MethodToolsCall {
+		if isLeafCheckedMethod(req.Method) {
+			h.checkLeafTextResult(c, req, resp)
+		}
 		return
 	}
 	raw, err := json.Marshal(resp.Result)
@@ -185,6 +193,225 @@ func (h *Handler) checkToolCallResult(c *gin.Context, req *JSONRPCRequest, resp 
 		resp.Result = nil
 		resp.Error = &JSONRPCError{Code: mcpGuardrailErrorCode, Message: "blocked by guardrail"}
 	}
+}
+
+// checkLeafTextResult applies the response guardrail to a result with no
+// fixed shape (isLeafCheckedMethod): a method enabled beyond the core tool
+// protocol (audit #8) — resources/read → contents[].text, prompts/get →
+// messages[].content.text — the tools/list answer (tool descriptions and
+// schemas, which reach the client's model as tool definitions) and the
+// initialize answer (the server's instructions). Every string leaf is
+// inspected as one text. A mask verdict is written back into the leaves it
+// covers; when that is not possible the content is refused rather than
+// forwarded unmasked.
+func (h *Handler) checkLeafTextResult(c *gin.Context, req *JSONRPCRequest, resp *JSONRPCResponse) {
+	raw, err := json.Marshal(resp.Result)
+	if err != nil {
+		return
+	}
+	if h.guard.StrictCoverage() && jsonHasBinaryBlob(raw) {
+		c.Set("guardrail_triggered", true)
+		c.Set("guardrail_rule", "guardrail_uncovered")
+		resp.Result = nil
+		resp.Error = &JSONRPCError{Code: mcpGuardrailErrorCode, Message: "result contains content types the guardrail cannot inspect under strict coverage policy"}
+		return
+	}
+	text, leaves := jsonLeaves(raw)
+	if text == "" {
+		return
+	}
+	apiKeyID, teamID, orgID := mcpIdentity(c)
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(h.guard.ResponseBudgetMs())*time.Millisecond)
+	defer cancel()
+	result, err := h.guard.Check(ctx, &guardrail.CheckRequest{
+		Content:   text,
+		Direction: guardrail.DirectionResponse,
+		APIKeyID:  apiKeyID,
+		TeamID:    teamID,
+		OrgID:     orgID,
+	})
+	if err != nil {
+		if h.guard.IsFailOpen() {
+			return
+		}
+		resp.Result = nil
+		resp.Error = &JSONRPCError{Code: mcpGuardrailErrorCode, Message: "guardrail unavailable"}
+		return
+	}
+	if result == nil {
+		return
+	}
+	if result.Action == "mask" && len(result.MaskedSpans) > 0 {
+		c.Set("guardrail_triggered", true)
+		c.Set("guardrail_rule", result.RuleName)
+		if masked, ok := maskLeaves(raw, leaves, text, result.MaskedSpans); ok {
+			resp.Result = masked
+			return
+		}
+		// Could not rewrite safely — refuse the content (controlled).
+		resp.Result = nil
+		resp.Error = &JSONRPCError{Code: mcpGuardrailErrorCode, Message: "blocked by guardrail (mask could not be applied safely)"}
+		return
+	}
+	if result.Blocked {
+		c.Set("guardrail_triggered", true)
+		c.Set("guardrail_rule", result.RuleName)
+		resp.Result = nil
+		resp.Error = &JSONRPCError{Code: mcpGuardrailErrorCode, Message: "blocked by guardrail"}
+	}
+}
+
+// jsonLeaf is one string leaf of a JSON document, placed in the text that
+// jsonLeaves builds for it. path is the object keys and array indices from
+// the root to the leaf.
+type jsonLeaf struct {
+	path  []any
+	start int
+	end   int
+}
+
+// jsonLeaves returns the string leaves of a JSON document in a deterministic
+// order (object keys sorted) and the text they spell out, one leaf per line.
+// Base64 blobs ("blob") are binary, not text, and are skipped. Numbers are
+// kept verbatim so a rewrite does not round them.
+func jsonLeaves(raw []byte) (text string, leaves []jsonLeaf) {
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&root) != nil {
+		return "", nil
+	}
+	var b strings.Builder
+	var walk func(node any, path []any)
+	walk = func(node any, path []any) {
+		switch x := node.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				if k != "blob" {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(x[k], appendPath(path, k))
+			}
+		case []any:
+			for i, item := range x {
+				walk(item, appendPath(path, i))
+			}
+		case string:
+			if x != "" {
+				leaves = append(leaves, jsonLeaf{path: path, start: b.Len(), end: b.Len() + len(x)})
+				b.WriteString(x)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	walk(root, nil)
+	return b.String(), leaves
+}
+
+// appendPath copies path before extending it: the stored leaves must not
+// share backing arrays with a walk that keeps going.
+func appendPath(path []any, step any) []any {
+	next := make([]any, len(path)+1)
+	copy(next, path)
+	next[len(path)] = step
+	return next
+}
+
+// maskLeaves applies spans to the leaves they touch and returns the rewritten
+// document. A span that crosses leaves has each overlapped part replaced in
+// its own leaf. It reports false when the document cannot be rewritten as
+// valid JSON.
+func maskLeaves(raw []byte, leaves []jsonLeaf, text string, spans []guardrail.Span) (json.RawMessage, bool) {
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&root) != nil {
+		return nil, false
+	}
+	changed := false
+	for _, leaf := range leaves {
+		masked := maskTextRange(text, spans, leaf.start, leaf.end)
+		if masked == nil {
+			continue
+		}
+		if !setLeaf(root, leaf.path, *masked) {
+			return nil, false
+		}
+		changed = true
+	}
+	if !changed {
+		return nil, false
+	}
+	out, err := json.Marshal(root)
+	if err != nil || !json.Valid(out) {
+		return nil, false
+	}
+	return out, true
+}
+
+// setLeaf replaces the string that path points at.
+func setLeaf(root any, path []any, value string) bool {
+	node := root
+	for i, step := range path {
+		switch n := node.(type) {
+		case map[string]any:
+			if i == len(path)-1 {
+				n[step.(string)] = value
+				return true
+			}
+			node = n[step.(string)]
+		case []any:
+			idx := step.(int)
+			if idx >= len(n) {
+				return false
+			}
+			if i == len(path)-1 {
+				n[idx] = value
+				return true
+			}
+			node = n[idx]
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// jsonHasBinaryBlob reports whether the document carries non-empty base64
+// content the text guardrail cannot inspect.
+func jsonHasBinaryBlob(raw []byte) bool {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if blob, ok := x["blob"].(string); ok && blob != "" {
+			return true
+		}
+		for _, item := range x {
+			if jsonHasBinaryBlob(mustJSON(item)) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if jsonHasBinaryBlob(mustJSON(item)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 // mcpResultText extracts the textual parts of a tools/call result body —

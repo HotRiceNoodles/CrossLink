@@ -34,7 +34,7 @@ func TestTemplateRegistry_GetLoadsFromDBAndCaches(t *testing.T) {
 	require.NoError(t, db.Create(tpl).Error)
 
 	// First Get: miss → loads from DB.
-	got, ok := reg.Get(ctx, "summarize")
+	got, ok := reg.Get(ctx, "summarize", PlatformScope)
 	require.True(t, ok)
 	assert.Equal(t, "summarize", got.Name)
 	assert.Equal(t, "Summarize the following.", got.SystemPrompt)
@@ -42,7 +42,7 @@ func TestTemplateRegistry_GetLoadsFromDBAndCaches(t *testing.T) {
 	// Mutate DB row; without invalidate, cached value is returned (proves caching).
 	db.Model(&model.PromptTemplate{}).Where("name = ?", "summarize").
 		Update("system_prompt", "CHANGED")
-	got2, ok := reg.Get(ctx, "summarize")
+	got2, ok := reg.Get(ctx, "summarize", PlatformScope)
 	require.True(t, ok)
 	assert.Equal(t, "Summarize the following.", got2.SystemPrompt, "should return cached value, not DB")
 }
@@ -56,19 +56,19 @@ func TestTemplateRegistry_InvalidateForcesReload(t *testing.T) {
 		Name: "translate", SystemPrompt: "original", TargetFormat: "auto", Status: 1,
 	}).Error)
 
-	reg.Get(ctx, "translate") // populate cache
+	reg.Get(ctx, "translate", PlatformScope) // populate cache
 	db.Model(&model.PromptTemplate{}).Where("name = ?", "translate").
 		Update("system_prompt", "updated")
 
 	reg.Invalidate("translate")
-	got, ok := reg.Get(ctx, "translate")
+	got, ok := reg.Get(ctx, "translate", PlatformScope)
 	require.True(t, ok)
 	assert.Equal(t, "updated", got.SystemPrompt, "invalidate must force DB reload")
 }
 
 func TestTemplateRegistry_GetMissingReturnsFalse(t *testing.T) {
 	reg := NewTemplateRegistry(setupTemplateRegistryDB(t))
-	_, ok := reg.Get(context.Background(), "nope")
+	_, ok := reg.Get(context.Background(), "nope", PlatformScope)
 	assert.False(t, ok)
 }
 
@@ -82,10 +82,10 @@ func TestTemplateRegistry_GetSkipsDisabledAndSoftDeleted(t *testing.T) {
 	require.NoError(t, db.Create(&model.PromptTemplate{
 		Name: "disabled", SystemPrompt: "x", TargetFormat: "auto", Status: 1,
 	}).Error)
-	reg.Get(ctx, "disabled") // populate cache while active
+	reg.Get(ctx, "disabled", PlatformScope) // populate cache while active
 	db.Model(&model.PromptTemplate{}).Where("name = ?", "disabled").Update("status", 0)
 	reg.Invalidate("disabled")
 
-	_, ok := reg.Get(ctx, "disabled")
+	_, ok := reg.Get(ctx, "disabled", PlatformScope)
 	assert.False(t, ok, "status=0 must not be returned")
 }

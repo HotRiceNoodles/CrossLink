@@ -448,14 +448,18 @@ type ImportKeyItem struct {
 	Name          string   `json:"name"`
 	Vendor        string   `json:"vendor"`   // optional provenance only (rotation checklist: which platform to revoke at); no runtime meaning
 	Protocol      string   `json:"protocol"` // optional route restriction: "openai" (/v1/chat/completions), "anthropic" (/v1/messages), "" = both
-	TeamID        int64    `json:"team_id"`
 	AllowedModels []string `json:"allowed_models"`
 }
 
+// ImportKeysInput carries the caller's identity. TeamID comes from the
+// session, exactly like Create — it used to be accepted per item from the
+// request body, so any holder of key:import could park a key in another
+// tenant's team and spend that team's budget and rate limits (audit #3).
 type ImportKeysInput struct {
 	Items       []ImportKeyItem
 	CreatedByID int64
 	OrgID       int64
+	TeamID      int64
 }
 
 // Per-item import result statuses.
@@ -614,7 +618,7 @@ func (s *KeyService) Import(ctx context.Context, input *ImportKeysInput) []Impor
 			RawKey:        item.Key,
 			Vendor:        item.Vendor,
 			CreatedByID:   input.CreatedByID,
-			TeamID:        item.TeamID,
+			TeamID:        input.TeamID,
 			OrgID:         input.OrgID,
 		})
 		if err != nil {

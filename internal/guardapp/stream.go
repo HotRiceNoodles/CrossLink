@@ -30,8 +30,15 @@ const (
 	// trace 两条路径都提交属客户端误用，但不应互相吞幂等位。
 	streamDirection = "response_stream"
 	// streamIdleTimeout 空闲终检：最后一个分片后静默即视为流结束（客户端
-	// 崩溃/断连时终检不悬空）；TTL 仍是硬上限。
+	// 崩溃/断连时终检不悬空）；TTL 仍是硬上限——建条目时定死，不随追加顺延。
 	streamIdleTimeout = 5 * time.Minute
+	// streamDefaultMaxTraceBytes 单条流缓冲文本的默认上限（配置
+	// guard.trace_store.max_trace_bytes 为 0 或未设时）。超出即终检并作废
+	// 该条目：没有它，一个 trace 可以无界占用进程内存。
+	streamDefaultMaxTraceBytes = 2 << 20
+	// streamChunkMaxBodyBytes 分片提交的 body 上限：分片是增量片段，
+	// ingest.max_body_bytes（10 MiB）是给整段提交设计的。
+	streamChunkMaxBodyBytes = 256 << 10
 	// streamField* 分片字段：content 是终检主文本，reasoning 仅在 content
 	// 全空时兜底（推理链同样可检，但绝不与 content 混拼）。
 	streamFieldContent   = "content"
@@ -56,6 +63,7 @@ type streamItem struct {
 	orgID     int64
 	traceID   string
 	fields    map[string]*strings.Builder
+	size      int // 已缓冲的文本字节数（各字段之和）
 	model     string
 	metadata  map[string]string
 	expiresAt time.Time
@@ -78,6 +86,7 @@ type StreamStore struct {
 	items      map[string]*list.Element
 	ttl        time.Duration
 	maxEntries int
+	maxBytes   int // 单条流缓冲文本上限
 	idle       time.Duration
 	now        func() time.Time
 
@@ -88,37 +97,88 @@ type StreamStore struct {
 	evictedLRU atomic.Int64
 }
 
-// NewStreamStore：ttl/maxEntries 复用 guard.trace_store 治理配置（同一
-// 配对窗口语义）；finalize 收空闲终检的检测请求（SubmitAsync 语义）。
-func NewStreamStore(ttl time.Duration, maxEntries int, finalize func(req *DetectRequest)) *StreamStore {
+// NewStreamStore：ttl/maxEntries/maxBytes 复用 guard.trace_store 治理配置
+// （同一配置对窗口语义）；finalize 收空闲终检与超限终检的检测请求
+// （SubmitAsync 语义）。maxBytes<=0 取默认值。
+func NewStreamStore(ttl time.Duration, maxEntries, maxBytes int, finalize func(req *DetectRequest)) *StreamStore {
+	if maxBytes <= 0 {
+		maxBytes = streamDefaultMaxTraceBytes
+	}
 	return &StreamStore{
 		lru:        list.New(),
 		items:      make(map[string]*list.Element),
 		ttl:        ttl,
 		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
 		idle:       streamIdleTimeout,
 		now:        time.Now,
 		finalize:   finalize,
 	}
 }
 
-// Append 追加一个分片：建/刷新流条目（TTL 顺延）并重置空闲定时器。返回
-// 当前有文本的字段数。容量淘汰在锁内完成，被淘汰流的定时器一并停止。
-func (s *StreamStore) Append(orgID int64, traceID, field, text, model string, metadata map[string]string) int {
+// streamAppendResult 一个分片追加后的去向。
+type streamAppendResult int
+
+const (
+	// streamBuffered 分片已缓冲。
+	streamBuffered streamAppendResult = iota
+	// streamOverflow 再写就超出单流字节上限（或单片自身超限）：条目已
+	// 移除，其中已缓冲的文本已终检，本片未被检测。
+	streamOverflow
+	// streamExpired 条目已过 TTL：条目已移除，缓冲文本按过期丢弃，本片
+	// 未被检测。调用方应换一个 trace 重开流。
+	streamExpired
+)
+
+// Append 追加一个分片：建/刷新流条目并重置空闲定时器。TTL 在建条目时
+// 定死，不随追加顺延。返回当前有文本的字段数与该分片的去向。容量淘汰
+// 在锁内完成，被淘汰流的定时器一并停止。
+func (s *StreamStore) Append(orgID int64, traceID, field, text, model string, metadata map[string]string) (int, streamAppendResult) {
 	return s.appendBound(orgID, 0, traceID, field, text, model, metadata)
 }
-func (s *StreamStore) appendBound(orgID, keyID int64, traceID, field, text, model string, metadata map[string]string) int {
+func (s *StreamStore) appendBound(orgID, keyID int64, traceID, field, text, model string, metadata map[string]string) (int, streamAppendResult) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	n, result, finalized := s.appendLocked(orgID, keyID, traceID, field, text, model, metadata)
+	s.mu.Unlock()
+	if result == streamOverflow {
+		// 本片未被检测，计入 ingest_dropped_total（与队列打满同一观测
+		// 面）；已缓冲部分的终检递交在锁外执行。
+		ingestDroppedTotal.Inc()
+		if finalized != nil && s.finalize != nil {
+			s.finalize(finalized)
+		}
+	}
+	return n, result
+}
+
+// appendLocked 必须已持有 s.mu。finalized 仅在 streamOverflow 时可能非 nil：
+// 被作废条目已缓冲文本的终检请求。
+func (s *StreamStore) appendLocked(orgID, keyID int64, traceID, field, text, model string, metadata map[string]string) (n int, result streamAppendResult, finalized *DetectRequest) {
 	key := streamKey(orgID, keyID, traceID)
 	var it *streamItem
 	if el, ok := s.items[key]; ok {
 		it = el.Value.(*streamItem)
+		// 条目在，但这次追加不能再写进去：过了 TTL，或再写就超字节上限
+		// （没有上限时一个 trace 可以无界占用进程内存）。先按既有语义
+		// 取走——过期丢弃、超限则交出缓冲文本终检——再答复调用方。
+		if s.now().After(it.expiresAt) {
+			s.takeLocked(orgID, keyID, traceID)
+			return 0, streamExpired, nil
+		}
+		if it.size+len(text) > s.maxBytes {
+			req := s.takeLocked(orgID, keyID, traceID)
+			return 0, streamOverflow, req
+		}
 	} else {
+		// 单片自身就超限：不建条目，直接拒绝。
+		if len(text) > s.maxBytes {
+			return 0, streamOverflow, nil
+		}
 		it = &streamItem{
 			orgID: orgID, traceID: traceID, apiKeyID: keyID,
 			fields: map[string]*strings.Builder{streamFieldContent: {}, streamFieldReasoning: {}},
 			model:  model, metadata: metadata,
+			expiresAt: s.now().Add(s.ttl),
 		}
 		s.items[key] = s.lru.PushFront(it)
 		for s.lru.Len() > s.maxEntries {
@@ -139,20 +199,19 @@ func (s *StreamStore) appendBound(orgID, keyID int64, traceID, field, text, mode
 			it.fields[field] = &strings.Builder{}
 		}
 		it.fields[field].WriteString(text)
+		it.size += len(text)
 	}
 	if it.timer != nil {
 		it.timer.Stop()
 	}
 	it.timer = time.AfterFunc(s.idle, func() { s.finalizeIdle(orgID, keyID, traceID) })
-	it.expiresAt = s.now().Add(s.ttl)
 	s.lru.MoveToFront(s.items[key])
-	n := 0
 	for _, b := range it.fields {
 		if b.Len() > 0 {
 			n++
 		}
 	}
-	return n
+	return n, streamBuffered, nil
 }
 
 // Finalize 主动终检（final 分片）：取走并删除条目（一次性）。返回 nil
@@ -226,10 +285,8 @@ func (a *App) handleStreamChunk(c *gin.Context) {
 			"message": "trace_id exceeds 64 chars"}})
 		return
 	}
-	limit := a.Cfg.Guard.Ingest.MaxBodyBytes
-	if limit <= 0 {
-		limit = 10 << 20
-	}
+	// 分片是增量片段：上限远小于整段提交的 ingest.max_body_bytes。
+	limit := int64(streamChunkMaxBodyBytes)
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "read_error", "message": err.Error()}})
@@ -237,7 +294,7 @@ func (a *App) handleStreamChunk(c *gin.Context) {
 	}
 	if int64(len(body)) > limit {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": gin.H{"code": "payload_too_large",
-			"message": "content exceeds ingest body limit"}})
+			"message": "chunk exceeds stream chunk body limit"}})
 		return
 	}
 	var p streamChunk
@@ -268,8 +325,12 @@ func (a *App) handleStreamChunk(c *gin.Context) {
 		return
 	}
 
+	orgID, keyID := c.GetInt64("org_id"), c.GetInt64("bound_key_id")
 	if p.Event == "chunk" {
-		n := a.Streams.appendBound(c.GetInt64("org_id"), c.GetInt64("bound_key_id"), traceID, p.Field, p.Text, p.Model, MetadataMap(p.Metadata))
+		n, result := a.Streams.appendBound(orgID, keyID, traceID, p.Field, p.Text, p.Model, MetadataMap(p.Metadata))
+		if !a.answerStreamAppend(c, traceID, result) {
+			return
+		}
 		c.JSON(http.StatusAccepted, gin.H{"accepted": true, "trace_id": traceID, "buffered": n})
 		return
 	}
@@ -278,7 +339,10 @@ func (a *App) handleStreamChunk(c *gin.Context) {
 	// 缓冲会丢尾段，跨 chunk/final 的关键词漏检）。无缓冲/空流记覆盖
 	// 缺口事件（fire-and-forget 语义不回错误，202 如实告知）。
 	if p.Text != "" {
-		a.Streams.appendBound(c.GetInt64("org_id"), c.GetInt64("bound_key_id"), traceID, p.Field, p.Text, p.Model, MetadataMap(p.Metadata))
+		_, result := a.Streams.appendBound(orgID, keyID, traceID, p.Field, p.Text, p.Model, MetadataMap(p.Metadata))
+		if !a.answerStreamAppend(c, traceID, result) {
+			return
+		}
 	}
 	req := a.Streams.finalizeBound(c.GetInt64("org_id"), c.GetInt64("bound_key_id"), traceID)
 	if req == nil {
@@ -291,6 +355,22 @@ func (a *App) handleStreamChunk(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusAccepted, gin.H{"accepted": true, "trace_id": traceID, "finalized": true})
+}
+
+// answerStreamAppend 答复被拒绝的分片，返回 false 表示条目已作废、本片
+// 未被缓冲：超限流（缓冲文本已终检）回 413，过期流（缓冲文本已丢弃）回 410。
+func (a *App) answerStreamAppend(c *gin.Context, traceID string, result streamAppendResult) bool {
+	switch result {
+	case streamOverflow:
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": gin.H{"code": "trace_too_large",
+			"message": "trace exceeds the stream buffer limit; buffered text was finalized"}, "trace_id": traceID})
+	case streamExpired:
+		c.JSON(http.StatusGone, gin.H{"error": gin.H{"code": "trace_expired",
+			"message": "stream trace expired; start a new trace"}, "trace_id": traceID})
+	default:
+		return true
+	}
+	return false
 }
 
 // recordStreamGap 落一条覆盖缺口事件（与镜像端拒绝同观测面：有流量到达

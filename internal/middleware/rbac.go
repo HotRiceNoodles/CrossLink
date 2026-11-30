@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/crosslink/internal/license"
+	"github.com/crosslink/internal/model"
 	"github.com/gin-gonic/gin"
 )
 
@@ -73,6 +74,16 @@ func RequireAction(cache *PermissionCache, action string) gin.HandlerFunc {
 			return
 		}
 		if !cache.HasPermission(getRoleID(c), action) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
+			c.Abort()
+			return
+		}
+		// Admin-exclusive actions are enforced per request, not only when a
+		// role is written: the grant-time check (RoleRepo.SetPermissions /
+		// CreateWithPermissions) stops new grants, so a row granted before an
+		// action became exclusive — or inserted directly — kept working
+		// (audit #14, debug:*).
+		if model.AdminExclusiveActions[action] && getRoleName(c) != model.RoleAdmin {
 			c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
 			c.Abort()
 			return

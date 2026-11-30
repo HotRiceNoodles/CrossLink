@@ -197,17 +197,21 @@ func (h *SystemHandler) Info(c *gin.Context) {
 		redisStatus = "error"
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"data": gin.H{
-			"db_status":      dbStatus,
-			"redis_status":   redisStatus,
-			"admin_username": h.cfg.Username,
-			"token_expiry":   h.cfg.TokenExpiry,
-			"version":        version.Version,
-			"commit":         version.Commit,
-			"build_date":     version.Date,
-		},
-	})
+	data := gin.H{
+		"db_status":    dbStatus,
+		"redis_status": redisStatus,
+		"token_expiry": h.cfg.TokenExpiry,
+		"version":      version.Version,
+		"commit":       version.Commit,
+		"build_date":   version.Date,
+	}
+	// The admin username is half of the platform login and only the settings
+	// page displays it; that page is the platform admin's (system:view).
+	// Audit #31: this endpoint answers every signed-in viewer.
+	if IsAdmin(c) {
+		data["admin_username"] = h.cfg.Username
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data})
 }
 
 func (h *SystemHandler) ChangePassword(c *gin.Context) {
@@ -258,7 +262,11 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 		if err := tx.Model(&model.User{}).Where("username = ?", h.cfg.Username).Update("password_hash", hashStr).Error; err != nil {
 			return err
 		}
-		return nil
+		// A password change ends every session issued before it — the current
+		// one included, so the caller signs in again with the new password
+		// (audit #15).
+		return tx.Model(&model.User{}).Where("username = ?", h.cfg.Username).
+			UpdateColumn("token_version", gorm.Expr("token_version + 1")).Error
 	})
 	if err != nil {
 		if h.auditSvc != nil {
@@ -272,5 +280,5 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "system:password_change", "setting", "admin_password", h.cfg.Username, nil)
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "password changed"})
+	c.JSON(http.StatusOK, gin.H{"message": "password changed; sign in again with the new password"})
 }

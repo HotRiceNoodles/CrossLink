@@ -40,6 +40,8 @@ func (m *mockPatRepo) Revoke(ctx context.Context, id int64) error {
 	return m.revoke(ctx, id)
 }
 
+func (m *mockPatRepo) RevokeByUser(ctx context.Context, userID int64) error { return nil }
+
 func (m *mockPatRepo) TouchLastUsed(ctx context.Context, id int64) error {
 	if m.touchLastUsed != nil {
 		return m.touchLastUsed(ctx, id)

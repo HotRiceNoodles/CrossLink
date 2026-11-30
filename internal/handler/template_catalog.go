@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/model"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -48,8 +49,16 @@ func (h *TemplateCatalogHandler) List(c *gin.Context) {
 	q := h.db.WithContext(c.Request.Context()).
 		Where("status = 1 AND deleted_at IS NULL").
 		Order("name ASC")
-	if orgID := c.GetInt64("org_id"); orgID != 0 {
-		q = q.Where("org_id IS NULL OR org_id = ?", orgID)
+	// The assembler's visibility rule (audit #27): the config auth key is a
+	// root credential and lists everything; an API key lists platform-global
+	// templates plus its org's. An org-less key can assemble from global
+	// templates only, so it lists those only — it used to list every tenant's.
+	switch {
+	case middleware.GetAPIKeyFromContext(c) == nil:
+	case c.GetInt64("org_id") != 0:
+		q = q.Where("org_id IS NULL OR org_id = ?", c.GetInt64("org_id"))
+	default:
+		q = q.Where("org_id IS NULL")
 	}
 	if err := q.Find(&tpls).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list templates"})

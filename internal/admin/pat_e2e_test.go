@@ -102,6 +102,19 @@ func (m *mockPatRepo) Revoke(_ context.Context, id int64) error {
 	return repository.ErrPatTokenNotFound
 }
 
+func (m *mockPatRepo) RevokeByUser(_ context.Context, userID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, tok := range m.byHash {
+		if tok.UserID == userID && tok.Status == 1 && tok.RevokedAt == nil {
+			now := time.Now()
+			tok.Status = 0
+			tok.RevokedAt = &now
+		}
+	}
+	return nil
+}
+
 func (m *mockPatRepo) TouchLastUsed(_ context.Context, id int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

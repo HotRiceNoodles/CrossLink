@@ -28,9 +28,18 @@ const (
 	videoTaskKeyPrefix   = "cl:video:task:"
 	videoStatusKeyPrefix = "cl:video:status:"
 	videoBilledKeyPrefix = "cl:video:billed:"
+	videoPendingKey      = "cl:video:pending"
 	videoTaskTTL         = 6 * time.Hour
 	videoStatusTTL       = 30 * time.Minute
 	videoBilledTTL       = 24 * time.Hour
+
+	// Settlement: billing used to happen only when a client polled a task's
+	// status, so a task nobody polled was never billed (audit #13).
+	settlementInterval     = time.Minute
+	settlementBatch        = 200
+	settlementPerTaskWait  = 20 * time.Second
+	videoStatusTerminalOK  = "completed"
+	videoStatusTerminalErr = "failed"
 )
 
 // VideoSubmitParams holds the parameters for submitting a video task.
@@ -146,6 +155,11 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 		if err := s.rdb.Expire(ctx, key, videoTaskTTL).Err(); err != nil {
 			return "", fmt.Errorf("redis expire: %w", err)
 		}
+		// Track the task for background settlement; the tracked set is what
+		// the settlement loop works through.
+		if err := s.rdb.SAdd(ctx, videoPendingKey, gwTaskID).Err(); err != nil {
+			slog.Warn("video task pending-set write failed", "task_id", gwTaskID, "error", err)
+		}
 	} else {
 		// Fallback: store in memory (no encryption)
 		s.fallback.Store(gwTaskID, &fallbackEntry{
@@ -212,6 +226,86 @@ func (s *VideoTaskService) GetTask(ctx context.Context, gwTaskID string, orgID i
 	s.cacheStatus(ctx, gwTaskID, task)
 
 	return task, state, nil
+}
+
+// --- Background settlement (audit #13) ---
+//
+// Billing happened only inside GetTask, i.e. only when a client polled a
+// task's status. A task nobody polled — a Playground submission whose author
+// never opened the status view, an abandoned API job — was never logged and
+// never reported to any budget. Every submitted task is now tracked in a
+// Redis set and a background loop polls the upstream until the task reaches
+// a terminal state, then bills it through the same deduplicated path.
+
+// StartSettlement launches the background settlement loop; it returns when
+// ctx is cancelled. Nothing runs without Redis: billing is disabled in the
+// in-memory fallback mode anyway.
+func (s *VideoTaskService) StartSettlement(ctx context.Context) {
+	if s.rdb == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(settlementInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.settlePending(ctx)
+			}
+		}
+	}()
+}
+
+// settlePending works through one batch of tracked tasks. SPop is atomic, so
+// with several gateway instances each task is handled once per round. A task
+// that is still running goes back into the set for the next round.
+func (s *VideoTaskService) settlePending(ctx context.Context) {
+	for i := 0; i < settlementBatch; i++ {
+		gwTaskID, err := s.rdb.SPop(ctx, videoPendingKey).Result()
+		if err != nil || gwTaskID == "" {
+			return
+		}
+		done := false
+		if state, err := s.getStoredState(ctx, gwTaskID); err == nil && state.CreatedAt > 0 &&
+			time.Since(time.Unix(state.CreatedAt, 0)) > videoTaskTTL {
+			done = true // older than the task record's own lifetime: let it go
+		} else {
+			tctx, cancel := context.WithTimeout(ctx, settlementPerTaskWait)
+			done = s.settleTask(tctx, gwTaskID)
+			cancel()
+		}
+		if !done {
+			if err := s.rdb.SAdd(ctx, videoPendingKey, gwTaskID).Err(); err != nil {
+				slog.Warn("video task pending-set restore failed", "task_id", gwTaskID, "error", err)
+			}
+		}
+	}
+}
+
+// settleTask polls the upstream for one tracked task — bypassing the status
+// cache, which would hide a completion for up to its TTL — and bills it once
+// it reached a terminal state. It reports whether the task needs no further
+// attention.
+func (s *VideoTaskService) settleTask(ctx context.Context, gwTaskID string) (settled bool) {
+	state, err := s.getStoredState(ctx, gwTaskID)
+	if err != nil {
+		return true // record gone (expired/deleted): nothing left to settle
+	}
+	task, err := s.queryUpstream(ctx, state)
+	if errors.Is(err, ErrTaskNotFound) {
+		return true // provider removed: polling can never succeed again
+	}
+	if err != nil {
+		return false // transient upstream failure: look again next round
+	}
+	if task.Status != videoStatusTerminalOK && task.Status != videoStatusTerminalErr {
+		return false
+	}
+	s.ensureBilled(ctx, gwTaskID, state, task)
+	s.cacheStatus(ctx, gwTaskID, task)
+	return true
 }
 
 // GetContentURL returns the upstream download URL for a completed video.

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/model"
 	"github.com/gin-gonic/gin"
 	sqlite "github.com/glebarez/sqlite"
@@ -71,4 +72,61 @@ func TestTemplateCatalog_ListReturnsMetadataOnly(t *testing.T) {
 	example, _ := entry["example"].(string)
 	assert.Contains(t, example, "summarize")
 	assert.Contains(t, example, "x_context")
+}
+
+// Audit #27: the catalog filters by org_id, but /v1/templates used to run
+// without OrgResolve — and Auth alone never writes org_id — so the filter saw
+// 0 ("no filter") and any key holder listed every tenant's templates. For an
+// API key, 0 must mean "nothing of any org", never "every org".
+func TestTemplateCatalog_ListNarrowsToTheCaller(t *testing.T) {
+	t.Parallel()
+	db := setupCatalogDB(t)
+	org7, org8 := int64(7), int64(8)
+	for _, tpl := range []model.PromptTemplate{
+		{Name: "global", SystemPrompt: "x", TargetFormat: "auto", Status: 1},
+		{Name: "org-seven", SystemPrompt: "x", TargetFormat: "auto", Status: 1, OrgID: &org7},
+		{Name: "org-eight", SystemPrompt: "x", TargetFormat: "auto", Status: 1, OrgID: &org8},
+	} {
+		require.NoError(t, db.Create(&tpl).Error)
+	}
+	h := NewTemplateCatalogHandler(db)
+
+	// Same wiring as the usageGroup in internal/app (Auth → OrgResolve →
+	// handler). Auth itself is replaced by seeding the identity it would set.
+	list := func(key *model.APIKey) []string {
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			if key != nil {
+				c.Set("api_key", key)
+			}
+		})
+		r.Use(middleware.OrgResolve())
+		r.GET("/v1/templates", h.List)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/templates", nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp struct {
+			Data []struct {
+				Name string `json:"name"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		names := make([]string, 0, len(resp.Data))
+		for _, tpl := range resp.Data {
+			names = append(names, tpl.Name)
+		}
+		return names
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  *model.APIKey
+		want []string
+	}{
+		{"an org key lists global templates and its org's", &model.APIKey{OrgID: &org7}, []string{"global", "org-seven"}},
+		{"an org-less key can use global templates only and lists only those", &model.APIKey{}, []string{"global"}},
+		{"the config auth key is a root credential", nil, []string{"global", "org-seven", "org-eight"}},
+	} {
+		assert.ElementsMatch(t, tc.want, list(tc.key), tc.name)
+	}
 }

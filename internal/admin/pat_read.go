@@ -27,6 +27,7 @@ type PATReadHandler struct {
 // PATKeyLister is the consumer-side interface for listing keys.
 type PATKeyLister interface {
 	List(ctx context.Context, orgID int64) ([]model.APIKey, error)
+	ListByTeam(ctx context.Context, teamID int64) ([]model.APIKey, error)
 }
 
 // UsageAgg holds per-key usage totals for the current UTC day.
@@ -55,6 +56,13 @@ type usageAggregator interface {
 	DailySummary(ctx context.Context, orgID int64, since time.Time) ([]DailyAgg, error)
 }
 
+// teamScopedAggregator is the team-narrowing capability of an usageAggregator
+// (the production GormUsageAggregator has it). A caller limited to a team
+// must never be served by an aggregator that cannot narrow.
+type teamScopedAggregator interface {
+	DailySummaryForTeam(ctx context.Context, orgID, teamID int64, since time.Time) ([]DailyAgg, error)
+}
+
 // GormUsageAggregator is the real usageAggregator backed by usage_logs.
 // SQL shape follows UsageHandler.DailyTrend: DATE(created_at) bucketing.
 type GormUsageAggregator struct {
@@ -62,6 +70,14 @@ type GormUsageAggregator struct {
 }
 
 func (a *GormUsageAggregator) DailySummary(ctx context.Context, orgID int64, since time.Time) ([]DailyAgg, error) {
+	return a.dailySummary(ctx, orgID, nil, since)
+}
+
+func (a *GormUsageAggregator) DailySummaryForTeam(ctx context.Context, orgID, teamID int64, since time.Time) ([]DailyAgg, error) {
+	return a.dailySummary(ctx, orgID, &teamID, since)
+}
+
+func (a *GormUsageAggregator) dailySummary(ctx context.Context, orgID int64, teamID *int64, since time.Time) ([]DailyAgg, error) {
 	var rows []DailyAgg
 	bucketExpr := dayBucketExpr(a.DB.Dialector.Name(), "created_at")
 	q := a.DB.WithContext(ctx).
@@ -70,6 +86,9 @@ func (a *GormUsageAggregator) DailySummary(ctx context.Context, orgID int64, sin
 		Where("created_at >= ?", since)
 	if orgID > 0 {
 		q = q.Where("org_id = ?", orgID)
+	}
+	if teamID != nil {
+		q = q.Where("team_id = ?", *teamID)
 	}
 	err := q.Group(bucketExpr).
 		Order("date ASC").
@@ -154,8 +173,35 @@ type patKeyDTO struct {
 	TodayCost     float64    `json:"today_cost"`
 }
 
+// patCallerScope is the PAT caller's tenant scope — the rule the JWT admin
+// surface follows (applyTeamScope): the platform admin is unscoped, anyone
+// else is limited to their team and, through it, their org. The PAT
+// middleware used to stamp org_id = 0 on every request, which the repository
+// layer reads as "no filter", so every PAT saw every tenant's rows
+// (audit #11).
+func patCallerScope(c *gin.Context) (orgID, teamID int64, admin bool) {
+	if IsAdmin(c) {
+		return 0, 0, true
+	}
+	return GetOrgID(c), GetTeamID(c), false
+}
+
+// visibleKeys lists the keys the caller may see; a non-admin without a team
+// has nothing to scope to and gets nothing.
+func (h *PATReadHandler) visibleKeys(c *gin.Context) ([]model.APIKey, error) {
+	orgID, teamID, admin := patCallerScope(c)
+	switch {
+	case admin:
+		return h.keyLister.List(c.Request.Context(), orgID)
+	case teamID > 0:
+		return h.keyLister.ListByTeam(c.Request.Context(), teamID)
+	default:
+		return nil, nil
+	}
+}
+
 func (h *PATReadHandler) Keys(c *gin.Context) {
-	keys, err := h.keyLister.List(c.Request.Context(), GetOrgID(c))
+	keys, err := h.visibleKeys(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list keys"})
 		return
@@ -209,7 +255,22 @@ func (h *PATReadHandler) Usage(c *gin.Context) {
 	}
 	since := localMidnight(time.Now().AddDate(0, 0, -days))
 
-	rows, err := h.agg.DailySummary(c.Request.Context(), GetOrgID(c), since)
+	orgID, teamID, admin := patCallerScope(c)
+	var rows []DailyAgg
+	var err error
+	switch {
+	case !admin && teamID <= 0:
+		// No team to scope to: an unscoped aggregation is the whole instance.
+	case teamID > 0:
+		scoped, ok := h.agg.(teamScopedAggregator)
+		if !ok {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to aggregate usage"})
+			return
+		}
+		rows, err = scoped.DailySummaryForTeam(c.Request.Context(), orgID, teamID, since)
+	default:
+		rows, err = h.agg.DailySummary(c.Request.Context(), orgID, since)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to aggregate usage"})
 		return
@@ -246,7 +307,7 @@ type patBudgetDTO struct {
 }
 
 func (h *PATReadHandler) Budgets(c *gin.Context) {
-	keys, err := h.keyLister.List(c.Request.Context(), GetOrgID(c))
+	keys, err := h.visibleKeys(c)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list keys"})
 		return

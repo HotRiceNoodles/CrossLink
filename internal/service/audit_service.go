@@ -49,6 +49,11 @@ var auditDroppedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 }, []string{"action", "resource_type"})
 
 func (s *AuditService) Log(entry *model.AuditLog) {
+	if entry.CreatedAt.IsZero() {
+		// Audit rows are stored in UTC; on SQLite they are compared as text,
+		// so a row left to GORM's time.Now() would land in the process zone.
+		entry.CreatedAt = time.Now().UTC()
+	}
 	select {
 	case s.ch <- entry:
 		auditEventsTotal.WithLabelValues(entry.Action, entry.ResourceType).Inc()

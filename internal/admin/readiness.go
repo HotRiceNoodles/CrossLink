@@ -66,6 +66,26 @@ type ReadinessReport struct {
 	Checks      []ReadinessCheck `json:"checks"`
 }
 
+// withoutCheckDetails keeps what is shown to every signed-in user: the
+// dashboard banner and the setup wizard read the counts, each check's id and
+// severity, and whether the wizard may generate the master key. The rest of
+// a check — i18n keys, fix actions and DetailParams — carries deployment
+// figures (provider, key and plaintext-secret counts, timezone names) for the
+// settings page, which is the platform admin's (audit #31).
+func (r *ReadinessReport) withoutCheckDetails() *ReadinessReport {
+	checks := make([]ReadinessCheck, 0, len(r.Checks))
+	for _, c := range r.Checks {
+		checks = append(checks, ReadinessCheck{ID: c.ID, Severity: c.Severity, UiGenerationAllowed: c.UiGenerationAllowed})
+	}
+	return &ReadinessReport{
+		GeneratedAt: r.GeneratedAt,
+		Tier:        r.Tier,
+		SetupNeeded: r.SetupNeeded,
+		Summary:     r.Summary,
+		Checks:      checks,
+	}
+}
+
 // readinessInputs gathers all DB/config state once so each check is a pure
 // function of the inputs (individually testable, no repeated queries).
 type readinessInputs struct {
@@ -416,11 +436,16 @@ func NewReadinessHandler(checker *ReadinessChecker) *ReadinessHandler {
 
 // Report handles GET /admin/api/system/readiness (login-only, no
 // RequireAction — same class as /system/info so every viewer sees it).
+// Viewers other than the platform admin get the report without its check
+// details.
 func (h *ReadinessHandler) Report(c *gin.Context) {
 	report, err := h.checker.Evaluate(c.Request.Context())
 	if err != nil {
 		internalErr(c, err, "evaluate readiness failed")
 		return
+	}
+	if !IsAdmin(c) {
+		report = report.withoutCheckDetails()
 	}
 	c.JSON(http.StatusOK, gin.H{"data": report})
 }

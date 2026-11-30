@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
+	"github.com/crosslink/internal/middleware"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -47,13 +49,30 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 		}
 	}
 
-	models := make([]gin.H, len(names))
-	for i, name := range names {
+	// A model-restricted key must not see the whole catalog (audit #16): the
+	// route allowlist never covered /v1/models, so this listing was where such
+	// a key learned every model it was never granted.
+	var allowList map[string]bool
+	if key := middleware.GetAPIKeyFromContext(c); key != nil && len(key.AllowedModels) > 0 {
+		var allowed []string
+		if json.Unmarshal(key.AllowedModels, &allowed) == nil && len(allowed) > 0 {
+			allowList = make(map[string]bool, len(allowed))
+			for _, name := range allowed {
+				allowList[name] = true
+			}
+		}
+	}
+
+	models := make([]gin.H, 0, len(names))
+	for _, name := range names {
+		if allowList != nil && !allowList[name] {
+			continue
+		}
 		modality := modalityByName[name]
 		if modality == "\x00mixed" {
 			modality = ""
 		}
-		models[i] = gin.H{
+		models = append(models, gin.H{
 			"id":       name,
 			"object":   "model",
 			"created":  time.Now().Unix(),
@@ -61,7 +80,7 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 			// P3: endpoint family hint for client-side filtering; "" =
 			// unclassified. Additive — existing clients ignore it.
 			"modality": modality,
-		}
+		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{

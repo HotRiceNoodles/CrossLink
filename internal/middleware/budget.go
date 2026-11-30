@@ -183,12 +183,18 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 // AdminBudgetCheck checks team and org budget for admin/playground routes.
 // It reads team_id/org_id from JWT context instead of api_key.
 // Pass nil budgetSvc to disable (Community mode).
+//
+// Like BudgetCheck it publishes the limited scopes as "budget_scopes" so a
+// handler whose cost is only known later (video tasks) can hand them to the
+// settlement path; it used to check only, which left Playground video spend
+// outside every team budget (audit #13).
 func AdminBudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache, orgCache *OrgCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if budgetSvc == nil {
 			c.Next()
 			return
 		}
+		scopes := make([]service.BudgetScope, 0, 2)
 
 		teamIDVal, _ := c.Get("team_id")
 		tid, ok := teamIDVal.(int64)
@@ -221,6 +227,10 @@ func AdminBudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamC
 					return
 				}
 				c.Set("team_budget_period", team.BudgetPeriod)
+				scopes = append(scopes, service.BudgetScope{
+					Scope: "team", ID: fmt.Sprintf("%d", team.ID),
+					Period: team.BudgetPeriod, Limit: team.BudgetLimit,
+				})
 			}
 		}
 
@@ -249,10 +259,15 @@ func AdminBudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamC
 						return
 					}
 					c.Set("org_budget_period", org.BudgetPeriod)
+					scopes = append(scopes, service.BudgetScope{
+						Scope: "org", ID: fmt.Sprintf("%d", org.ID),
+						Period: org.BudgetPeriod, Limit: org.BudgetLimit,
+					})
 				}
 			}
 		}
 
+		c.Set("budget_scopes", scopes)
 		c.Next()
 	}
 }

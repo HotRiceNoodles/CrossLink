@@ -110,7 +110,7 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 	// M0/M4: validate version- and range-gated keys BEFORE the row is
 	// persisted — an invalid value must fail the write, not surface as a
 	// skipped provider at startup or a request-time 400 storm.
-	if err := provider.ValidateCommonExtraConfig(input.ExtraConfig); err != nil {
+	if err := provider.ValidateCommonExtraConfig(input.AdapterType, input.ExtraConfig); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "provider:create", "provider", "", input.Name, service.AuditDetail(map[string]any{"reason": "provider_api_version_invalid", "error": err.Error()}))
 		}
@@ -210,9 +210,14 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 
 	// M0/M4: pre-persist validation of the incoming extra_config (same rule
 	// as Create). The already-stored config stays valid unless explicitly
-	// rewritten, so validating only non-nil input is sufficient here.
+	// rewritten, so validating only non-nil input is sufficient here. The
+	// adapter the config ends up under decides which keys apply to it.
 	if input.ExtraConfig != nil {
-		if err := provider.ValidateCommonExtraConfig(input.ExtraConfig); err != nil {
+		adapterType := p.AdapterType
+		if input.AdapterType != nil {
+			adapterType = *input.AdapterType
+		}
+		if err := provider.ValidateCommonExtraConfig(adapterType, input.ExtraConfig); err != nil {
 			if h.auditSvc != nil {
 				h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "provider_api_version_invalid", "error": err.Error()}))
 			}

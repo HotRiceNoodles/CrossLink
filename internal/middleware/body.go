@@ -259,6 +259,17 @@ func ReadBodyWithBudget(maxSize int64, budget *InflightBodyBudget, multipartRese
 		multipart := isFileUploadPath(c.Request.URL.Path) &&
 			strings.HasPrefix(c.Request.Header.Get("Content-Type"), "multipart/form-data")
 
+		if !multipart && strings.HasPrefix(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
+			// A multipart body is never valid JSON on a non-upload route; the
+			// only way one gets here is a spoofed Content-Type, which used to
+			// make RequireModel skip the model check (audit #10). Refuse it
+			// before anything is buffered.
+			c.AbortWithStatusJSON(http.StatusUnsupportedMediaType, gin.H{
+				"error": gin.H{"type": "invalid_request_error", "message": "multipart/form-data is only supported on file upload endpoints"},
+			})
+			return
+		}
+
 		if multipart {
 			// Multipart bodies are not copied into BodyKey (buffering here
 			// would truncate/corrupt the framing), but the HANDLER buffers
@@ -557,13 +568,19 @@ func SetBodyBytes(c *gin.Context, body []byte) bool {
 	return true
 }
 
-// isFileUploadPath reports whether the route accepts multipart file uploads and
-// therefore must skip body buffering (which would truncate/corrupt large files).
-// Currently: audio transcription/translation and image edits.
-func isFileUploadPath(path string) bool {
-	return strings.HasPrefix(path, "/v1/audio/") ||
-		strings.HasPrefix(path, "/v1/images/")
+// fileUploadRoutes are the routes that accept multipart file uploads and
+// therefore must skip body buffering (which would truncate/corrupt large
+// files). Exact paths, not prefixes: /v1/images/generations and
+// /v1/audio/speech live under the same prefixes but take JSON, and a prefix
+// test let a spoofed multipart header exempt them from RequireModel — the
+// audit #10 bypass, surviving on those two routes.
+var fileUploadRoutes = map[string]bool{
+	"/v1/images/edits":         true,
+	"/v1/audio/transcriptions": true,
+	"/v1/audio/translations":   true,
 }
+
+func isFileUploadPath(path string) bool { return fileUploadRoutes[path] }
 
 // budgetExhaustedAbort is the assembler's budget-exhausted response (kept here
 // so both admission points share one wire shape).

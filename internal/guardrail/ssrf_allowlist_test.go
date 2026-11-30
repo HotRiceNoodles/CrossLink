@@ -481,8 +481,10 @@ func TestCloudMetadata_HardDenyAcrossLayers(t *testing.T) {
 	})
 
 	// With a VALID ULA allowlist active (outside the AWS block), every layer
-	// still denies the metadata targets.
-	if err := SetInternalAllowlist([]string{"fd00:db8::/48", "10.0.0.0/8"}); err != nil {
+	// still denies the metadata targets. The adjacent CGNAT address is not
+	// metadata — it is soft-restricted like the rest of carrier-grade NAT
+	// space (audit #23) — so the exact /32 can be listed, and is here.
+	if err := SetInternalAllowlist([]string{"fd00:db8::/48", "10.0.0.0/8", "100.100.100.201/32"}); err != nil {
 		t.Fatalf("valid ULA allowlist rejected: %v", err)
 	}
 
@@ -493,8 +495,9 @@ func TestCloudMetadata_HardDenyAcrossLayers(t *testing.T) {
 				t.Errorf("ValidateURLSafetyDetail(%q) = hit=%+v err=%v, want refusal with no hit", raw, hit, err)
 			}
 		}
-		// Adjacent CGNAT address is NOT collateral-blocked (not metadata).
-		if hit, err := ValidateURLSafetyDetail("http://100.100.100.201/v1"); err != nil || hit != nil {
+		// Adjacent CGNAT address is NOT collateral-denied: listed, it is
+		// admitted through the allowlist like any restricted address.
+		if hit, err := ValidateURLSafetyDetail("http://100.100.100.201/v1"); err != nil || hit == nil {
 			t.Errorf("adjacent non-metadata address mishandled: hit=%+v err=%v", hit, err)
 		}
 	})
@@ -506,7 +509,7 @@ func TestCloudMetadata_HardDenyAcrossLayers(t *testing.T) {
 			}
 		}
 		if err := ssrfControl("tcp", "100.100.100.201:80", nil); err != nil {
-			t.Errorf("ssrfControl(100.100.100.201) = %v; adjacent address must not be collateral-blocked", err)
+			t.Errorf("ssrfControl(100.100.100.201) = %v; adjacent address must not be collateral-denied", err)
 		}
 	})
 

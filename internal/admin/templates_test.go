@@ -71,7 +71,7 @@ func TestTemplateHandler_CreatePreviewDelete(t *testing.T) {
 	h.Delete(c3)
 	assert.Equal(t, http.StatusOK, w3.Code, "body: %s", w3.Body.String())
 
-	_, ok := reg.Get(c3.Request.Context(), "summarize")
+	_, ok := reg.Get(c3.Request.Context(), "summarize", service.PlatformScope)
 	assert.False(t, ok, "deleted template must not resolve")
 }
 

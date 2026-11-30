@@ -112,6 +112,35 @@ func TestRedactHeaders_DoesNotMutateOriginal(t *testing.T) {
 	assert.Equal(t, "Bearer secret", h.Get("Authorization"), "original should not be modified")
 }
 
+// Credential headers outside the fixed name list must be redacted too: Azure
+// OpenAI sends its key as `Api-Key`, which does not canonicalize to
+// `X-Api-Key` and used to reach the debug buffer verbatim.
+func TestRedactHeaders_RemovesCredentialSuffixes(t *testing.T) {
+	t.Parallel()
+	h := http.Header{}
+	h.Set("api-key", "azure-key") // canonicalized to Api-Key by http.Header
+	h.Set("X-Goog-Api-Key", "goog-key")
+	h.Set("X-Auth-Token", "token")
+	h.Set("X-Amz-Security-Token", "sts")
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Request-Id", "req-1")
+	h.Set("Api-Version", "2024-02-01") // similar prefix, not a credential
+
+	redacted := RedactHeaders(h)
+
+	for _, name := range []string{"Api-Key", "X-Goog-Api-Key", "X-Auth-Token", "X-Amz-Security-Token"} {
+		assert.Empty(t, redacted.Get(name), "%s must be redacted", name)
+		_, present := redacted[name]
+		assert.False(t, present, "%s must be removed, not just emptied", name)
+	}
+	assert.Equal(t, "application/json", redacted.Get("Content-Type"))
+	assert.Equal(t, "req-1", redacted.Get("X-Request-Id"))
+	assert.Equal(t, "2024-02-01", redacted.Get("Api-Version"))
+	// The caller's header map is left intact — the upstream request still
+	// needs the credential.
+	assert.Equal(t, "azure-key", h.Get("Api-Key"))
+}
+
 func TestWithFallback_RoundTrip(t *testing.T) {
 	ctx := context.Background()
 	assert.False(t, IsFallbackFromContext(ctx))

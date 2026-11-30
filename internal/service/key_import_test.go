@@ -303,6 +303,28 @@ func TestImport_ModelValidationIsOrgScoped(t *testing.T) {
 	require.Equal(t, []string{"org2-model"}, results[2].MissingModels)
 }
 
+// Audit #3: an imported key lands in the CALLER's team (ImportKeysInput),
+// never in one named by the request — team membership is what budget, rate
+// limits and usage attribution are keyed on.
+func TestImport_KeyLandsInCallerTeam(t *testing.T) {
+	t.Parallel()
+	svc, db := setupKeyTestService(t)
+
+	results := svc.Import(context.Background(), &ImportKeysInput{
+		OrgID: 7, TeamID: 3,
+		Items: []ImportKeyItem{{Key: "sk-caller-team-key-0001"}},
+	})
+	require.Len(t, results, 1)
+	require.Equal(t, ImportStatusCreated, results[0].Status)
+
+	var key model.APIKey
+	require.NoError(t, db.First(&key, results[0].KeyID).Error)
+	require.NotNil(t, key.TeamID, "the caller's team must be stamped on the key")
+	require.Equal(t, int64(3), *key.TeamID)
+	require.NotNil(t, key.OrgID)
+	require.Equal(t, int64(7), *key.OrgID)
+}
+
 // TestImport_GatewayNativeKeyString: importing a string equal to an existing
 // native gateway key must be reported as duplicate, not create a shadow.
 func TestImport_GatewayNativeKeyString(t *testing.T) {

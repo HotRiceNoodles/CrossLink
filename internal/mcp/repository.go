@@ -160,6 +160,38 @@ func (r *MCPRepo) DeletePermission(ctx context.Context, id int64) error {
 	return r.db.WithContext(ctx).Delete(&MCPServerPermission{}, id).Error
 }
 
+// GetPermission fetches one permission row, so callers can check which server
+// it belongs to before acting on it.
+func (r *MCPRepo) GetPermission(ctx context.Context, id int64) (*MCPServerPermission, error) {
+	var perm MCPServerPermission
+	if err := r.db.WithContext(ctx).First(&perm, id).Error; err != nil {
+		return nil, err
+	}
+	return &perm, nil
+}
+
+// PrincipalBelongsToOrg reports whether a permission principal — an API key,
+// team or role — belongs to the given org. Unknown principal types match
+// nothing.
+func (r *MCPRepo) PrincipalBelongsToOrg(ctx context.Context, principalType string, principalID, orgID int64) (bool, error) {
+	var table string
+	switch principalType {
+	case "key":
+		table = "api_keys"
+	case "team":
+		table = "teams"
+	case "role":
+		table = "roles"
+	default:
+		return false, nil
+	}
+	var count int64
+	if err := r.db.WithContext(ctx).Table(table).Where("id = ? AND org_id = ?", principalID, orgID).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 func (r *MCPRepo) ListToolCallLogs(ctx context.Context, orgID int64, serverID int64, page, pageSize int) ([]MCPToolCallLog, int64, error) {
 	var total int64
 	q := r.db.WithContext(ctx).Model(&MCPToolCallLog{})

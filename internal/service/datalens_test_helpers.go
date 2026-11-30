@@ -25,6 +25,13 @@ const testOrgID = -1
 // TEST_PG_USER (postgres), TEST_PG_PASSWORD (postgres), TEST_PG_DBNAME (llm_gateway_test)
 func testDB(t *testing.T) (*gorm.DB, dialect.Dialect, func()) {
 	t.Helper()
+	return testDBInZone(t, "UTC")
+}
+
+// testDBInZone is testDB with the session time zone the dialect pins into the
+// DSN — the zone date_trunc() buckets in.
+func testDBInZone(t *testing.T, timezone string) (*gorm.DB, dialect.Dialect, func()) {
+	t.Helper()
 
 	cfg := dialect.DBConfig{
 		Driver:   "postgres",
@@ -34,7 +41,7 @@ func testDB(t *testing.T) (*gorm.DB, dialect.Dialect, func()) {
 		Password: envOrDefault("TEST_PG_PASSWORD", "postgres"),
 		DBName:   envOrDefault("TEST_PG_DBNAME", "llm_gateway_test"),
 		SSLMode:  envOrDefault("TEST_PG_SSLMODE", "disable"),
-		Timezone: "UTC",
+		Timezone: timezone,
 	}
 
 	d := dialect.NewPostgresDialect(cfg)
@@ -134,7 +141,6 @@ func insertTestLogs(t *testing.T, db *gorm.DB, orgID int64, start time.Time, cou
 			Cost:           cost,
 			LatencyMs:      latency,
 			StatusCode:     200,
-			Currency:       "CNY",
 			RouteType:      "weighted",
 			CreatedAt:      ts,
 		}
@@ -168,7 +174,6 @@ func insertHourlyMetrics(t *testing.T, db *gorm.DB, orgID int64, hour0 time.Time
 			OrgID:          orgID,
 			AggLevel:       "global",
 			HourBucket:     bucket,
-			Currency:       "CNY",
 			RequestCount:   baseRequests + i,
 			InputTokens:    int64(1000 + i*100),
 			OutputTokens:   int64(500 + i*50),

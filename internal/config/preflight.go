@@ -159,7 +159,7 @@ func Preflight(cfg *Config) *PreflightReport {
 
 	if cfg.Admin.IsDefaultPassword() {
 		add("CL_ADMIN_PASSWORD", "Initial admin password", PreflightError,
-			"missing or the default 'changeme'",
+			"missing or a well-known default ('changeme', 'admin123', the example-config placeholder)",
 			"set a strong password (it is used once, to seed the admin user; changed in the UI afterwards)")
 	} else if len(cfg.Admin.Password) < 12 {
 		add("CL_ADMIN_PASSWORD", "Initial admin password", PreflightWarn,
@@ -167,6 +167,12 @@ func Preflight(cfg *Config) *PreflightReport {
 			"12+ characters recommended; the first login forces a change anyway")
 	} else {
 		add("CL_ADMIN_PASSWORD", "Initial admin password", PreflightOK, "set")
+	}
+
+	if cfg.Gateway.IsDefaultAuthKey() {
+		add("CL_GATEWAY_AUTH_KEY", "Gateway root key", PreflightError,
+			"a well-known default value ('"+ExampleGatewayAuthKey+"')",
+			"set a random value of 32+ characters, or leave it empty to disable this credential")
 	}
 
 	// ---- Connection topology (needed to start, not one-time) ----

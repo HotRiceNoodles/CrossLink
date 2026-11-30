@@ -182,12 +182,23 @@ func TestAdminLoginAndForcePasswordChange(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("post-change guardrails: %d %s", w.Code, w.Body.String())
 	}
+	// 改密前签发的 token 随即失效（审计 #15 / #24）：guard 的版本号此前既不签进
+	// token，改密时也不前进，旧 token 能一直用到过期。
+	if w := doJSON(t, r, http.MethodGet, "/admin/api/auth/permissions", tok, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("token issued before the password change still accepted: %d %s", w.Code, w.Body.String())
+	}
 	// 旧密码失效、新密码可登录
 	if w := doJSON(t, r, http.MethodPost, "/admin/api/auth/login", "", fmtJSON("admin", bootstrapPassword)); w.Code != http.StatusUnauthorized {
 		t.Fatalf("old password should fail: %d", w.Code)
 	}
-	if w := doJSON(t, r, http.MethodPost, "/admin/api/auth/login", "", fmtJSON("admin", "Unlocked-456")); w.Code != http.StatusOK {
+	w = doJSON(t, r, http.MethodPost, "/admin/api/auth/login", "", fmtJSON("admin", "Unlocked-456"))
+	if w.Code != http.StatusOK {
 		t.Fatalf("new password login: %d %s", w.Code, w.Body.String())
+	}
+	// 新登录签发的 token 带当前版本号，照常可用。
+	fresh := jsonStr(t, w.Body.Bytes(), "token")
+	if w := doJSON(t, r, http.MethodGet, "/admin/api/guardrails", fresh, ""); w.Code != http.StatusOK {
+		t.Fatalf("token from a fresh login after the change: %d %s", w.Code, w.Body.String())
 	}
 }
 

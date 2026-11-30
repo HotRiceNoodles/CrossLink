@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,16 +34,13 @@ var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) 
 // reachable, regardless of any operator allowlist — loopback (v4+v6,
 // including IPv4-mapped IPv6 after normalization), link-local unicast and
 // multicast (this covers the classic 169.254.0.0/16 cloud metadata range),
-// the unspecified address, multicast, AND the explicit cloud-metadata
-// targets below that do NOT live in link-local space. Allowlist entries can
-// never override this; the allowlist validator additionally rejects any
-// entry overlapping these blocks, so they cannot even be configured.
+// the unspecified address and the rest of 0.0.0.0/8, multicast, AND the
+// explicit cloud-metadata targets below that do NOT live in link-local
+// space. Allowlist entries can never override this; the allowlist validator
+// additionally rejects any entry overlapping these blocks, so they cannot
+// even be configured.
 func isHardDeniedIP(ip net.IP) bool {
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast() || isCloudMetadataIP(ip)
+	return classifyIP(ip) == ipDenied
 }
 
 // cloudMetadataPrefixes are metadata-service targets that are NOT covered by
@@ -82,11 +80,138 @@ func isCloudMetadataIP(ip net.IP) bool {
 }
 
 func isRestrictedIP(ip net.IP) bool {
+	return classifyIP(ip) != ipPublic
+}
+
+// ipClass is the SSRF verdict for one address.
+type ipClass int
+
+const (
+	ipPublic     ipClass = iota // reachable
+	ipRestricted                // reachable only through the operator allowlist
+	ipDenied                    // never reachable
+)
+
+// reservedPrefixes are special-use IPv4 blocks that are neither private nor
+// link-local, so they used to pass as ordinary public addresses: carrier-grade
+// NAT (which hosts metadata endpoints outside link-local space), IETF
+// protocol assignments, the documentation and benchmarking ranges, and the
+// reserved top of the address space. They are soft-restricted like the
+// private ranges (audit #23). The "this network" block 0.0.0.0/8 is not here:
+// no valid destination lives in it, so it is part of the red line.
+var reservedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+// thisNetworkPrefix is 0.0.0.0/8 ("this network", RFC 791). Besides being
+// without a valid destination, 0.0.0.0 itself loops back to the local host
+// on some systems.
+var thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+
+// v4CarryingPrefixes are IPv6 blocks whose addresses name an IPv4 host (see
+// embeddedIPv4).
+var v4CarryingPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+}
+
+// classifyIP is the one address policy behind isHardDeniedIP, isRestrictedIP
+// and blockedIP. An IPv6 address that names an IPv4 host (NAT64, 6to4) gets
+// that host's verdict: 64:ff9b::a9fe:a9fe is 169.254.169.254 and is denied
+// like the metadata address itself.
+func classifyIP(ip net.IP) ipClass {
 	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+		return classifyHost(v4)
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+	if len(ip) != net.IPv6len || redLine(ip) {
+		return ipDenied
+	}
+	host, restrictedAtLeast := embeddedIPv4(ip)
+	if host == nil {
+		return classifyHost(ip)
+	}
+	if class := classifyHost(host); class == ipDenied || !restrictedAtLeast {
+		return class
+	}
+	return ipRestricted
+}
+
+// classifyHost judges an IPv4 address or an IPv6 address that names no IPv4
+// host.
+func classifyHost(ip net.IP) ipClass {
+	if redLine(ip) {
+		return ipDenied
+	}
+	if ip.IsPrivate() || inReservedPrefix(ip) {
+		return ipRestricted
+	}
+	return ipPublic
+}
+
+// redLine is what no allowlist can ever reach.
+func redLine(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() || isCloudMetadataIP(ip) || inPrefix(ip, thisNetworkPrefix)
+}
+
+func inReservedPrefix(ip net.IP) bool {
+	for _, p := range reservedPrefixes {
+		if inPrefix(ip, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func inPrefix(ip net.IP, prefix netip.Prefix) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	return prefix.Contains(addr.Unmap())
+}
+
+// embeddedIPv4 returns the IPv4 host a 16-byte IPv6 transition address
+// names, and whether the address stays restricted even when that host is
+// public:
+//
+//   - 2002::/16 (6to4, RFC 3056) carries the host in bits 16..48 and gets
+//     the host's own verdict;
+//   - 64:ff9b::/96 (the NAT64 well-known prefix, RFC 6052) carries it in the
+//     last 32 bits and gets the host's own verdict;
+//   - 64:ff9b:1::/48 (the NAT64 local-use prefix, RFC 8215) and ::/96 (the
+//     deprecated IPv4-compatible form, RFC 4291) carry it in the last 32
+//     bits too, but stay restricted unless the host is denied.
+//
+// An IPv4-mapped address never gets here: classifyIP normalizes it first.
+func embeddedIPv4(ip net.IP) (host net.IP, restrictedAtLeast bool) {
+	allZero := func(b []byte) bool {
+		for _, x := range b {
+			if x != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	last32 := func() net.IP { return net.IP(append([]byte(nil), ip[12:16]...)) }
+	switch {
+	case ip[0] == 0x20 && ip[1] == 0x02:
+		return net.IP(append([]byte(nil), ip[2:6]...)), false
+	case ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b && allZero(ip[4:12]):
+		return last32(), false
+	case ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b && ip[4] == 0x00 && ip[5] == 0x01:
+		return last32(), true
+	case allZero(ip[0:12]):
+		return last32(), true
+	}
+	return nil, false
 }
 
 // internalAllowlist holds the operator-configured set of restricted CIDRs that
@@ -100,11 +225,7 @@ type internalCIDRSet struct {
 	prefixes []netip.Prefix
 }
 
-// privateSupernets are the ONLY ranges an allowlist entry may cover. Anything
-// else — loopback, link-local/cloud-metadata, unspecified, multicast, public
-// space, or a CIDR wider than a private supernet — is rejected at
-// configuration time. Red-line classes are disjoint from these supernets, so a
-// valid allowlist can never widen into them.
+// privateSupernets are the RFC 1918 / ULA ranges.
 var privateSupernets = []netip.Prefix{
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("172.16.0.0/12"),
@@ -112,18 +233,32 @@ var privateSupernets = []netip.Prefix{
 	netip.MustParsePrefix("fc00::/7"),
 }
 
-// validateAllowlistPrefix enforces that one allowlist entry is a subnet of a
-// private supernet AND does not overlap the cloud-metadata blocks. IPv4-mapped
-// IPv6 prefixes are rejected with a pointer to the IPv4 form (mask semantics
-// across the mapping are error-prone; the plain IPv4 spelling is always
-// available).
+// allowlistSupernets are the ONLY ranges an allowlist entry may cover: the
+// private ranges plus every soft-restricted block (reservedPrefixes and the
+// IPv6 blocks that name an IPv4 host). Anything else — loopback,
+// link-local/cloud-metadata, unspecified, multicast, public space, or a CIDR
+// wider than a supernet — is rejected at configuration time.
+//
+// Red-line classes are disjoint from these supernets, with two exceptions
+// that cannot be reached through a valid allowlist either: the Alibaba
+// metadata address 100.100.100.200/32 sits inside carrier-grade NAT space
+// and is refused by the overlap check in validateAllowlistPrefix; and inside
+// the IPv4-carrying blocks the spellings of red-line hosts stay denied
+// whatever the allowlist says (classifyIP judges the named host).
+var allowlistSupernets = slices.Concat(privateSupernets, reservedPrefixes, v4CarryingPrefixes)
+
+// validateAllowlistPrefix enforces that one allowlist entry is a subnet of an
+// allowlist supernet AND does not overlap the cloud-metadata blocks.
+// IPv4-mapped IPv6 prefixes are rejected with a pointer to the IPv4 form
+// (mask semantics across the mapping are error-prone; the plain IPv4
+// spelling is always available).
 func validateAllowlistPrefix(p netip.Prefix) error {
 	if p.Addr().Is4In6() {
 		return fmt.Errorf("ssrf: allowlist CIDR %s is an IPv4-mapped IPv6 prefix; use the IPv4 form %s/%d",
 			p, p.Addr().Unmap(), p.Bits()-96)
 	}
 	masked := p.Masked()
-	for _, supernet := range privateSupernets {
+	for _, supernet := range allowlistSupernets {
 		if supernet.Contains(masked.Addr()) && p.Bits() >= supernet.Bits() {
 			for _, meta := range cloudMetadataPrefixes {
 				if meta.Overlaps(masked) {
@@ -133,7 +268,12 @@ func validateAllowlistPrefix(p netip.Prefix) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("ssrf: allowlist CIDR %s is not a subnet of a private range (allowed supernets: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7); loopback, link-local/cloud-metadata, unspecified and multicast addresses are never allowlistable", p)
+	return fmt.Errorf("ssrf: allowlist CIDR %s is not a subnet of a private range (allowed supernets: %s); loopback, link-local/cloud-metadata, 0.0.0.0/8, unspecified and multicast addresses are never allowlistable",
+		p, strings.Join([]string{
+			"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+			"100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15",
+			"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16",
+		}, ", "))
 }
 
 // ValidateInternalAllowlist is the PURE validation half of the allowlist
@@ -270,10 +410,10 @@ func AllowedInternal(ip net.IP) bool {
 }
 
 // blockedIP is the connection policy. The SSRF red line (loopback,
-// link-local/cloud-metadata, unspecified, multicast — including their IPv6 and
-// IPv4-mapped IPv6 forms) is denied FIRST and cannot be overridden by any
-// allowlist; only the private ranges are soft-restricted and thus
-// allowlistable.
+// link-local/cloud-metadata, unspecified, multicast — including their IPv6,
+// IPv4-mapped IPv6 and NAT64/6to4 spellings) is denied FIRST and cannot be
+// overridden by any allowlist; the private and special-use ranges are
+// soft-restricted and thus allowlistable.
 func blockedIP(ip net.IP) bool {
 	if isHardDeniedIP(ip) {
 		return true

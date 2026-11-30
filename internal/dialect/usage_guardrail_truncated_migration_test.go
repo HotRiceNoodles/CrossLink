@@ -2,11 +2,13 @@ package dialect
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/crosslink/internal/model"
 	sqlite "github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -41,17 +43,18 @@ func migFile(t *testing.T, path string) []string {
 	return splitSQLStatements(string(raw))
 }
 
-// splitSQLStatements splits a .sql file into executable statements. The
-// migration files contain no triggers/procedures (verified), so splitting on
-// statement-terminating semicolons followed by a line end is safe; comment
-// lines travel with their statement, empty chunks are dropped.
+// splitSQLStatements splits a .sql file into executable statements: at a
+// semicolon that ends a line, except inside a dollar-quoted block (DO $$ … $$),
+// which the guarded PostgreSQL migrations use. Comment lines travel with their
+// statement, empty chunks are dropped.
 func splitSQLStatements(sqlText string) []string {
 	normalized := strings.ReplaceAll(sqlText, "\r\n", "\n")
-	var stmts []string
-	for _, chunk := range strings.Split(normalized, ";\n") {
-		body := strings.TrimSpace(chunk)
+	var stmts, chunk []string
+	flush := func() {
+		body := strings.TrimSpace(strings.Join(chunk, "\n"))
+		chunk = nil
 		if body == "" {
-			continue
+			return
 		}
 		// Drop chunks that are only comments/whitespace.
 		onlyComments := true
@@ -66,7 +69,44 @@ func splitSQLStatements(sqlText string) []string {
 			stmts = append(stmts, body)
 		}
 	}
+	inBlock, tag := false, ""
+	for _, line := range strings.Split(normalized, "\n") {
+		chunk = append(chunk, line)
+		for pos := 0; pos < len(line); {
+			if !inBlock {
+				m := dollarTag.FindStringIndex(line[pos:])
+				if m == nil {
+					break
+				}
+				tag, inBlock, pos = line[pos:][m[0]:m[1]], true, pos+m[1]
+				continue
+			}
+			idx := strings.Index(line[pos:], tag)
+			if idx < 0 {
+				break
+			}
+			inBlock, pos = false, pos+idx+len(tag)
+		}
+		if !inBlock && strings.HasSuffix(strings.TrimRight(line, " \t"), ";") {
+			flush()
+		}
+	}
+	flush()
 	return stmts
+}
+
+// dollarTag matches a PostgreSQL dollar-quote delimiter: $$ or $tag$.
+var dollarTag = regexp.MustCompile(`\$[A-Za-z_][A-Za-z_0-9]*\$|\$\$`)
+
+// The guarded PostgreSQL migrations wrap DDL in DO $$ … $$ blocks: a
+// semicolon inside the block must not end the statement.
+func TestSplitSQLStatements_DollarQuotedBlockStaysWhole(t *testing.T) {
+	stmts := splitSQLStatements("-- guard\nDO $$\nBEGIN\n  EXECUTE 'SELECT 1';\nEND $$;\nSELECT setval('organizations_id_seq', 1,\n  true);\nDO $body$\nBEGIN\n  EXECUTE 'SELECT 2';\nEND $body$;\n")
+	require.Equal(t, []string{
+		"-- guard\nDO $$\nBEGIN\n  EXECUTE 'SELECT 1';\nEND $$;",
+		"SELECT setval('organizations_id_seq', 1,\n  true);",
+		"DO $body$\nBEGIN\n  EXECUTE 'SELECT 2';\nEND $body$;",
+	}, stmts)
 }
 
 func applyMigrations(t *testing.T, db *gorm.DB, stmts []string, label string) {

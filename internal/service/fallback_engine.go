@@ -66,6 +66,10 @@ var streamMaxDuration atomic.Int64 // nanoseconds; 0 = disabled
 // SetStreamMaxDuration configures the whole-stream cap (<= 0 disables it).
 func SetStreamMaxDuration(d time.Duration) { streamMaxDuration.Store(int64(d)) }
 
+// StreamMaxDuration reports the configured whole-stream cap (0 = uncapped)
+// to callers that relay an upstream stream themselves.
+func StreamMaxDuration() time.Duration { return time.Duration(streamMaxDuration.Load()) }
+
 // FallbackEngine executes provider calls with fallback logic.
 type FallbackEngine struct {
 	health     *provider.HealthTracker

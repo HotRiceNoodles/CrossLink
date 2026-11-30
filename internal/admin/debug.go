@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/debug"
+	"github.com/crosslink/internal/debug/upstream"
 	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -175,7 +176,10 @@ func (h *DebugHandler) Get(c *gin.Context) {
 		respBody = truncateBody(tryPrettyJSON(entry.RespBody))
 	}
 
-	// Build upstream call summaries
+	// Build upstream call summaries. Headers are redacted AGAIN on output: the
+	// capture side (upstream.RedactHeaders) is the primary control, this is
+	// the backstop — a credential header missed there must never leave through
+	// the admin API.
 	var upstreamCalls []upstreamCallSummary
 	for i, uc := range entry.UpstreamCalls {
 		ucReqBody := truncateBody(tryPrettyJSON(uc.ReqBody))
@@ -187,10 +191,10 @@ func (h *DebugHandler) Get(c *gin.Context) {
 			BaseURL:     uc.BaseURL,
 			Method:      uc.Method,
 			Path:        uc.Path,
-			ReqHeaders:  normalizeHeaders(uc.ReqHeaders),
+			ReqHeaders:  normalizeHeaders(upstream.RedactHeaders(uc.ReqHeaders)),
 			ReqBody:     ucReqBody,
 			StatusCode:  uc.StatusCode,
-			RespHeaders: normalizeHeaders(uc.RespHeaders),
+			RespHeaders: normalizeHeaders(upstream.RedactHeaders(uc.RespHeaders)),
 			RespBody:    ucRespBody,
 			DurationMs:  uc.Duration.Milliseconds(),
 			Attempt:     uc.Attempt,
@@ -210,10 +214,10 @@ func (h *DebugHandler) Get(c *gin.Context) {
 			Path:          entry.Path,
 			Stream:        entry.Stream,
 			Truncated:     entry.Truncated,
-			ReqHeaders:    normalizeHeaders(entry.ReqHeaders),
+			ReqHeaders:    normalizeHeaders(upstream.RedactHeaders(entry.ReqHeaders)),
 			ReqBody:       reqBody,
 			RespStatus:    entry.RespStatus,
-			RespHeaders:   normalizeHeaders(entry.RespHeaders),
+			RespHeaders:   normalizeHeaders(upstream.RedactHeaders(entry.RespHeaders)),
 			RespBody:      respBody,
 			UpstreamCalls: upstreamCalls,
 		},

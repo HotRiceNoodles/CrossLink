@@ -130,9 +130,15 @@ func (h *Handler) HandleJSONRPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON-RPC request"})
 		return
 	}
+	if !h.svc.methodAllowed(req.Method) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "method not allowed: " + req.Method})
+		return
+	}
 
-	// Check tool permissions for tools/call
-	if req.Method == MethodToolsCall {
+	// Permission for every checked method (tools/call by tool name, tools/list
+	// by principal, enabled methods by their own name), then — for tools/call
+	// and the enabled methods — the content guardrail on the arguments.
+	if isPermissionCheckedMethod(req.Method) {
 		if err := h.checkPermission(c, serverName, &req); err != nil {
 			h.logToolCallAsync(c, serverName, &req, 0, 0, fmt.Errorf("permission: %s", err), "permission")
 			h.observeMCPCall(c, serverName, &req, nil) // toolset: denied attempt
@@ -151,7 +157,7 @@ func (h *Handler) HandleJSONRPC(c *gin.Context) {
 	}
 
 	start := time.Now()
-	resp, err := h.svc.ForwardRequest(c.Request.Context(), serverName, &req)
+	resp, err := h.svc.ForwardRequest(c.Request.Context(), callerOrg(c), serverName, &req)
 	duration := time.Since(start).Milliseconds()
 
 	if err != nil {
@@ -169,8 +175,8 @@ func (h *Handler) HandleJSONRPC(c *gin.Context) {
 		}
 	}
 
-	// Content guardrail: inspect (and possibly mask) the tool result before
-	// it is returned to the client.
+	// Content guardrail: inspect (and possibly mask) the result before it is
+	// returned to the client.
 	h.checkToolCallResult(c, &req, resp)
 
 	h.logToolCallAsync(c, serverName, &req, duration, outputSize, nil, "")
@@ -184,8 +190,12 @@ func (h *Handler) HandleJSONRPC(c *gin.Context) {
 // (status 0). Identity columns (org/team/user) come from the API key object —
 // MCP routes are key-authed and never carry a session user, so the key's
 // creator (CreatedByID) is the closest honest UserID.
+//
+// Audited methods: the tool protocol's list/call and every method enabled
+// beyond it (under its own name). Handshake, ping and client notices are
+// chatter and are not logged.
 func (h *Handler) logToolCallAsync(c *gin.Context, serverName string, req *JSONRPCRequest, duration int64, outputSize int, fwdErr error, blockedBy string) {
-	if req.Method != MethodToolsList && req.Method != MethodToolsCall {
+	if req.Method != MethodToolsList && req.Method != MethodToolsCall && !isExtendedMethod(req.Method) {
 		return
 	}
 
@@ -220,6 +230,9 @@ func (h *Handler) logToolCallAsync(c *gin.Context, serverName string, req *JSONR
 		if err := json.Unmarshal(req.Params, &params); err == nil {
 			toolLog.ToolName = params.Name
 		}
+	}
+	if isExtendedMethod(req.Method) {
+		toolLog.ToolName = req.Method // resources/read & friends are logged under their method name
 	}
 
 	if v, ok := c.Get("api_key"); ok {
@@ -280,8 +293,18 @@ func (h *Handler) HandleSSE(c *gin.Context) {
 		return
 	}
 
-	// Check tool permissions for tools/call
-	if req.Method == MethodToolsCall {
+	if !h.svc.methodAllowed(req.Method) {
+		c.Header("Content-Type", "text/event-stream")
+		c.Status(http.StatusOK)
+		fmt.Fprintf(c.Writer, "event: error\ndata: {\"error\":\"method not allowed\"}\n\n")
+		c.Writer.Flush()
+		return
+	}
+
+	// Permission for every checked method (tools/call by tool name, tools/list
+	// by principal, enabled methods by their own name), then — for tools/call
+	// and the enabled methods — the content guardrail on the arguments.
+	if isPermissionCheckedMethod(req.Method) {
 		if err := h.checkPermission(c, serverName, &req); err != nil {
 			h.logToolCallAsync(c, serverName, &req, 0, 0, fmt.Errorf("permission: %s", err), "permission")
 			h.observeMCPCall(c, serverName, &req, nil) // toolset: denied attempt
@@ -312,7 +335,7 @@ func (h *Handler) HandleSSE(c *gin.Context) {
 	}
 
 	start := time.Now()
-	resp, err := h.svc.ForwardRequest(c.Request.Context(), serverName, &req)
+	resp, err := h.svc.ForwardRequest(c.Request.Context(), callerOrg(c), serverName, &req)
 	duration := time.Since(start).Milliseconds()
 	if err != nil {
 		slog.Error("MCP forward failed", "server", serverName, "method", req.Method, "error", err)
@@ -347,35 +370,68 @@ func (h *Handler) HandleSSE(c *gin.Context) {
 	c.Writer.Flush()
 }
 
+// callerOrg is the caller's tenant scope on the data plane (audit #7): nil is
+// the platform scope, used only for the config auth key (a root credential);
+// otherwise the API key's org — 0 for an org-less key, which may then reach
+// platform-global servers only.
+func callerOrg(c *gin.Context) *int64 {
+	if v, ok := c.Get("auth_via"); ok && v == "config" {
+		return nil
+	}
+	_, _, orgID := mcpIdentity(c)
+	return &orgID
+}
+
+// checkPermission authorizes a tools/call by tool name, a tools/list by the
+// principal alone, and any method enabled beyond the core tool protocol by
+// its own name, against the server's permission rules.
 func (h *Handler) checkPermission(c *gin.Context, serverName string, req *JSONRPCRequest) error {
 	srv, _, ok := h.svc.registry.Get(serverName)
 	if !ok {
 		return nil // server not found will be caught by ForwardRequest
 	}
-
-	var toolName string
-	var params struct {
-		Name string `json:"name"`
-	}
-	if req.Params != nil && json.Unmarshal(req.Params, &params) == nil {
-		toolName = params.Name
-	}
-	if toolName == "" {
-		return fmt.Errorf("tools/call requires a tool name")
+	if org := callerOrg(c); org != nil && srv.OrgID != nil && *srv.OrgID != *org {
+		// Not this caller's server. ForwardRequest refuses it with the same
+		// answer as an unknown name; a permission verdict here (403 when the
+		// server has rules, 502 when it has none) would betray that the name
+		// exists (audit #7).
+		return nil
 	}
 
-	var apiKeyID int64
-	var teamID *int64
+	if req.Method == MethodToolsList {
+		return h.svc.CheckListPermission(c.Request.Context(), srv.ID, apiKeyIDOf(c), teamIDOf(c))
+	}
+
+	toolName := req.Method
+	if req.Method == MethodToolsCall {
+		var params struct {
+			Name string `json:"name"`
+		}
+		if req.Params != nil && json.Unmarshal(req.Params, &params) == nil {
+			toolName = params.Name
+		}
+		if toolName == "" {
+			return fmt.Errorf("tools/call requires a tool name")
+		}
+	}
+
+	return h.svc.CheckToolPermission(c.Request.Context(), srv.ID, apiKeyIDOf(c), teamIDOf(c), toolName)
+}
+
+func apiKeyIDOf(c *gin.Context) int64 {
 	if keyID, ok := c.Get("api_key_id"); ok {
 		if id, ok := keyID.(int64); ok {
-			apiKeyID = id
+			return id
 		}
 	}
+	return 0
+}
+
+func teamIDOf(c *gin.Context) *int64 {
 	if key, ok := c.Get("api_key"); ok {
 		if ak, ok := key.(*model.APIKey); ok && ak.TeamID != nil {
-			teamID = ak.TeamID
+			return ak.TeamID
 		}
 	}
-
-	return h.svc.CheckToolPermission(c.Request.Context(), srv.ID, apiKeyID, teamID, toolName)
+	return nil
 }

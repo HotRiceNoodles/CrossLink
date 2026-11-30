@@ -120,6 +120,21 @@ func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy 
 						denyDisabledOrg(c)
 						return
 					}
+					// IP binding applies here exactly as on the normal path
+					// (audit #14): the replay runs from the gateway host, an
+					// address an IP-bound key was never allowed from, so such a
+					// key is refused instead of being usable through the debug
+					// surface. nil policy (Noop in Community) changes nothing.
+					if policy != nil {
+						if err := policy.Check(key, c.ClientIP(), ParseAcceptLang(c.GetHeader("Accept-Language"))); err != nil {
+							c.JSON(http.StatusForbidden, gin.H{
+								"type":  "error",
+								"error": gin.H{"type": "permission_error", "message": "forbidden"},
+							})
+							c.Abort()
+							return
+						}
+					}
 					// Replay is a re-run as the original key: the window
 					// verdict must match the normal path (deny is deny, even
 					// for the debug replay surface).
@@ -157,7 +172,7 @@ func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy 
 				c.Set("api_key_id", key.ID)
 				// IP binding (Pro/Enterprise). NoopPolicy in Community is a no-op.
 				if policy != nil {
-					if err := policy.Check(key, c.ClientIP(), parseAcceptLang(c.GetHeader("Accept-Language"))); err != nil {
+					if err := policy.Check(key, c.ClientIP(), ParseAcceptLang(c.GetHeader("Accept-Language"))); err != nil {
 						allowedCount := 0
 						if len(key.AllowedIPs) > 0 {
 							var ips []string
@@ -239,10 +254,12 @@ func FormatWallClock(t time.Time, tz string) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// parseAcceptLang maps an Accept-Language header to a template locale.
+// ParseAcceptLang maps an Accept-Language header to a template locale.
 // Returns "zh-CN" for any header containing "zh", otherwise "en".
 // Empty header defaults to "zh-CN" to match the key-email dispatch convention.
-func parseAcceptLang(header string) string {
+// Exported for the other key-authenticated entry (MCP), which hands the
+// locale to the same IP-binding policy.
+func ParseAcceptLang(header string) string {
 	if header == "" || strings.Contains(header, "zh") {
 		return "zh-CN"
 	}
@@ -281,9 +298,14 @@ func RequireModel() gin.HandlerFunc {
 			return
 		}
 
-		// Multipart requests cannot be JSON-parsed for model extraction.
-		// Skip body read entirely to avoid truncating large file uploads.
-		if strings.HasPrefix(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
+		// File-upload routes carry the model in a form field, which cannot be
+		// JSON-parsed — for those, skip the body read entirely to avoid
+		// truncating large uploads. The exemption is decided by the ROUTE,
+		// never by the client-supplied Content-Type: a JSON route with a
+		// spoofed multipart header used to skip this check altogether and let
+		// a model-restricted key call any model (audit #10).
+		if isFileUploadPath(c.Request.URL.Path) &&
+			strings.HasPrefix(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
 			c.Next()
 			return
 		}

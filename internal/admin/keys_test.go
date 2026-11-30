@@ -135,6 +135,43 @@ func TestKeyHandler_Import_PerItemResultsAndPlaintextNotInResponse(t *testing.T)
 	}
 }
 
+// Audit #3: the imported key's team must come from the session, like Create.
+// It used to be taken per item from the request body, so any holder of
+// key:import could park a key in another tenant's team.
+func TestKeyHandler_Import_TeamComesFromSessionNotBody(t *testing.T) {
+	t.Parallel()
+	keySvc, _ := defaultKeyMocks()
+	var got *service.ImportKeysInput
+	keySvc.importFn = func(ctx context.Context, input *service.ImportKeysInput) []service.ImportKeyResult {
+		got = input
+		return nil
+	}
+	h := newKeyHandler(keySvc, nil)
+
+	body := map[string]any{
+		"keys": []map[string]any{
+			// A foreign team id in the body: unknown fields are ignored.
+			{"key": "sk-vendor-key-cccccccccc", "team_id": 999},
+		},
+	}
+	c, w := newTestContext(t, http.MethodPost, "/api/v1/keys/import", body)
+	setAdminContext(c, 1, 1, model.RoleMember)
+	c.Set("org_id", int64(7))
+	c.Set("team_id", int64(7))
+
+	h.Import(c)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	if got == nil {
+		t.Fatal("import service was not called")
+	}
+	if got.OrgID != 7 || got.TeamID != 7 {
+		t.Errorf("import scoped to org=%d team=%d, want the session's org=7 team=7 (body team_id must be ignored)", got.OrgID, got.TeamID)
+	}
+}
+
 func TestKeyHandler_Import_EmptyBatchRejected(t *testing.T) {
 	t.Parallel()
 	keySvc, _ := defaultKeyMocks()

@@ -64,12 +64,13 @@ type guardUserRow struct {
 	Status              int16
 	ForcePasswordChange bool
 	OrgID               *int64
+	TokenVersion        int
 }
 
 func fetchGuardUser(db *gorm.DB, query string, arg any) *guardUserRow {
 	var row guardUserRow
 	err := db.Model(&model.User{}).
-		Select("id", "username", "password_hash", "role_id", "status", "force_password_change", "org_id").
+		Select("id", "username", "password_hash", "role_id", "status", "force_password_change", "org_id", "token_version").
 		Where(query, arg).
 		Scan(&row).Error
 	if err != nil || row.ID == 0 {
@@ -179,7 +180,7 @@ func (a *App) handleAdminLogin(c *gin.Context) {
 	if u.OrgID != nil {
 		orgID = *u.OrgID
 	}
-	token, err := admin.GenerateToken(&model.User{ID: u.ID, Username: u.Username, RoleID: u.RoleID},
+	token, err := admin.GenerateToken(&model.User{ID: u.ID, Username: u.Username, RoleID: u.RoleID, TokenVersion: u.TokenVersion},
 		guardRoleName(a.DB, u.RoleID), 0, orgID, "", a.Cfg.Admin, a.CP)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"code": "token_failed", "message": err.Error()}})
@@ -229,8 +230,10 @@ func (a *App) handleChangeForcedPassword(c *gin.Context) {
 		return
 	}
 	// Updates 只触碰给定列（+updated_at），不整行回写。
+	// 改密让本用户的 token_version 前进：此前签发的 token 随即失效（审计 #15 / #24），
+	// 下面签发的新 token 带新版本。
 	if err := a.DB.Model(&model.User{}).Where("id = ?", userID).
-		Updates(map[string]any{"password_hash": string(hash), "force_password_change": false}).Error; err != nil {
+		Updates(map[string]any{"password_hash": string(hash), "force_password_change": false, "token_version": gorm.Expr("token_version + 1")}).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"code": "update_failed", "message": "failed to update password"}})
 		return
 	}
@@ -240,7 +243,7 @@ func (a *App) handleChangeForcedPassword(c *gin.Context) {
 		orgID = *u.OrgID
 	}
 	roleName := guardRoleName(a.DB, u.RoleID)
-	token, err := admin.GenerateToken(&model.User{ID: u.ID, Username: u.Username, RoleID: u.RoleID},
+	token, err := admin.GenerateToken(&model.User{ID: u.ID, Username: u.Username, RoleID: u.RoleID, TokenVersion: u.TokenVersion + 1},
 		roleName, 0, orgID, "", a.Cfg.Admin, a.CP)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"code": "token_failed", "message": err.Error()}})

@@ -83,7 +83,7 @@ func TestBehaviorTablesMigration(t *testing.T) {
 				EntityType: "key", EntityID: 1, Metric: "request_rate", BucketKey: "9",
 				P50: 10, P90: 20, P99: 25, EWMA: 11, EWMAVar: 4, ObsCount: 14,
 				WindowStart: now.Add(-28 * 24 * time.Hour), WindowEnd: now,
-				ModelVersion: 1,
+				ModelVersion: 1, ComputedAt: now,
 			}
 			if err := p.db.Create(bl).Error; err != nil {
 				t.Fatalf("insert baseline: %v", err)

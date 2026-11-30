@@ -10,6 +10,17 @@ import (
 // GatewayMetricsAuth protects the /metrics endpoint with the gateway auth key.
 func GatewayMetricsAuth(authKey string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// No key configured → fail closed. With authKey == "" a request that
+		// sends no credential at all compares "" against "" and passes
+		// (ConstantTimeCompare returns 1), which exposed metrics — and, behind
+		// the same auth, pprof — on every deployment leaving the key empty,
+		// the default (audit #29).
+		if authKey == "" {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error": "metrics endpoint disabled: no auth key configured",
+			})
+			return
+		}
 		key := c.GetHeader("Authorization")
 		if len(key) > 7 && key[:7] == "Bearer " {
 			key = key[7:]

@@ -52,7 +52,7 @@ func newStreamTest(t *testing.T, maxEntries int) (*gin.Engine, *App, string, *go
 		Idem:     newIdemStore(time.Minute, 1000),
 		Limiter:  NewIngestRateLimiter(nil, 6000, 6000),
 	}
-	a.Streams = NewStreamStore(time.Minute, maxEntries, func(req *DetectRequest) { a.Pipeline.SubmitAsync(req) })
+	a.Streams = NewStreamStore(time.Minute, maxEntries, 0, func(req *DetectRequest) { a.Pipeline.SubmitAsync(req) })
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	a.registerIngestRoutes(r)

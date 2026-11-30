@@ -105,7 +105,7 @@ func GetAdapterMeta(adapterType string) *AdapterMeta {
 //   - an unregistered type (an overlay shell under a community build, where
 //     its factory never ran) is allowed — the runtime gate decides.
 func AdapterServesResponses(adapterType string, extraConfig []byte) bool {
-	if adapterType == "anthropic" || extractProtocol(extraConfig) == "anthropic" {
+	if speaksAnthropic(adapterType, extraConfig) {
 		return false
 	}
 	meta := GetAdapterMeta(adapterType)
@@ -123,6 +123,13 @@ func AdapterServesResponses(adapterType string, extraConfig []byte) bool {
 		}
 	}
 	return false
+}
+
+// speaksAnthropic reports whether a provider talks the Anthropic protocol,
+// natively or through api_protocol — the only case in which extra_config's
+// api_version is an Anthropic version.
+func speaksAnthropic(adapterType string, extraConfig []byte) bool {
+	return adapterType == "anthropic" || extractProtocol(extraConfig) == "anthropic"
 }
 
 // extractProtocol reads api_protocol from ExtraConfig JSON, defaults to "openai".
@@ -273,12 +280,15 @@ func ValidatePollConfig(extraConfig []byte) error {
 
 // ValidateCommonExtraConfig runs the pre-persist validations shared by every
 // provider write path (admin CRUD, onboarding wizard, import): the
-// adapter-agnostic keys every protocol implementation honors. Add new
-// version-gated or range-checked keys here so all entries fail identically
-// before a row is persisted.
-func ValidateCommonExtraConfig(extraConfig []byte) error {
-	if err := ValidateAnthropicAPIVersion(extraConfig); err != nil {
-		return err
+// adapter-agnostic keys every protocol implementation honors, plus api_version
+// where that key is an Anthropic version — Azure OpenAI has a field of the same
+// name with its own values. Add new version-gated or range-checked keys here so
+// all entries fail identically before a row is persisted.
+func ValidateCommonExtraConfig(adapterType string, extraConfig []byte) error {
+	if speaksAnthropic(adapterType, extraConfig) {
+		if err := ValidateAnthropicAPIVersion(extraConfig); err != nil {
+			return err
+		}
 	}
 	if err := ValidateHTTPTimeout(extraConfig); err != nil {
 		return err

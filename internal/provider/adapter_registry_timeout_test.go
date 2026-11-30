@@ -116,25 +116,32 @@ func TestValidatePollConfig(t *testing.T) {
 func TestValidateCommonExtraConfig(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		name    string
-		extra   string
-		wantErr bool
+		name        string
+		adapterType string
+		extra       string
+		wantErr     bool
 	}{
-		{"both valid", `{"api_version":"2026-10-21","http_timeout_seconds":60}`, false},
-		{"bad version", `{"api_version":"nope","http_timeout_seconds":60}`, true},
-		{"bad timeout", `{"api_version":"2023-06-01","http_timeout_seconds":9999}`, true},
-		{"both bad reports version first", `{"api_version":"nope","http_timeout_seconds":9999}`, true},
-		{"bad poll timeout reaches aggregator", `{"http_timeout_seconds":60,"poll_timeout_seconds":5}`, true},
-		{"all keys valid", `{"http_timeout_seconds":60,"poll_timeout_seconds":300,"poll_interval_ms":2000,"poll_max_interval_ms":8000}`, false},
-		{"empty", ``, false},
+		{"both valid", "anthropic", `{"api_version":"2026-10-21","http_timeout_seconds":60}`, false},
+		{"bad version", "anthropic", `{"api_version":"nope","http_timeout_seconds":60}`, true},
+		{"bad timeout", "anthropic", `{"api_version":"2023-06-01","http_timeout_seconds":9999}`, true},
+		{"both bad reports version first", "anthropic", `{"api_version":"nope","http_timeout_seconds":9999}`, true},
+		{"bad poll timeout reaches aggregator", "anthropic", `{"http_timeout_seconds":60,"poll_timeout_seconds":5}`, true},
+		{"all keys valid", "anthropic", `{"http_timeout_seconds":60,"poll_timeout_seconds":300,"poll_interval_ms":2000,"poll_max_interval_ms":8000}`, false},
+		{"empty", "anthropic", ``, false},
+		// api_version belongs to whichever protocol the adapter speaks: the
+		// Anthropic list must not be imposed on adapters that have their own.
+		{"azure keeps its own api_version", "azure_openai", `{"api_version":"2024-02-15-preview","deployment_name":"d1"}`, false},
+		{"openai api_version is not anthropic's", "openai_compatible", `{"api_version":"nope"}`, false},
+		{"protocol switch to anthropic is checked", "openai_compatible", `{"api_protocol":"anthropic","api_version":"nope"}`, true},
+		{"protocol switch to anthropic accepts a listed version", "openai_compatible", `{"api_protocol":"anthropic","api_version":"2026-10-21"}`, false},
 	}
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := ValidateCommonExtraConfig([]byte(tc.extra))
+			err := ValidateCommonExtraConfig(tc.adapterType, []byte(tc.extra))
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("ValidateCommonExtraConfig(%q) error = %v, wantErr %v", tc.extra, err, tc.wantErr)
+				t.Fatalf("ValidateCommonExtraConfig(%q, %q) error = %v, wantErr %v", tc.adapterType, tc.extra, err, tc.wantErr)
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -181,6 +182,11 @@ func (h *ModelHandler) Create(c *gin.Context) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "model:create", "model", "", m.ModelName, service.AuditDetail(map[string]any{"reason": "internal_error", "error": err.Error()}))
 		}
+		if errors.Is(err, repository.ErrProviderNotOwned) {
+			// A tenant may not add mappings to a platform-global provider.
+			errorResp(c, http.StatusNotFound, ErrNotFound, "provider not found")
+			return
+		}
 		internalErr(c, err, "create model failed")
 		return
 	}
@@ -218,6 +224,10 @@ func (h *ModelHandler) Delete(c *gin.Context) {
 	if err := h.repo.Delete(c.Request.Context(), id, orgID); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "model:delete", "model", fmt.Sprintf("%d", id), m.ModelName, service.AuditDetail(map[string]any{"reason": "internal_error", "error": err.Error()}))
+		}
+		if errors.Is(err, repository.ErrProviderModelNotOwned) {
+			errorResp(c, http.StatusNotFound, ErrNotFound, "not found")
+			return
 		}
 		internalErr(c, err, "delete model failed")
 		return
@@ -381,6 +391,12 @@ func (h *ModelHandler) Update(c *gin.Context) {
 	if err := h.repo.Update(c.Request.Context(), m, orgID); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "model:update", "model", fmt.Sprintf("%d", id), m.ModelName, service.AuditDetail(map[string]any{"reason": "internal_error", "error": err.Error()}))
+		}
+		if errors.Is(err, repository.ErrProviderModelNotOwned) {
+			// Readable is not writable: a platform-global mapping stays the
+			// platform's to change (audit #25).
+			errorResp(c, http.StatusNotFound, ErrNotFound, "not found")
+			return
 		}
 		internalErr(c, err, "update model failed")
 		return

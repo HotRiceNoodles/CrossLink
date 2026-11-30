@@ -36,7 +36,7 @@ func TestTemplateRegistrySync_CrossInstanceInvalidate(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 
 	// B caches "v1".
-	got, ok := regB.Get(ctx, "summarize")
+	got, ok := regB.Get(ctx, "summarize", PlatformScope)
 	require.True(t, ok)
 	require.Equal(t, "v1", got.SystemPrompt)
 
@@ -48,7 +48,7 @@ func TestTemplateRegistrySync_CrossInstanceInvalidate(t *testing.T) {
 
 	// Wait for B to receive + invalidate.
 	require.Eventually(t, func() bool {
-		got, ok := regB.Get(ctx, "summarize")
+		got, ok := regB.Get(ctx, "summarize", PlatformScope)
 		return ok && got.SystemPrompt == "v2"
 	}, time.Second, 20*time.Millisecond, "B should see v2 after cross-instance invalidate")
 }
@@ -66,12 +66,12 @@ func TestTemplateRegistrySync_NotifyReloadInvalidatesLocally(t *testing.T) {
 
 	reg := NewTemplateRegistry(db)
 	sync := NewTemplateRegistrySync(rdb, reg, db)
-	reg.Get(context.Background(), "translate") // cache "orig"
+	reg.Get(context.Background(), "translate", PlatformScope) // cache "orig"
 
 	db.Model(&model.PromptTemplate{}).Where("name = ?", "translate").Update("system_prompt", "new")
 	sync.NotifyReload("translate") // local invalidate + publish
 
-	got, ok := reg.Get(context.Background(), "translate")
+	got, ok := reg.Get(context.Background(), "translate", PlatformScope)
 	require.True(t, ok)
 	assert.Equal(t, "new", got.SystemPrompt, "originator must see fresh value after NotifyReload")
 }

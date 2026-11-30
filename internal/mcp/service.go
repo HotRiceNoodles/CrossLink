@@ -159,6 +159,13 @@ func (s *MCPService) UpdateServer(ctx context.Context, srv *MCPServer) error {
 		return err
 	}
 	s.InvalidateToolCache(srv.Name)
+	// A disabled server must leave the data plane: keeping it registered made
+	// enabled=false meaningless as a kill switch until the row was deleted
+	// (audit #17).
+	if !srv.Enabled {
+		s.registry.Unregister(srv.Name)
+		return nil
+	}
 	tr := s.createTransport(srv)
 	return s.registry.Register(ctx, srv, tr)
 }
@@ -173,13 +180,26 @@ func (s *MCPService) DeleteServer(ctx context.Context, orgID int64, id int64) er
 	return s.repo.Delete(ctx, id)
 }
 
-func (s *MCPService) ForwardRequest(ctx context.Context, serverName string, req *JSONRPCRequest) (*JSONRPCResponse, error) {
-	_, tr, ok := s.registry.Get(serverName)
-	if !ok {
-		return nil, fmt.Errorf("MCP server %q not found or inactive", serverName)
+// notFoundError is what a caller learns about a server it may not use:
+// identical to the answer for a name that does not exist.
+func notFoundError(serverName string) error {
+	return fmt.Errorf("MCP server %q not found or inactive", serverName)
+}
+
+// ForwardRequest proxies one JSON-RPC request to the named server.
+//
+// callerOrg scopes the data plane to the caller's tenant: a non-nil value may
+// only reach servers owned by that org or platform-global ones (org_id NULL);
+// nil is the platform scope. Without it any valid API key could call any
+// tenant's server by name — names are globally unique and the registry holds
+// every org's servers (audit #7).
+func (s *MCPService) ForwardRequest(ctx context.Context, callerOrg *int64, serverName string, req *JSONRPCRequest) (*JSONRPCResponse, error) {
+	srv, tr, ok := s.registry.Get(serverName)
+	if !ok || tr == nil {
+		return nil, notFoundError(serverName)
 	}
-	if tr == nil {
-		return nil, fmt.Errorf("MCP server %q has no transport", serverName)
+	if callerOrg != nil && srv.OrgID != nil && *srv.OrgID != *callerOrg {
+		return nil, notFoundError(serverName)
 	}
 
 	timeout := s.effMCP().RequestTimeout
@@ -226,7 +246,8 @@ func (s *MCPService) GetServerTools(ctx context.Context, serverName string) ([]i
 			ID:      json.RawMessage(`"tools-list"`),
 			Method:  MethodToolsList,
 		}
-		resp, err := s.ForwardRequest(ctx, serverName, req)
+		// The service's own inventory refresh is not a tenant call.
+		resp, err := s.ForwardRequest(ctx, nil, serverName, req)
 		if err != nil {
 			return nil, err
 		}
@@ -289,6 +310,11 @@ func (s *MCPService) LoadFromDB(ctx context.Context) error {
 	}
 	for i := range servers {
 		srv := &servers[i]
+		// Disabled servers stay out of the data plane (audit #17).
+		if !srv.Enabled {
+			slog.Info("skipped disabled MCP server", "name", srv.Name)
+			continue
+		}
 		tr := s.createTransport(srv)
 		if err := s.registry.Register(ctx, srv, tr); err != nil {
 			slog.Error("failed to register MCP server", "name", srv.Name, "error", err)
@@ -475,26 +501,9 @@ func (s *MCPService) StartLogCleanup(ctx context.Context) {
 // Returns nil if allowed, or an error describing the denial.
 // If no permissions are configured for the server, all access is allowed.
 func (s *MCPService) CheckToolPermission(ctx context.Context, serverID int64, apiKeyID int64, teamID *int64, toolName string) error {
-	// Try permission cache first (60s TTL)
-	var perms []MCPServerPermission
-	s.permCache.mu.RLock()
-	if entry, ok := s.permCache.items[serverID]; ok && time.Now().Before(entry.expiresAt) {
-		perms = entry.perms
-	}
-	s.permCache.mu.RUnlock()
-
-	if perms == nil {
-		var err error
-		perms, err = s.repo.ListPermissions(ctx, serverID)
-		if err != nil {
-			return fmt.Errorf("permission check unavailable: %w", err)
-		}
-		s.permCache.mu.Lock()
-		s.permCache.items[serverID] = &permCacheEntry{
-			perms:     perms,
-			expiresAt: time.Now().Add(10 * time.Second),
-		}
-		s.permCache.mu.Unlock()
+	perms, err := s.serverPermissions(ctx, serverID)
+	if err != nil {
+		return fmt.Errorf("permission check unavailable: %w", err)
 	}
 
 	if len(perms) == 0 {
@@ -502,16 +511,7 @@ func (s *MCPService) CheckToolPermission(ctx context.Context, serverID int64, ap
 	}
 
 	for _, perm := range perms {
-		matched := false
-		switch perm.PrincipalType {
-		case "key":
-			matched = perm.PrincipalID == apiKeyID
-		case "team":
-			if teamID != nil {
-				matched = perm.PrincipalID == *teamID
-			}
-		}
-		if !matched {
+		if !principalMatches(perm, apiKeyID, teamID) {
 			continue
 		}
 
@@ -547,5 +547,62 @@ func (s *MCPService) CheckToolPermission(ctx context.Context, serverID int64, ap
 		return nil // matched principal, no tool restrictions
 	}
 
+	return fmt.Errorf("no matching permission rule for this principal")
+}
+
+// serverPermissions returns a server's rules through the short-lived cache.
+func (s *MCPService) serverPermissions(ctx context.Context, serverID int64) ([]MCPServerPermission, error) {
+	var perms []MCPServerPermission
+	s.permCache.mu.RLock()
+	if entry, ok := s.permCache.items[serverID]; ok && time.Now().Before(entry.expiresAt) {
+		perms = entry.perms
+	}
+	s.permCache.mu.RUnlock()
+
+	if perms == nil {
+		var err error
+		perms, err = s.repo.ListPermissions(ctx, serverID)
+		if err != nil {
+			return nil, err
+		}
+		s.permCache.mu.Lock()
+		s.permCache.items[serverID] = &permCacheEntry{
+			perms:     perms,
+			expiresAt: time.Now().Add(10 * time.Second),
+		}
+		s.permCache.mu.Unlock()
+	}
+	return perms, nil
+}
+
+// principalMatches reports whether a rule names this key, or its team.
+func principalMatches(perm MCPServerPermission, apiKeyID int64, teamID *int64) bool {
+	switch perm.PrincipalType {
+	case "key":
+		return perm.PrincipalID == apiKeyID
+	case "team":
+		return teamID != nil && perm.PrincipalID == *teamID
+	}
+	return false
+}
+
+// CheckListPermission reports whether the principal may discover a server's
+// tools. Discovery is not usage: a server without rules is open, and any rule
+// that names the principal admits the listing — which tools it may then call
+// is the tools/call check's decision. Only a principal no rule names is
+// refused, as its tools/call would be (audit #8).
+func (s *MCPService) CheckListPermission(ctx context.Context, serverID int64, apiKeyID int64, teamID *int64) error {
+	perms, err := s.serverPermissions(ctx, serverID)
+	if err != nil {
+		return fmt.Errorf("permission check unavailable: %w", err)
+	}
+	if len(perms) == 0 {
+		return nil // no permissions configured = open access
+	}
+	for _, perm := range perms {
+		if principalMatches(perm, apiKeyID, teamID) {
+			return nil
+		}
+	}
 	return fmt.Errorf("no matching permission rule for this principal")
 }

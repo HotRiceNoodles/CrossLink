@@ -70,13 +70,24 @@ func ContextAssembler(reg *service.TemplateRegistry, hook AssemblerHook) gin.Han
 		}
 		variables, _ := xcMap["variables"].(map[string]any)
 
-		tpl, ok := reg.Get(c.Request.Context(), name)
+		// Tenant scope (audit #21): the template must belong to the caller's
+		// org or be platform-global. The registry resolved by name alone — and
+		// names are globally unique — so any key could assemble its requests
+		// from another tenant's private system prompt.
+		scopeOrg := int64(0) // an org-less key sees platform-global templates only
+		if key := GetAPIKeyFromContext(c); key == nil {
+			scopeOrg = service.PlatformScope // the config auth key is a root credential
+		} else if key.OrgID != nil {
+			scopeOrg = *key.OrgID
+		}
+		tpl, ok := reg.Get(c.Request.Context(), name, scopeOrg)
 		if !ok {
 			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error_code": "template_not_found", "error": "prompt template not found: " + name})
 			return
 		}
 		// Commercial seam: enterprise overlay may register a hook to enforce
-		// per-Key/Team template permissions. nil in Community (no-op).
+		// finer per-Key/Team template permissions on top of the org scope.
+		// nil in Community (no-op).
 		if hook != nil {
 			if err := hook(c, tpl, variables); err != nil {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error_code": "template_not_allowed", "error": err.Error()})

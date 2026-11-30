@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -106,7 +107,11 @@ func (h *AdminHandler) Create(c *gin.Context) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "mcp_server:create", "mcp_server", "", srv.Name, service.AuditDetail(map[string]any{"reason": "create_failed", "error": err.Error()}))
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		// The raw database error echoes constraint names and — through "name
+		// already exists" — lets any holder of mcp:create probe which server
+		// names other tenants registered (names are globally unique). The
+		// detail goes to the audit log only.
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to create server; the name may already be taken"})
 		return
 	}
 
@@ -329,9 +334,23 @@ func (h *AdminHandler) encryptJSONSensitiveFields(raw json.RawMessage) (datatype
 	return datatypes.JSON(out), nil
 }
 
+// requireOwnedServer resolves the :id path parameter to a server that belongs
+// to the caller's org (0 = platform scope), answering 404 itself otherwise.
+// Every server endpoint goes through it — the permission endpoints used to
+// skip it and acted on any server id (audit #6).
+func (h *AdminHandler) requireOwnedServer(c *gin.Context) bool {
+	if _, err := h.svc.GetServer(c.Request.Context(), admin.GetOrgID(c), parseIDParam(c)); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
+		return false
+	}
+	return true
+}
+
 func (h *AdminHandler) ListPermissions(c *gin.Context) {
-	id := parseIDParam(c)
-	perms, err := h.svc.repo.ListPermissions(c.Request.Context(), id)
+	if !h.requireOwnedServer(c) {
+		return
+	}
+	perms, err := h.svc.repo.ListPermissions(c.Request.Context(), parseIDParam(c))
 	if err != nil {
 		slog.Error("list MCP permissions", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
@@ -349,6 +368,9 @@ type createPermissionInput struct {
 
 func (h *AdminHandler) CreatePermission(c *gin.Context) {
 	serverID := parseIDParam(c)
+	if !h.requireOwnedServer(c) {
+		return
+	}
 	var input createPermissionInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		if h.auditSvc != nil {
@@ -370,9 +392,16 @@ func (h *AdminHandler) CreatePermission(c *gin.Context) {
 		perm.DenyTools = datatypes.JSON(input.DenyTools)
 	}
 
-	if err := h.svc.repo.CreatePermission(c.Request.Context(), perm); err != nil {
+	// The server is the caller's; the principal must be of the caller's org
+	// too (service.CreatePermission), otherwise a rule could grant another
+	// tenant's key rights here or describe it to the caller.
+	if err := h.svc.CreatePermission(c.Request.Context(), admin.GetOrgID(c), perm); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "mcp_permission:create", "mcp_permission", c.Param("id"), "", service.AuditDetail(map[string]any{"reason": "create_failed", "principal_type": input.PrincipalType, "principal_id": input.PrincipalID, "error": err.Error()}))
+		}
+		if errors.Is(err, ErrPrincipalNotAccessible) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "principal not found"})
+			return
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -384,6 +413,9 @@ func (h *AdminHandler) CreatePermission(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"data": perm})
 }
 
+// DeletePermission removes one rule. The rule must sit on a server of the
+// caller's org: the path :id used to be decorative and the delete ran on the
+// permission id alone, so any rule in the instance could be removed.
 func (h *AdminHandler) DeletePermission(c *gin.Context) {
 	pid, _ := strconv.ParseInt(c.Param("pid"), 10, 64)
 	if pid == 0 {
@@ -393,14 +425,14 @@ func (h *AdminHandler) DeletePermission(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid permission id"})
 		return
 	}
-	if err := h.svc.repo.DeletePermission(c.Request.Context(), pid); err != nil {
+	serverID := parseIDParam(c)
+	if err := h.svc.DeletePermission(c.Request.Context(), admin.GetOrgID(c), pid); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "mcp_permission:delete", "mcp_permission", c.Param("pid"), "", service.AuditDetail(map[string]any{"reason": "not_found", "error": err.Error()}))
 		}
 		c.JSON(http.StatusNotFound, gin.H{"error": "permission not found"})
 		return
 	}
-	serverID := parseIDParam(c)
 	h.svc.InvalidatePermCache(serverID)
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "mcp_permission:delete", "mcp_permission", c.Param("pid"), "", service.AuditDetail(map[string]any{"server_id": serverID}))

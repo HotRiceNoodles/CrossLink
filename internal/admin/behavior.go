@@ -31,15 +31,48 @@ func NewBehaviorHandler(db *gorm.DB, auditSvc *service.AuditService, enabledFn f
 	return &BehaviorHandler{db: db, auditSvc: auditSvc, enabledFn: enabledFn}
 }
 
+// behaviorEntityCondition is the tenant scope for the behavior tables keyed
+// by (entity_type, entity_id) — rollups, baselines, seen categories and
+// fingerprints carry no org_id of their own. An entity is visible when it is
+// the caller's org itself, or an API key that belongs to that org. The
+// platform admin sees everything; ok is false when the caller is a non-admin
+// without an org, who must see nothing at all.
+func behaviorEntityCondition(c *gin.Context) (cond string, args []any, ok bool) {
+	if IsAdmin(c) {
+		return "", nil, true
+	}
+	orgID := GetOrgID(c)
+	if orgID <= 0 {
+		return "1 = 0", nil, true
+	}
+	return "(entity_type = 'org' AND entity_id = ?) OR (entity_type = 'key' AND entity_id IN (SELECT id FROM api_keys WHERE org_id = ?))",
+		[]any{orgID, orgID}, true
+}
+
+// behaviorEntityScope is behaviorEntityCondition applied to a query builder.
+func behaviorEntityScope(query *gorm.DB, c *gin.Context) *gorm.DB {
+	cond, args, ok := behaviorEntityCondition(c)
+	if !ok {
+		return query.Where("1 = 0")
+	}
+	if cond == "" {
+		return query
+	}
+	return query.Where(cond, args...)
+}
+
 // Status GET /admin/api/behavior/status —— 部署诊断入口（五轮验收 ①）：
 // 回答"已安装但为什么没在学习"——enabled 开关、作业锁活性（租约是否新鲜）、
 // 各表计数、最近一轮学习时间与 staleness 判定（>2h 无新快照即 stale）。
+// 平台管理员看全局；其他调用方只看本组织的实体，作业锁属全局运行态不返回。
 func (h *BehaviorHandler) Status(c *gin.Context) {
 	ctx := c.Request.Context()
 	now := time.Now().UTC()
 
 	var locks []model.BehaviorJobLock
-	_ = h.db.WithContext(ctx).Find(&locks).Error
+	if IsAdmin(c) {
+		_ = h.db.WithContext(ctx).Find(&locks).Error
+	}
 	jobs := make([]gin.H, 0, len(locks))
 	for _, l := range locks {
 		jobs = append(jobs, gin.H{
@@ -47,22 +80,29 @@ func (h *BehaviorHandler) Status(c *gin.Context) {
 			"lease_until": l.LeaseUntil, "lease_active": l.LeaseUntil.After(now),
 		})
 	}
-	count := func(m interface{}) int64 {
+	countEntities := func(m interface{}) int64 {
 		var n int64
-		if err := h.db.WithContext(ctx).Model(m).Count(&n).Error; err != nil {
+		if err := behaviorEntityScope(h.db.WithContext(ctx).Model(m), c).Count(&n).Error; err != nil {
+			return -1
+		}
+		return n
+	}
+	countAnomalies := func() int64 {
+		var n int64
+		if err := scopeOrg(h.db.WithContext(ctx).Model(&model.BehaviorAnomaly{}), c).Count(&n).Error; err != nil {
 			return -1
 		}
 		return n
 	}
 	var openAnoms, fpCandidates int64
-	h.db.WithContext(ctx).Model(&model.BehaviorAnomaly{}).Where("status = ?", "open").Count(&openAnoms)
-	h.db.WithContext(ctx).Model(&model.BehaviorFingerprint{}).Where("status = ?", "candidate").Count(&fpCandidates)
+	scopeOrg(h.db.WithContext(ctx).Model(&model.BehaviorAnomaly{}), c).Where("status = ?", "open").Count(&openAnoms)
+	behaviorEntityScope(h.db.WithContext(ctx).Model(&model.BehaviorFingerprint{}), c).Where("status = ?", "candidate").Count(&fpCandidates)
 
 	// 最近学习时间：取 computed_at 最新的一行（真实列扫描——MAX() 聚合在
 	// sqlite 下返回字符串,扫不进 *time.Time,实测踩坑）。
 	var latest model.BehaviorBaseline
 	var lastComputed *time.Time
-	if err := h.db.WithContext(ctx).
+	if err := behaviorEntityScope(h.db.WithContext(ctx).Model(&model.BehaviorBaseline{}), c).
 		Select("computed_at").
 		Order("computed_at DESC").
 		First(&latest).Error; err == nil {
@@ -74,10 +114,10 @@ func (h *BehaviorHandler) Status(c *gin.Context) {
 		"enabled": h.enabledFn(),
 		"jobs":    jobs,
 		"counts": gin.H{
-			"rollups":                count(&model.BehaviorRollup{}),
-			"baselines":              count(&model.BehaviorBaseline{}),
-			"seen_categories":        count(&model.BehaviorSeenCategory{}),
-			"anomalies_total":        count(&model.BehaviorAnomaly{}),
+			"rollups":                countEntities(&model.BehaviorRollup{}),
+			"baselines":              countEntities(&model.BehaviorBaseline{}),
+			"seen_categories":        countEntities(&model.BehaviorSeenCategory{}),
+			"anomalies_total":        countAnomalies(),
 			"anomalies_open":         openAnoms,
 			"fingerprints_candidate": fpCandidates,
 		},
@@ -94,7 +134,7 @@ var validAnomalyStatus = map[string]bool{
 // ListAnomalies GET /admin/api/behavior/anomalies
 // 筛选：status / band / entity_type / entity_id / org_id；分页 page、page_size。
 func (h *BehaviorHandler) ListAnomalies(c *gin.Context) {
-	q := h.db.WithContext(c.Request.Context()).Model(&model.BehaviorAnomaly{})
+	q := scopeOrg(h.db.WithContext(c.Request.Context()).Model(&model.BehaviorAnomaly{}), c)
 	if s := c.Query("status"); s != "" {
 		if !validAnomalyStatus[s] {
 			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "status must be one of open|confirmed|dismissed|expired")
@@ -111,7 +151,9 @@ func (h *BehaviorHandler) ListAnomalies(c *gin.Context) {
 	if eid := parseID(c.Query("entity_id")); eid != 0 {
 		q = q.Where("entity_id = ?", eid)
 	}
-	if oid := parseID(c.Query("org_id")); oid != 0 {
+	// Narrowing to another org is a platform-admin filter; everyone else is
+	// already pinned to their own by scopeOrg.
+	if oid := parseID(c.Query("org_id")); oid != 0 && IsAdmin(c) {
 		q = q.Where("org_id = ?", oid)
 	}
 
@@ -148,7 +190,7 @@ func (h *BehaviorHandler) GetAnomaly(c *gin.Context) {
 		return
 	}
 	var ev model.BehaviorAnomaly
-	if err := h.db.WithContext(c.Request.Context()).First(&ev, id).Error; err != nil {
+	if err := scopeOrg(h.db.WithContext(c.Request.Context()).Model(&model.BehaviorAnomaly{}), c).First(&ev, id).Error; err != nil {
 		errorResp(c, http.StatusNotFound, ErrNotFound, "not found")
 		return
 	}
@@ -169,7 +211,7 @@ func (h *BehaviorHandler) decide(c *gin.Context, decision string) {
 	}
 	ctx := c.Request.Context()
 	var ev model.BehaviorAnomaly
-	if err := h.db.WithContext(ctx).First(&ev, id).Error; err != nil {
+	if err := scopeOrg(h.db.WithContext(ctx).Model(&model.BehaviorAnomaly{}), c).First(&ev, id).Error; err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "behavior:"+decision, "behavior_anomaly", c.Param("id"), "", service.AuditDetail(map[string]any{"reason": "not_found"}))
 		}
@@ -257,7 +299,7 @@ func (h *BehaviorHandler) decide(c *gin.Context, decision string) {
 
 // ListFingerprints GET /admin/api/behavior/fingerprints —— 候选/已批/已退清单。
 func (h *BehaviorHandler) ListFingerprints(c *gin.Context) {
-	q := h.db.WithContext(c.Request.Context()).Model(&model.BehaviorFingerprint{})
+	q := behaviorEntityScope(h.db.WithContext(c.Request.Context()).Model(&model.BehaviorFingerprint{}), c)
 	if s := c.Query("status"); s != "" {
 		switch s {
 		case "candidate", "approved", "retired":
@@ -299,7 +341,7 @@ func (h *BehaviorHandler) decideFingerprint(c *gin.Context, status string) {
 	}
 	ctx := c.Request.Context()
 	var fp model.BehaviorFingerprint
-	if err := h.db.WithContext(ctx).First(&fp, id).Error; err != nil {
+	if err := behaviorEntityScope(h.db.WithContext(ctx).Model(&model.BehaviorFingerprint{}), c).First(&fp, id).Error; err != nil {
 		errorResp(c, http.StatusNotFound, ErrNotFound, "not found")
 		return
 	}
@@ -346,6 +388,16 @@ func (h *BehaviorHandler) Coverage(c *gin.Context) {
 		Protected       bool   `json:"protected"`
 	}
 	var rows []coverRow
+	// Tenant scope goes inside the subquery so only the caller's entities reach
+	// the join (an org-less non-admin sees nothing). It is appended in
+	// parentheses: unbracketed, the OR in the tenant condition let its key
+	// branch bypass the window and metric filters; and the platform admin's
+	// empty condition must not leave a dangling AND.
+	entityCond, entityArgs, _ := behaviorEntityCondition(c)
+	entityFilter := ""
+	if entityCond != "" {
+		entityFilter = " AND (" + entityCond + ")"
+	}
 	err := h.db.WithContext(c.Request.Context()).Raw(`
 SELECT r.entity_type AS entity_type, r.entity_id AS entity_id,
        COUNT(DISTINCT r.metric) AS rollup_metrics,
@@ -354,12 +406,12 @@ FROM (
     SELECT DISTINCT entity_type, entity_id, metric
     FROM behavior_rollups
     WHERE granularity = 'hour' AND bucket_ts >= ?
-      AND metric NOT LIKE 'model:%' AND metric NOT LIKE 'grule:%'
+      AND metric NOT LIKE 'model:%' AND metric NOT LIKE 'grule:%'`+entityFilter+`
 ) r
 LEFT JOIN behavior_baselines b
   ON b.entity_type = r.entity_type AND b.entity_id = r.entity_id AND b.metric = r.metric
 GROUP BY r.entity_type, r.entity_id
-ORDER BY r.entity_type, r.entity_id`, since).Scan(&rows).Error
+ORDER BY r.entity_type, r.entity_id`, append([]any{since}, entityArgs...)...).Scan(&rows).Error
 	if err != nil {
 		internalErr(c, err, "coverage query failed")
 		return

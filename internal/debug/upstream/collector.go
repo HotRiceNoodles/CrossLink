@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -62,11 +63,35 @@ var sensitiveHeaders = []string{
 	"Proxy-Authorization",
 }
 
+// sensitiveHeaderSuffixes covers credential headers outside the fixed list:
+// Azure OpenAI sends its key as `Api-Key`, which does NOT canonicalize to
+// `X-Api-Key`, so a name-based list alone let the upstream key reach the
+// debug buffer (and the admin API serving it).
+var sensitiveHeaderSuffixes = []string{"-Api-Key", "-Auth-Token", "-Security-Token"}
+
+func isSensitiveHeader(key string) bool {
+	canonical := http.CanonicalHeaderKey(key)
+	for _, name := range sensitiveHeaders {
+		if canonical == http.CanonicalHeaderKey(name) {
+			return true
+		}
+	}
+	for _, suffix := range sensitiveHeaderSuffixes {
+		// Prefixed names (`X-Api-Key`) and the bare name (`Api-Key`) alike.
+		if strings.HasSuffix(canonical, suffix) || canonical == suffix[1:] {
+			return true
+		}
+	}
+	return false
+}
+
 // RedactHeaders returns a copy of h with sensitive headers removed.
 func RedactHeaders(h http.Header) http.Header {
 	clone := h.Clone()
-	for _, key := range sensitiveHeaders {
-		clone.Del(key)
+	for key := range clone {
+		if isSensitiveHeader(key) {
+			clone.Del(key)
+		}
 	}
 	return clone
 }

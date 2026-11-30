@@ -275,7 +275,9 @@ func (m *patHandlerTestRepo) Create(ctx context.Context, t *model.PatToken) erro
 func (m *patHandlerTestRepo) GetByID(ctx context.Context, id int64) (*model.PatToken, error) {
 	return nil, service.ErrPatTokenNotFound
 }
-func (m *patHandlerTestRepo) Revoke(ctx context.Context, id int64) error        { return nil }
+func (m *patHandlerTestRepo) Revoke(ctx context.Context, id int64) error           { return nil }
+func (m *patHandlerTestRepo) RevokeByUser(ctx context.Context, userID int64) error { return nil }
+
 func (m *patHandlerTestRepo) TouchLastUsed(ctx context.Context, id int64) error { return nil }
 
 // --- List tests ---

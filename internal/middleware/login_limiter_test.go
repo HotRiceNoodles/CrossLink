@@ -24,7 +24,7 @@ func TestLoginRateLimit_Boundary(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(LoginRateLimit(rdb, 3, time.Minute))
+	r.Use(LoginRateLimit(rdb, 3, time.Minute, "login"))
 	r.POST("/login", func(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "bad credentials"})
 	})
@@ -47,7 +47,7 @@ func TestLoginRateLimit_SuccessResetsCounter(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(LoginRateLimit(rdb, 2, time.Minute))
+	r.Use(LoginRateLimit(rdb, 2, time.Minute, "login"))
 	okHandler := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"token": "t"}) }
 	r.POST("/login-ok", okHandler)
 	r.POST("/login-fail", func(c *gin.Context) {
@@ -73,7 +73,7 @@ func TestLoginRateLimit_PerIP(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(LoginRateLimit(rdb, 1, time.Minute))
+	r.Use(LoginRateLimit(rdb, 1, time.Minute, "login"))
 	r.POST("/login", func(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "bad credentials"})
 	})

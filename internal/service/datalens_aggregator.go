@@ -96,7 +96,11 @@ func NewDataLensAggregatorService(db *gorm.DB, d dialect.Dialect, cfg config.Dat
 
 // Run starts the background aggregation loop. Blocks until ctx is cancelled.
 func (s *DataLensAggregatorService) Run(ctx context.Context) {
+	// Under the same lock as a cycle: an on-demand refresh (AggregateOnce)
+	// overlapping the startup backfill would run two window replaces at once.
+	s.mu.Lock()
 	s.backfill(ctx)
+	s.mu.Unlock()
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 	for {
@@ -247,6 +251,36 @@ func (s *DataLensAggregatorService) bucketBound(col, op, gran string) string {
 		return fmt.Sprintf("%s %s %s", col, op, s.d.DateTrunc(gran, "?"))
 	}
 	return fmt.Sprintf("%s %s ?", col, op)
+}
+
+// dayKeySource names one table a daily replace reads: the column it buckets
+// by and the filter selecting the window's rows in it. The filter binds the
+// window's start and end.
+type dayKeySource struct {
+	table, col, where string
+}
+
+// windowDelete clears the daily rows a replace is about to rewrite: the
+// window's own day range — its bounds are UTC midnights — plus every day its
+// sources bucket into. The two differ on PostgreSQL under a non-UTC session
+// zone: date_trunc('day', ts) follows the zone while the range follows UTC,
+// so the hours at the window's edge land on the neighbouring local day. Rows
+// left standing there made the insert fail on the unique index (idx_ddm_upsert,
+// idx_dtdm_upsert) for the rest of that local day.
+func (s *DataLensAggregatorService) windowDelete(table string, dayStart, dayEnd time.Time, sources ...dayKeySource) (string, []any) {
+	sql := "DELETE FROM " + table + " WHERE (" +
+		s.bucketBound("day_bucket", ">=", "day") + " AND " +
+		s.bucketBound("day_bucket", "<", "day") + ")"
+	args := []any{dayStart, dayEnd}
+	keySets := make([]string, 0, len(sources))
+	for _, src := range sources {
+		keySets = append(keySets, "SELECT DISTINCT "+s.d.DateTrunc("day", src.col)+" FROM "+src.table+" WHERE "+src.where)
+		args = append(args, dayStart, dayEnd)
+	}
+	if len(keySets) > 0 {
+		sql += " OR day_bucket IN (" + strings.Join(keySets, " UNION ") + ")"
+	}
+	return sql, args
 }
 
 func (s *DataLensAggregatorService) buildHourlySQL(level AggregateLevel, start, end time.Time) (string, []any) {
@@ -443,11 +477,9 @@ func (s *DataLensAggregatorService) aggregateDailyFromHourly(ctx context.Context
 	t0 := time.Now()
 	// One statement covers every agg_level (GROUP BY includes agg_level), so
 	// the delete clears the window for all levels at once.
-	rows, err := s.replaceWindow(ctx, "",
-		"DELETE FROM datalens_daily_metrics WHERE "+
-			s.bucketBound("day_bucket", ">=", "day")+" AND "+
-			s.bucketBound("day_bucket", "<", "day"),
-		[]any{dayStart, dayEnd},
+	delSQL, delArgs := s.windowDelete("datalens_daily_metrics", dayStart, dayEnd,
+		dayKeySource{"datalens_hourly_metrics", "hour_bucket", s.bucketBound("hour_bucket", ">=", "day") + " AND " + s.bucketBound("hour_bucket", "<", "day")})
+	rows, err := s.replaceWindow(ctx, "", delSQL, delArgs,
 		func(tx *gorm.DB) (int64, error) {
 			result := tx.Exec(sql, dayStart, dayEnd)
 			return result.RowsAffected, result.Error
@@ -611,11 +643,11 @@ func (s *DataLensAggregatorService) aggregateToolDaily(ctx context.Context) erro
 
 	sql, args := s.buildToolDailySQL(dayStart, dayEnd)
 	t0 := time.Now()
-	rows, err := s.replaceWindow(ctx, "tool",
-		"DELETE FROM datalens_tool_daily_metrics WHERE "+
-			s.bucketBound("day_bucket", ">=", "day")+" AND "+
-			s.bucketBound("day_bucket", "<", "day"),
-		[]any{dayStart, dayEnd},
+	// Same day keys buildToolDailySQL reads, with its own filters.
+	delSQL, delArgs := s.windowDelete("datalens_tool_daily_metrics", dayStart, dayEnd,
+		dayKeySource{"mcp_tool_call_logs l", "l.created_at", "l.created_at >= ? AND l.created_at < ? AND l.method = 'tools/call' AND l.org_id IS NOT NULL"},
+		dayKeySource{"agent_toolset_events e", "e.created_at", "e.created_at >= ? AND e.created_at < ? AND e.org_id IS NOT NULL"})
+	rows, err := s.replaceWindow(ctx, "tool", delSQL, delArgs,
 		func(tx *gorm.DB) (int64, error) {
 			result := tx.Exec(sql, args...)
 			return result.RowsAffected, result.Error

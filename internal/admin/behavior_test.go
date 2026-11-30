@@ -53,6 +53,9 @@ func TestBehaviorAnomalyLedgerEndpoints(t *testing.T) {
 
 	h := NewBehaviorHandler(db, nil, func() bool { return true })
 	r := gin.New()
+	// The ledger is tenant-scoped (audit #26/#30): a caller without an identity
+	// sees nothing, so it is exercised here as the platform admin.
+	r.Use(asCaller(model.RoleAdmin, 0))
 	r.GET("/behavior/anomalies", h.ListAnomalies)
 	r.GET("/behavior/anomalies/:id", h.GetAnomaly)
 	r.POST("/behavior/anomalies/:id/confirm", h.Confirm)

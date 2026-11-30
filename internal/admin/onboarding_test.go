@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -812,4 +813,41 @@ func TestOnboarding_Commit_ValidationErrors(t *testing.T) {
 			assert.Equal(t, tc.want, w.Code, "body: %s", w.Body.String())
 		})
 	}
+}
+
+// The wizard's model table can hand in the same model twice. Left alone, the
+// pair reached the unique index as one batch and the failure surfaced as a
+// 409 about the provider's name — offering to "reuse" a provider that was
+// never the problem. The pair is named before anything is written.
+func TestOnboarding_Commit_DuplicateModelInBatchRejected(t *testing.T) {
+	db := setupOnboardingTestDB(t)
+	h := newOnboardingHandlerForTest(db)
+	body := wizardBody("fresh-provider")
+	body["models"] = []gin.H{
+		{"model_name": "m1", "provider_model": "m1"},
+		{"model_name": "m2", "provider_model": "m2"},
+		{"model_name": "m1", "provider_model": "m1"},
+	}
+	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/onboarding", body)
+	setAdminContext(c, 1, 1, "admin")
+	h.Commit(c)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "models[2]: duplicates models[0] (m1 / m1)")
+	assert.NotContains(t, w.Body.String(), "provider_exists")
+	for _, m := range []any{&model.Provider{}, &model.ProviderModel{}, &model.APIKey{}} {
+		var n int64
+		db.Model(m).Count(&n)
+		assert.Zero(t, n, "nothing is written for a rejected submission")
+	}
+}
+
+// A unique violation on a later step of the transaction is not a taken
+// provider name and must not be reported as one.
+func TestOnboarding_FailedStepKeepsTheProviderConflictToItsOwnStep(t *testing.T) {
+	uniq := errors.New("UNIQUE constraint failed: provider_models.provider_id")
+	assert.Equal(t, "create provider", failedStep(classifyCreateErr(uniq, "create provider")))
+	assert.Equal(t, "create models", failedStep(classifyCreateErr(uniq, "create models")))
+	assert.Equal(t, "", failedStep(uniq), "an untagged error belongs to no step")
+	assert.Contains(t, classifyCreateErr(uniq, "create models").Error(), "create models: UNIQUE constraint")
 }

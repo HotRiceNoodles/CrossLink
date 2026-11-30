@@ -156,6 +156,10 @@ var AdminRequiredActions = map[string]bool{
 // AdminExclusiveActions are actions that ONLY the admin (super admin) role can have.
 // Unlike AdminRequiredActions (which also includes user:* for org_admin),
 // these represent system-level control that must never be delegated.
+//
+// The list is enforced when a role is written (RoleRepo) AND on every request
+// (middleware.RequireAction), so a grant that predates an entry — or was
+// inserted directly — stops working as soon as it is listed here.
 var AdminExclusiveActions = map[string]bool{
 	"system:view":       true,
 	"system:update":     true,
@@ -168,6 +172,10 @@ var AdminExclusiveActions = map[string]bool{
 	"template:update":   true,
 	"template:delete":   true,
 	"pat:manage":        true,
+	// The debug surface records cross-tenant plaintext prompts and its config
+	// switch is instance-wide (audit #14).
+	"debug:list":  true,
+	"debug:clear": true,
 }
 
 func IsValidAction(action string) bool {

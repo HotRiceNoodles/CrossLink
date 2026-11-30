@@ -66,6 +66,14 @@ func TestPreflight_MatchesBootGuards(t *testing.T) {
 		{"empty jwt secret", func(c *Config) { c.Admin.JWTSecret = "" }, "CL_ADMIN_JWT_SECRET"},
 		{"short jwt secret", func(c *Config) { c.Admin.JWTSecret = strings.Repeat("x", 31) }, "CL_ADMIN_JWT_SECRET"},
 		{"default admin password", func(c *Config) { c.Admin.Password = "changeme" }, "CL_ADMIN_PASSWORD"},
+		// audit #1: admin123 shipped in example configs and was baked into the
+		// CN image; the boot guard must refuse it like "changeme".
+		{"well-known admin password admin123", func(c *Config) { c.Admin.Password = "admin123" }, "CL_ADMIN_PASSWORD"},
+		// audit #1, on re-audit: the examples replaced admin123 with a
+		// placeholder and said it was refused at boot — it was not in the list.
+		{"example-config password placeholder", func(c *Config) { c.Admin.Password = ExampleAdminPassword }, "CL_ADMIN_PASSWORD"},
+		// audit #1: the example's gateway root key is a public root credential.
+		{"example-config gateway root key", func(c *Config) { c.Gateway.AuthKey = ExampleGatewayAuthKey }, "CL_GATEWAY_AUTH_KEY"},
 		{"missing encryption key", func(c *Config) { c.SecretManager.EncryptionKey = "" }, "CL_ENCRYPTION_KEY"},
 		{"encryption key not base64", func(c *Config) { c.SecretManager.EncryptionKey = "not-base64!!" }, "CL_ENCRYPTION_KEY"},
 		{"aes key wrong length", func(c *Config) {

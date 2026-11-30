@@ -45,6 +45,10 @@ var lastBackpressureLogNs atomic.Int64
 // SetStreamIdleTimeout configures the per-stream idle cap (<= 0 disables it).
 func SetStreamIdleTimeout(d time.Duration) { streamIdleTimeout.Store(int64(d)) }
 
+// StreamIdleTimeout reports the configured idle cap (0 = disabled) to
+// callers that relay an upstream stream themselves.
+func StreamIdleTimeout() time.Duration { return getStreamIdleTimeout() }
+
 func getStreamIdleTimeout() time.Duration {
 	return time.Duration(streamIdleTimeout.Load())
 }

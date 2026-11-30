@@ -50,6 +50,14 @@ func (r *PatTokenRepo) Revoke(ctx context.Context, id int64) error {
 		Updates(map[string]interface{}{"status": 0, "revoked_at": time.Now()}).Error
 }
 
+// RevokeByUser ends every still-active PAT of a user. Used when the user
+// loses privileges: a token minted under the old rights must not outlive them.
+func (r *PatTokenRepo) RevokeByUser(ctx context.Context, userID int64) error {
+	return r.db.WithContext(ctx).Model(&model.PatToken{}).
+		Where("user_id = ? AND status = 1 AND revoked_at IS NULL", userID).
+		Updates(map[string]interface{}{"status": 0, "revoked_at": time.Now()}).Error
+}
+
 // TouchLastUsed updates last_used_at atomically, throttled to at most once per
 // 60s per token (only writes when last_used_at is NULL or older than 60s).
 func (r *PatTokenRepo) TouchLastUsed(ctx context.Context, id int64) error {

@@ -3,7 +3,6 @@ package repository
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
@@ -21,6 +20,8 @@ func (r *ProviderModelCRUDRepo) List(ctx context.Context, orgID int64) ([]model.
 	var models []model.ProviderModel
 	q := r.db.WithContext(ctx).Preload("Provider").Order("created_at DESC")
 	if orgID != 0 {
+		// Reads stay lenient on purpose: platform-global providers
+		// (org_id IS NULL) are part of every tenant's catalog.
 		q = q.Joins("JOIN providers ON providers.id = provider_models.provider_id").
 			Where("providers.org_id = ? OR providers.org_id IS NULL", orgID)
 	}
@@ -28,20 +29,44 @@ func (r *ProviderModelCRUDRepo) List(ctx context.Context, orgID int64) ([]model.
 	return models, err
 }
 
+// The write paths are stricter than the reads: a tenant must never change
+// what every other tenant routes through, so a mapping on a platform-global
+// provider is readable by all and writable by the platform only.
+var (
+	// ErrProviderNotOwned is returned by Create: the target provider does not
+	// belong to the calling org.
+	ErrProviderNotOwned = errors.New("provider not found or not accessible")
+	// ErrProviderModelNotOwned is returned by Update/Delete: the mapping's
+	// provider does not belong to the calling org.
+	ErrProviderModelNotOwned = errors.New("provider model not found or not accessible")
+)
+
 func (r *ProviderModelCRUDRepo) Create(ctx context.Context, m *model.ProviderModel, orgID int64) error {
 	if orgID != 0 {
 		var count int64
 		r.db.WithContext(ctx).Model(&model.Provider{}).
-			Where("id = ? AND (org_id = ? OR org_id IS NULL)", m.ProviderID, orgID).
+			Where("id = ? AND org_id = ?", m.ProviderID, orgID).
 			Count(&count)
 		if count == 0 {
-			return fmt.Errorf("provider not found or not accessible")
+			return ErrProviderNotOwned
 		}
 	}
 	return r.db.WithContext(ctx).Create(m).Error
 }
 
 func (r *ProviderModelCRUDRepo) Update(ctx context.Context, m *model.ProviderModel, orgID int64) error {
+	if orgID != 0 {
+		// The caller fetched m under the lenient read scope, which also admits
+		// platform-global mappings — re-check ownership before writing back.
+		var count int64
+		r.db.WithContext(ctx).Model(&model.ProviderModel{}).
+			Joins("JOIN providers ON providers.id = provider_models.provider_id").
+			Where("provider_models.id = ? AND providers.org_id = ?", m.ID, orgID).
+			Count(&count)
+		if count == 0 {
+			return ErrProviderModelNotOwned
+		}
+	}
 	return r.db.WithContext(ctx).Save(m).Error
 }
 
@@ -50,10 +75,10 @@ func (r *ProviderModelCRUDRepo) Delete(ctx context.Context, id int64, orgID int6
 		var count int64
 		r.db.WithContext(ctx).Model(&model.ProviderModel{}).
 			Joins("JOIN providers ON providers.id = provider_models.provider_id").
-			Where("provider_models.id = ? AND (providers.org_id = ? OR providers.org_id IS NULL)", id, orgID).
+			Where("provider_models.id = ? AND providers.org_id = ?", id, orgID).
 			Count(&count)
 		if count == 0 {
-			return errors.New("provider model not found or not accessible")
+			return ErrProviderModelNotOwned
 		}
 	}
 	return r.db.WithContext(ctx).Delete(&model.ProviderModel{}, id).Error

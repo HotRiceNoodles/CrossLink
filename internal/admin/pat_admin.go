@@ -117,7 +117,14 @@ func (h *PATAdminHandler) Revoke(c *gin.Context) {
 		return
 	}
 
-	if err := h.patSvc.Revoke(c.Request.Context(), id, GetUserID(c)); err != nil {
+	// Ownership is the rule; the platform admin may revoke anyone's PAT.
+	// Until now only the issuing user could, so a PAT belonging to a demoted
+	// or departed admin had no one left able to kill it (audit #11).
+	owner := GetUserID(c)
+	if IsAdmin(c) {
+		owner = 0
+	}
+	if err := h.patSvc.Revoke(c.Request.Context(), id, owner); err != nil {
 		if errors.Is(err, service.ErrPatTokenNotFound) {
 			if h.auditSvc != nil {
 				h.auditSvc.LogFailure(c, "pat:revoke", "pat", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "not_found"}))
