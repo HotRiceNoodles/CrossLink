@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 // KeyValidator validates raw API keys against the database.
@@ -22,11 +24,24 @@ type KeyValidator interface {
 // ErrKeyExpired is returned when the API key has expired.
 var errKeyExpired = errors.New("api key expired")
 
-// MCPAuth authenticates MCP-surface requests. windowPolicy mirrors the
-// gateway Auth seam (design: docs/design/api-key-time-window-control.md §5):
-// a time-window-restricted key must be denied here too — deny is deny, the
-// debug/MCP surfaces do not widen admission. nil policy = no restriction.
-func MCPAuth(configAuthKey string, keySvc KeyValidator, windowPolicy service.KeyWindowPolicy) gin.HandlerFunc {
+// MCPAuth authenticates MCP-surface requests with the same admission as the
+// gateway Auth middleware: deny is deny, the MCP surface does not widen it.
+//
+// ipPolicy enforces a key's IP binding — a key restricted to certain client
+// addresses must not reach MCP from anywhere else (review H1). nil = no
+// restriction. rdb backs the per-IP auth-failure counter that
+// middleware.AuthFailureLimit reads; mount that ahead of this middleware, as
+// on the gateway groups. nil rdb uses the in-process counter.
+//
+// windowPolicy mirrors the gateway Auth seam (design:
+// docs/design/api-key-time-window-control.md §5): a time-window-restricted
+// key must be denied here too. nil policy = no restriction.
+//
+// orgStatus enforces the tenant-disablement boundary the gateway and admin
+// surfaces already enforce: a key whose organization is disabled is refused
+// here too (audit #28 — the MCP surface used to be the one place a disabled
+// tenant's keys still worked). nil = no check.
+func MCPAuth(configAuthKey string, keySvc KeyValidator, rdb *redis.Client, ipPolicy service.IPPolicy, windowPolicy service.KeyWindowPolicy, orgStatus middleware.OrgStatusChecker) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey := middleware.ExtractAPIKey(c)
 		if apiKey == "" {
@@ -39,6 +54,23 @@ func MCPAuth(configAuthKey string, keySvc KeyValidator, windowPolicy service.Key
 		if keySvc != nil {
 			key, err := keySvc.Validate(c.Request.Context(), apiKey)
 			if err == nil && key != nil {
+				if orgStatus != nil && key.OrgID != nil && *key.OrgID != 0 {
+					if org := orgStatus.Get(c.Request.Context(), *key.OrgID); org != nil && org.Status != 1 {
+						c.JSON(http.StatusForbidden, gin.H{"error": "organization is disabled"})
+						c.Abort()
+						return
+					}
+				}
+				// IP binding runs ahead of the time window, as on the gateway.
+				if ipPolicy != nil {
+					if err := ipPolicy.Check(key, c.ClientIP(), middleware.ParseAcceptLang(c.GetHeader("Accept-Language"))); err != nil {
+						slog.Warn("ip binding denied",
+							"surface", "mcp", "key_id", key.ID, "key_prefix", key.KeyPrefix, "client_ip", c.ClientIP())
+						c.JSON(http.StatusForbidden, gin.H{"error": "forbidden", "error_code": "ip_binding_denied"})
+						c.Abort()
+						return
+					}
+				}
 				if windowPolicy != nil {
 					if werr := windowPolicy.Check(key, time.Now()); werr != nil {
 						var twe *service.TimeWindowError
@@ -67,13 +99,24 @@ func MCPAuth(configAuthKey string, keySvc KeyValidator, windowPolicy service.Key
 						return
 					}
 				}
+				middleware.ClearAuthFailures(rdb, c.ClientIP(), "")
 				c.Set("api_key", key)
 				c.Set("api_key_id", key.ID)
 				c.Set("auth_via", "database")
 				c.Next()
 				return
 			}
-			if errors.Is(err, errKeyExpired) {
+			if errors.Is(err, service.ErrAuthUnavailable) {
+				// Authentication BACKEND failure (DB unreachable / query
+				// error) — not a credential verdict: same 503 as the gateway,
+				// and never counted as an auth failure, so a valid key
+				// recovers on its own once the backend is back.
+				c.Header("Retry-After", "2")
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "authentication temporarily unavailable, retry"})
+				c.Abort()
+				return
+			}
+			if errors.Is(err, errKeyExpired) || errors.Is(err, service.ErrKeyExpired) {
 				c.JSON(http.StatusForbidden, gin.H{"error": "api key has expired"})
 				c.Abort()
 				return
@@ -82,11 +125,15 @@ func MCPAuth(configAuthKey string, keySvc KeyValidator, windowPolicy service.Key
 
 		// Fallback to config auth key
 		if configAuthKey != "" && subtle.ConstantTimeCompare([]byte(apiKey), []byte(configAuthKey)) == 1 {
+			middleware.ClearAuthFailures(rdb, c.ClientIP(), "")
 			c.Set("auth_via", "config")
 			c.Next()
 			return
 		}
 
+		// Counted per IP; AuthFailureLimit then locks the IP after enough
+		// failures, exactly as for a rejected gateway request.
+		middleware.RecordAuthFailure(rdb, c.ClientIP(), 15*time.Minute, "")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid API key"})
 		c.Abort()
 	}

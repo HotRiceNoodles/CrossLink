@@ -1166,7 +1166,17 @@ func (h *PlaygroundHandler) VideoGenerate(c *gin.Context) {
 	route := result.Route
 	pn := route.ProviderRow.Name
 
-	// Store task mapping via shared VideoTaskService
+	// Store task mapping via shared VideoTaskService. The task carries the
+	// caller's team and the budget scopes AdminBudgetCheck published, exactly
+	// like the public /v1/videos handler: without them the completion cost
+	// was logged under team 0 and reported to no budget, so Playground video
+	// spend sat outside every team budget (audit #13).
+	var budgetScopes []service.BudgetScope
+	if v, ok := c.Get("budget_scopes"); ok {
+		if scopes, ok := v.([]service.BudgetScope); ok {
+			budgetScopes = scopes
+		}
+	}
 	gwTaskID, err := h.taskSvc.SubmitTask(c.Request.Context(), service.VideoSubmitParams{
 		UpstreamTaskID: task.TaskID,
 		ProviderName:   pn,
@@ -1174,8 +1184,10 @@ func (h *PlaygroundHandler) VideoGenerate(c *gin.Context) {
 		Model:          task.Model,
 		OrgID:          orgID,
 		APIKeyID:       0, // Playground: no API key
+		TeamID:         c.GetInt64("team_id"),
 		InputPrice:     route.InputPrice,
 		Prompt:         truncateStr(req.Prompt, 200),
+		BudgetScopes:   budgetScopes,
 	})
 	if err != nil {
 		slog.Error("playground: failed to store video task", "error", err)

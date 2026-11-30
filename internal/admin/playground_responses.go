@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/crosslink/internal/debug/upstream"
@@ -207,16 +209,32 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	for _, route := range aRoutes {
 		rp := route.Provider.(provider.ResponsesProvider)
 		ctx := upstream.WithProviderName(c.Request.Context(), route.Provider.Name())
+		// The relay below drives this stream itself, so it carries the
+		// gateway's whole-stream cap here (audit #19).
+		ctx, cancel := pgStreamContext(ctx)
 		rc, status, err := rp.Responses(ctx, rawBody, route.ProviderRow.APIKey)
 		if err != nil || status >= 400 {
+			cancel()
 			if rc != nil {
 				rc.Close()
 			}
 			continue
 		}
 		h.writeStreamHeader(c)
-		pgCopySSEGuarded(c, rc, h.guardrailSvc, req.Model)
+		end := pgCopySSEGuarded(c, rc, h.guardrailSvc, req.Model)
 		rc.Close()
+		if !end.terminal && !end.settled {
+			// The stream stopped short of its terminal event while the client
+			// was still listening; it gets an event naming the cause instead
+			// of a silent close (audit #19).
+			if ctx.Err() != nil && c.Request.Context().Err() == nil {
+				// The cap ended the stream.
+				pgStreamError(c, "stream exceeded maximum duration")
+			} else {
+				pgStreamError(c, "upstream stream ended before completion")
+			}
+		}
+		cancel()
 		h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
 		return
 	}
@@ -305,8 +323,10 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	emit(builder.Start())
 	var lastUsage domain.OpenAIUsage
 	var finishReason string
+	completed := false
 	for chunk := range res.StreamCh {
 		if chunk.Done {
+			completed = true
 			break
 		}
 		if ctxErr := c.Request.Context().Err(); ctxErr != nil {
@@ -332,14 +352,21 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		slog.Debug("playground: client disconnected during responses stream")
 		return
 	}
-	if !overflow {
-		emit(builder.Finish(lastUsage, finishReason, req.Model))
-	}
 	if overflow {
 		capFail()
 		h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
 		return
 	}
+	// The provider closes the channel without a Done chunk when the upstream
+	// was cut off — stalled, reset, capped, or an error frame mid-stream.
+	// Finishing such a stream would dress a partial answer up as a complete
+	// one; the client is told the stream was interrupted instead (audit #19).
+	if !completed {
+		pgStreamError(c, "upstream stream interrupted")
+		h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+		return
+	}
+	emit(builder.Finish(lastUsage, finishReason, req.Model))
 	doneBlock := "data: [DONE]\n\n"
 	if strict {
 		held = append(held, doneBlock)
@@ -429,14 +456,97 @@ func pgWriteEvents(c *gin.Context, events []domain.ResponsesEvent) {
 // without bound (matches the 4MB scanner cap used by the provider readers).
 const pgMaxSSELineBytes = 4 << 20
 
+// pgStreamContext applies the gateway's whole-stream cap (server.
+// stream_max_duration) when one is configured.
+func pgStreamContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if max := service.StreamMaxDuration(); max > 0 {
+		return context.WithTimeout(parent, max)
+	}
+	return context.WithCancel(parent)
+}
+
+// pgStreamError terminates the relayed stream on the client side.
+func pgStreamError(c *gin.Context, message string) {
+	fmt.Fprintf(c.Writer, "event: error\ndata: {\"type\":\"stream_error\",\"message\":\"%s\"}\n\n", message)
+	if flusher, _ := c.Writer.(http.Flusher); flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// pgIdleWatchdog hands the relay a reader over rc that is closed once no
+// bytes have arrived for idle. Without it a connected-but-silent upstream
+// parks the relay — one goroutine and one upstream connection — for as long
+// as the client stays connected (audit #19). cut tells the relay whether the
+// watchdog, rather than the upstream, ended the stream; stop must be called
+// when reading ends so the watchdog goroutine exits at once.
+func pgIdleWatchdog(rc io.ReadCloser, idle time.Duration) (source io.Reader, cut *atomic.Bool, stop func()) {
+	cut = &atomic.Bool{}
+	lastRead := &atomic.Int64{}
+	lastRead.Store(time.Now().UnixNano())
+	done := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(idle)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				remaining := idle - time.Since(time.Unix(0, lastRead.Load()))
+				if remaining > 0 {
+					timer.Reset(remaining)
+					continue
+				}
+				cut.Store(true)
+				slog.Warn("playground: responses stream stalled, closing upstream", "idle_timeout", idle.String())
+				rc.Close() // unblocks the relay's read
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	return &pgActivityReader{rc: rc, lastRead: lastRead}, cut, func() { once.Do(func() { close(done) }) }
+}
+
+// pgActivityReader stamps every read that returned bytes.
+type pgActivityReader struct {
+	rc       io.ReadCloser
+	lastRead *atomic.Int64
+}
+
+func (r *pgActivityReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 {
+		r.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
 // pgCopySSEGuarded relays upstream SSE with response-direction guardrail
 // checks. Strict mode buffers all lines (byte and event caps, comments/blank
 // lines count toward bytes) and releases them only after the final check;
 // window mode passes through and end-checks for observability.
-func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailService, model string) {
+//
+// The relay drives the stream itself, so it also bounds it: lines are read
+// in slices and cut off at pgMaxSSELineBytes as they arrive, and an upstream
+// that falls silent for the gateway's stream idle timeout is closed and
+// reported with a stream_error event.
+//
+// It returns how the relay left the client's stream: whether the upstream
+// reached its terminal event, and whether the stream already ended with an
+// event of the relay's own (or nobody is listening). A stream that fell short
+// of its terminal event is for the caller to close — it knows the cause.
+func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.GuardrailService, model string) pgRelayEnd {
 	strict := svc != nil && svc.IsEnabled() && svc.StreamModeFor(c.Request.Context()) == "strict"
 	flusher, _ := c.Writer.(http.Flusher)
-	br := bufio.NewReader(rc)
+	var cut *atomic.Bool
+	source := io.Reader(rc)
+	if idle := provider.StreamIdleTimeout(); idle > 0 {
+		var stop func()
+		source, cut, stop = pgIdleWatchdog(rc, idle)
+		defer stop()
+	}
+	br := bufio.NewReaderSize(source, 64<<10)
 	var held []string
 	var text strings.Builder
 	heldBytes, heldEvents := 0, 0
@@ -447,17 +557,30 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 	}
 	overflow := false
 	clientGone := false
+	interrupted := false // the idle watchdog closed the upstream
+	terminal := false    // the upstream sent response.completed / incomplete / failed
+	// A line is assembled from buffer-sized slices and dropped as soon as it
+	// outgrows the cap, so an unterminated one is never buffered whole.
+	var pending []byte
+	tooLong := func(size int) {
+		slog.Warn("playground: upstream SSE line exceeds cap, aborting relay",
+			"line_bytes", size, "cap", pgMaxSSELineBytes)
+		pgStreamError(c, "upstream stream line exceeds size limit")
+	}
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > pgMaxSSELineBytes {
-			// Unbounded line — abort the relay rather than buffering it.
-			slog.Warn("playground: upstream SSE line exceeds cap, aborting relay",
-				"line_bytes", len(line), "cap", pgMaxSSELineBytes)
-			fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"stream_error","message":"upstream stream line exceeds size limit"}`)
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return
+		slice, err := br.ReadSlice('\n')
+		if len(pending)+len(slice) > pgMaxSSELineBytes {
+			tooLong(len(pending) + len(slice))
+			return pgRelayEnd{settled: true}
+		}
+		if err == bufio.ErrBufferFull {
+			pending = append(pending, slice...)
+			continue
+		}
+		line := string(slice)
+		if len(pending) > 0 {
+			line = string(append(pending, slice...))
+			pending = nil
 		}
 		if line != "" {
 			if strict {
@@ -466,6 +589,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 				if data, ok := pgSSEData(line); ok {
 					heldEvents++
 					text.WriteString(pgExtractResponsesText(data))
+					terminal = terminal || pgSSETerminal(data)
 				}
 				if heldBytes > maxBytes || heldEvents > maxEvents {
 					overflow = true
@@ -482,10 +606,14 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 				}
 				if data, ok := pgSSEData(line); ok {
 					text.WriteString(pgExtractResponsesText(data))
+					terminal = terminal || pgSSETerminal(data)
 				}
 			}
 		}
 		if err != nil || overflow {
+			if err != nil && cut != nil && cut.Load() {
+				interrupted = true
+			}
 			break
 		}
 		if ctxErr := c.Request.Context().Err(); ctxErr != nil {
@@ -493,13 +621,16 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 			break
 		}
 	}
+	if interrupted {
+		slog.Debug("playground: responses stream ended by the idle watchdog")
+	}
 	if clientGone && !strict {
 		// Window mode: nothing is held, the client is gone — stop writing and
 		// skip the end-check. Strict mode must NOT return here: its buffer is
 		// still unverified, and the cancelled request context routes the final
 		// guardrail check into the fail-closed branch (guardrail_error event).
 		slog.Debug("playground: client disconnected during responses stream relay")
-		return
+		return pgRelayEnd{settled: true}
 	}
 	if overflow {
 		c.Set("guardrail_triggered", true)
@@ -508,10 +639,13 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return
+		return pgRelayEnd{settled: true}
 	}
 	if svc == nil || !svc.IsEnabled() || svc.StreamModeFor(c.Request.Context()) == "incremental" {
-		return
+		if interrupted {
+			pgStreamError(c, "upstream stream stalled")
+		}
+		return pgRelayEnd{terminal: terminal, settled: interrupted}
 	}
 	grCtx, grCancel := guardResponseCtx(c, svc)
 	grResult, grErr := svc.Check(grCtx, &guardrail.CheckRequest{Content: text.String(), Direction: guardrail.DirectionResponse, Model: model, OrgID: c.GetInt64("org_id"), TeamID: c.GetInt64("team_id")})
@@ -529,7 +663,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 			if flusher != nil {
 				flusher.Flush()
 			}
-			return
+			return pgRelayEnd{settled: true}
 		}
 	}
 	if grResult != nil && grResult.Truncated {
@@ -544,14 +678,14 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 			if flusher != nil {
 				flusher.Flush()
 			}
-			return
+			return pgRelayEnd{settled: true}
 		}
 		// Window mode: content already emitted; terminate with the error.
 		fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"guardrail_blocked","message":"blocked by guardrail"}`)
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return
+		return pgRelayEnd{settled: true}
 	}
 	if grErr == nil && grResult != nil && grResult.Action == "log" {
 		c.Set("guardrail_triggered", true)
@@ -565,6 +699,33 @@ func pgCopySSEGuarded(c *gin.Context, rc io.Reader, svc *guardrail.GuardrailServ
 			flusher.Flush()
 		}
 	}
+	if interrupted {
+		pgStreamError(c, "upstream stream stalled")
+	}
+	return pgRelayEnd{terminal: terminal, settled: interrupted}
+}
+
+// pgRelayEnd says how pgCopySSEGuarded left the client's stream.
+type pgRelayEnd struct {
+	terminal bool // the upstream sent response.completed / incomplete / failed
+	settled  bool // the stream already ended with an event of the relay's own, or nobody is listening
+}
+
+// pgSSETerminal reports whether a data: payload is the event that ends a
+// Responses stream. A stream that closes without one was cut short, not
+// finished.
+func pgSSETerminal(data []byte) bool {
+	var ev struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(data, &ev) != nil {
+		return false
+	}
+	switch ev.Type {
+	case "response.completed", "response.incomplete", "response.failed":
+		return true
+	}
+	return false
 }
 
 // pgSSEData returns the JSON payload of a "data:" SSE line.

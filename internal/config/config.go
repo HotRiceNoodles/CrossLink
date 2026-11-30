@@ -142,6 +142,9 @@ type GuardQueueConfig struct {
 type GuardTraceStoreConfig struct {
 	TTLMinutes int `mapstructure:"ttl_minutes"` // pairing window before expiry
 	MaxEntries int `mapstructure:"max_entries"` // LRU cap across all tenants
+	// MaxTraceBytes caps the text buffered for one streamed trace. A stream
+	// that outgrows it is finalized with what it holds (0 = 2 MiB).
+	MaxTraceBytes int `mapstructure:"max_trace_bytes"`
 }
 
 // GuardIngestConfig bounds one ingest payload and the two-level rate limits.
@@ -278,6 +281,13 @@ type GatewayConfig struct {
 	// resource-constrained or public demo deployments. Env override:
 	// CL_GATEWAY_CONCURRENCY_LIMIT.
 	ConcurrencyLimit int `mapstructure:"concurrency_limit"`
+	// KeyConcurrencyLimit and OrgConcurrencyLimit cap in-flight requests per
+	// API key and per organization, so one tenant cannot hold every slot of
+	// ConcurrencyLimit. 0 disables the level (the default); choose values
+	// from a load test before enabling. Env overrides:
+	// CL_GATEWAY_KEY_CONCURRENCY_LIMIT, CL_GATEWAY_ORG_CONCURRENCY_LIMIT.
+	KeyConcurrencyLimit int `mapstructure:"key_concurrency_limit"`
+	OrgConcurrencyLimit int `mapstructure:"org_concurrency_limit"`
 	// ProviderTimeout bounds ONE non-streaming upstream attempt (per provider,
 	// before fallback moves on). Long reasoning-model generations exceed the
 	// old hardcoded 30s and failed as 502s; 0 means the built-in default.
@@ -530,6 +540,14 @@ type MCPConfig struct {
 	// cross-tenant RCE risk in multi-tenant deployments. The platform owner must
 	// explicitly opt in. HTTP/SSE transports are unaffected. (Commercial build.)
 	AllowStdio bool `mapstructure:"allow_stdio"`
+	// AllowedMethods is the JSON-RPC surface proxied to upstream MCP servers.
+	// Only the tool protocol is on by default: resources/read, prompts/get and
+	// friends return upstream content that the per-tool permission rules and
+	// the tools/call content guardrails never covered (audit #8). A method
+	// enabled here beyond the default set is still subject to the server's
+	// permission rules, the content guardrail and the audit log.
+	// Restart-required.
+	AllowedMethods []string `mapstructure:"allowed_methods"`
 }
 
 type CryptoConfig struct {
@@ -700,8 +718,31 @@ func (a AdminConfig) IsDefaultJWTSecret() bool {
 	return a.JWTSecret == "" || a.JWTSecret == "change-me-to-a-random-secret" || a.JWTSecret == "dev-secret-change-in-production"
 }
 
+// ExampleAdminPassword is the placeholder the example configs ship for
+// admin.password; ExampleGatewayAuthKey is the root key the example config
+// used to ship. Both are public values, and a config that keeps one seeds a
+// credential everyone knows.
+const (
+	ExampleAdminPassword  = "REPLACE-WITH-A-STRONG-PASSWORD"
+	ExampleGatewayAuthKey = "lgw-change-me"
+)
+
+// IsDefaultPassword reports passwords that ship in the example configs and
+// public quick starts. The boot guard (and the install preflight, which
+// mirrors it) refuses them: admin123 passed the single-value check while
+// being baked into a published image (audit #1), and its replacement — the
+// placeholder — was not added to this list either.
 func (a AdminConfig) IsDefaultPassword() bool {
-	return a.Password == "changeme"
+	return a.Password == "changeme" || a.Password == "admin123" || a.Password == ExampleAdminPassword
+}
+
+// IsDefaultAuthKey reports whether the gateway root key is the example
+// value. The key is a root credential — it bypasses every API-key control —
+// so a public value must not authenticate anything: the boot guard and the
+// install preflight refuse it (audit #1). An empty key is fine; it disables
+// the credential.
+func (g GatewayConfig) IsDefaultAuthKey() bool {
+	return g.AuthKey == ExampleGatewayAuthKey
 }
 
 func (a AdminConfig) IsJWTSecretInsecure() bool {
@@ -830,6 +871,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("guard.queue.overflow_cap", 200)
 	v.SetDefault("guard.trace_store.ttl_minutes", 15)
 	v.SetDefault("guard.trace_store.max_entries", 100000)
+	v.SetDefault("guard.trace_store.max_trace_bytes", 2<<20)
 	v.SetDefault("guard.detect_budget_ms", 2000)
 	v.SetDefault("guard.retention_days", 90)
 	v.SetDefault("guard.ingest.max_body_bytes", 10<<20)
@@ -878,6 +920,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("captcha.slider.backgrounds_dir", "")
 
 	v.SetDefault("gateway.concurrency_limit", 2000)
+	v.SetDefault("gateway.key_concurrency_limit", 0)
+	v.SetDefault("gateway.org_concurrency_limit", 0)
 	v.SetDefault("gateway.provider_timeout", "180s")
 	v.SetDefault("gateway.upstream_max_conns_per_host", 200)
 	// Registered (0 = defaults 20/400) so the CL_GATEWAY_UPSTREAM_MAX_IDLE_*
@@ -1004,6 +1048,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mcp.rate_limit_enabled", true)
 	v.SetDefault("mcp.rate_limit_default_rpm", 60)
 	v.SetDefault("mcp.log_retention_days", 180)
+	// The proxied JSON-RPC surface: the tool protocol only (audit #8).
+	v.SetDefault("mcp.allowed_methods", []string{"initialize", "ping", "tools/list", "tools/call"})
 
 	v.SetDefault("crypto.mode", "standard")
 

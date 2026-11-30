@@ -42,7 +42,7 @@ func newMCPWindowRouter(t *testing.T, pol service.KeyWindowPolicy) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(MCPAuth("cfg-key", &mockKeyValidator{key: &model.APIKey{ID: 7}}, pol))
+	r.Use(MCPAuth("cfg-key", &mockKeyValidator{key: &model.APIKey{ID: 7}}, nil, nil, pol, nil))
 	r.POST("/:server", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
 	return r
 }
@@ -98,7 +98,7 @@ func TestMCPAuth_TimeWindowSkippedForConfigKey(t *testing.T) {
 	// the request falls through to the config-key branch.
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(MCPAuth("cfg-key", &mockKeyValidator{err: errNotADatabaseKey}, pol))
+	r.Use(MCPAuth("cfg-key", &mockKeyValidator{err: errNotADatabaseKey}, nil, nil, pol, nil))
 	r.POST("/:server", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
 
 	if w := mcpWindowServe(t, r, map[string]string{"x-api-key": "cfg-key"}); w.Code != http.StatusOK {

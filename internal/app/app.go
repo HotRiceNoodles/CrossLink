@@ -392,7 +392,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Video gateway
 	videoTaskSvc := service.NewVideoTaskService(rdb, secrets.EncStore, infra.Registry, svcs.UsageSvc)
 	videoTaskSvc.SetBudgetSvc(svcs.BudgetSvc) // completion-time budget reporting
-	ext.Deps.VideoTaskSvc = videoTaskSvc      // expose to commercial overlay
+	// Bill video tasks whether or not anyone polls their status (audit #13).
+	videoTaskSvc.StartSettlement(appCtx)
+	ext.Deps.VideoTaskSvc = videoTaskSvc // expose to commercial overlay
 	videoHandler := handler.NewVideoHandler(
 		videoTaskSvc, infra.Resolver, infra.Health,
 		svcs.UsageSvc, svcs.ActiveTracker, svcs.IdemCache, infra.RetryBudget,
@@ -503,7 +505,12 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Public OpenAPI spec — for Postman/codegen import. No auth (published docs).
 	r.GET("/openapi.json", handler.OpenAPIHandler)
 
-	// Prometheus metrics endpoint (requires gateway auth key)
+	// Prometheus metrics endpoint (requires gateway auth key). With no key it
+	// refuses every request (fail closed) instead of answering unauthenticated
+	// scrapers.
+	if cfg.Gateway.AuthKey == "" {
+		slog.Warn("gateway.auth_key is empty: /metrics (and pprof when CL_PPROF=1) refuses every request — set CL_GATEWAY_AUTH_KEY to expose them")
+	}
 	r.GET("/metrics", middleware.GatewayMetricsAuth(cfg.Gateway.AuthKey), gin.WrapH(promhttp.Handler()))
 
 	// Ops diagnostics, env-gated (CL_PPROF=1): goroutine/heap dumps for live
@@ -614,15 +621,17 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	})
 	// Captcha issue: pre-auth, image generation is ~2.2ms CPU each — a bot
 	// farm can eat 10-20 cores issuing captchas even though failed LOGINS
-	// are capped. U-16: per-IP issue limiter (30/min), same limiter family
-	// as login.
-	r.GET("/admin/api/auth/captcha/issue", middleware.LoginRateLimit(rdb, 30, time.Minute), admin.CaptchaIssueHandler(captchaGate))
-	r.POST("/admin/api/auth/login", middleware.LoginRateLimit(rdb, 10, 15*time.Minute), admin.LoginHandler(repos.UserRepo, repos.TeamRepo, repos.RoleRepo, repos.OrgRepo, cfg.Admin, ext.Deps.AuditSvc, cryptoProvider, captchaGate, loginReadiness))
-	r.POST("/admin/api/auth/logout", admin.LogoutHandler(cfg.Admin, ext.Deps.AuditSvc))
+	// are capped. U-16: per-IP issue limiter (30/min). It is a plain fixed
+	// window on purpose: LoginRateLimit clears its counter on any 200, so
+	// sharing it with login let one captcha-issue call reset the failed-login
+	// counter (audit #4).
+	r.GET("/admin/api/auth/captcha/issue", middleware.AdminRateLimit(rdb, 30, time.Minute, "captcha_issue:"), admin.CaptchaIssueHandler(captchaGate, repos.UserRepo))
+	r.POST("/admin/api/auth/login", middleware.LoginRateLimit(rdb, 10, 15*time.Minute, "login"), admin.LoginHandler(repos.UserRepo, repos.TeamRepo, repos.RoleRepo, repos.OrgRepo, cfg.Admin, ext.Deps.AuditSvc, cryptoProvider, captchaGate, loginReadiness))
+	r.POST("/admin/api/auth/logout", admin.LogoutHandler(cfg.Admin, ext.Deps.AuditSvc, rdb))
 
 	// Lightweight auth endpoints (JWT required, exempt from rate limit)
 	authGroup := r.Group("/admin/api")
-	authGroup.Use(admin.JWTAuthMiddleware(cfg.Admin, db, cryptoProvider))
+	authGroup.Use(admin.JWTAuthMiddlewareWithRevocation(cfg.Admin, db, cryptoProvider, rdb))
 	authGroup.Use(middleware.OrgResolve())
 	{
 		authGroup.GET("/version", func(c *gin.Context) {
@@ -646,12 +655,15 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 			c.JSON(200, gin.H{"data": apidoc.ActiveDeprecations})
 		})
 		authGroup.GET("/auth/permissions", handlers.Perms)
-		authGroup.POST("/auth/change-forced-password", admin.ChangeForcedPasswordHandler(repos.UserRepo, repos.RoleRepo, repos.OrgRepo, repos.TeamRepo, cfg.Admin, ext.Deps.AuditSvc, cryptoProvider))
+		// Verifying the current password makes this a password oracle for
+		// anyone holding a session — bound like login (authGroup has no
+		// group-level limiter).
+		authGroup.POST("/auth/change-forced-password", middleware.AdminRateLimit(rdb, 10, time.Minute, "pwd:"), admin.ChangeForcedPasswordHandler(repos.UserRepo, repos.RoleRepo, repos.OrgRepo, repos.TeamRepo, cfg.Admin, ext.Deps.AuditSvc, cryptoProvider))
 	}
 
 	// Admin API (JWT auth + rate limit)
 	adminGroup := r.Group("/admin/api")
-	adminGroup.Use(admin.JWTAuthMiddleware(cfg.Admin, db, cryptoProvider))
+	adminGroup.Use(admin.JWTAuthMiddlewareWithRevocation(cfg.Admin, db, cryptoProvider, rdb))
 	adminGroup.Use(middleware.OrgResolve())
 	// Audit item 2 extension: unified tenant-scope admission — Enterprise
 	// orgless non-platform callers are denied on ALL tenant business routes
@@ -771,14 +783,18 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		pg.Use(middleware.AdminBudgetCheck(svcs.BudgetSvc, teamCache, orgCache))
 		pg.Use(middleware.AdminReportBudgetUsage(svcs.BudgetSvc, svcs.BudgetAlertSvc, teamCache, orgCache))
 		pg.POST("/chat", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.Chat)
-		pg.POST("/stream", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.StreamChat)
+		// The streaming routes hold their request for the whole response: one
+		// shared per-user in-flight cap bounds what a single user can pin
+		// (audit #19).
+		pgStreamLimit := middleware.UserConcurrencyLimit(middleware.PlaygroundUserStreamLimit)
+		pg.POST("/stream", middleware.RequireAction(permCache, "playground:use"), pgStreamLimit, playgroundHandler.StreamChat)
 		pg.POST("/image", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.ImageGenerate)
 		pg.POST("/tts", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.TextToSpeech)
 		pg.POST("/transcribe", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.Transcribe)
 		pg.POST("/translate", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.Translate)
 		pg.POST("/video", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.VideoGenerate)
 		pg.GET("/video/:taskId", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.GetVideoStatus)
-		pg.POST("/responses", middleware.RequireAction(permCache, "playground:use"), playgroundHandler.Responses)
+		pg.POST("/responses", middleware.RequireAction(permCache, "playground:use"), pgStreamLimit, playgroundHandler.Responses)
 
 		// Prompt templates (context engineering). Super-admin only (AdminExclusiveActions).
 		adminGroup.GET("/templates", middleware.RequireAction(permCache, "template:list"), handlers.Templates.List)
@@ -874,11 +890,14 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 			patAuditSvc = ext.Deps.AuditSvc
 		}
 		patGroup.Use(middleware.PATAudit(patAuditSvc))
+		// The PAT chain refuses a disabled organization only through this
+		// capability of the resolver it is handed.
+		var _ middleware.PATOrgStatusResolver = repos.OrgRepo
 		{
-			patGroup.GET("/keys", middleware.PATAuthMiddleware(patSvc, repos.UserRepo, "key:list"), middleware.RequireAction(permCache, "key:list"), patReadHandler.Keys)
-			patGroup.GET("/usage/summary", middleware.PATAuthMiddleware(patSvc, repos.UserRepo, "usage:list"), middleware.RequireAction(permCache, "usage:list"), patReadHandler.Usage)
-			patGroup.GET("/budgets/status", middleware.PATAuthMiddleware(patSvc, repos.UserRepo, "budget:read"), middleware.RequireAction(permCache, "budget:read"), patReadHandler.Budgets)
-			patGroup.GET("/health", middleware.PATAuthMiddleware(patSvc, repos.UserRepo, "health:read"), middleware.RequireAction(permCache, "health:read"), patReadHandler.Health)
+			patGroup.GET("/keys", middleware.PATAuthMiddlewareScoped(patSvc, repos.UserRepo, repos.OrgRepo, repos.TeamRepo, "key:list"), middleware.RequireAction(permCache, "key:list"), patReadHandler.Keys)
+			patGroup.GET("/usage/summary", middleware.PATAuthMiddlewareScoped(patSvc, repos.UserRepo, repos.OrgRepo, repos.TeamRepo, "usage:list"), middleware.RequireAction(permCache, "usage:list"), patReadHandler.Usage)
+			patGroup.GET("/budgets/status", middleware.PATAuthMiddlewareScoped(patSvc, repos.UserRepo, repos.OrgRepo, repos.TeamRepo, "budget:read"), middleware.RequireAction(permCache, "budget:read"), patReadHandler.Budgets)
+			patGroup.GET("/health", middleware.PATAuthMiddlewareScoped(patSvc, repos.UserRepo, repos.OrgRepo, repos.TeamRepo, "health:read"), middleware.RequireAction(permCache, "health:read"), patReadHandler.Health)
 		}
 
 		// Commercial route extension point
@@ -905,17 +924,31 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	billingintegrity.SetProber(func() error { return handler.ProbeUsageDurability(svcs.UsageSvc) })
 	billingintegrity.StartProber()
 	gwGroup.Use(middleware.BillingIntegrityGate())
-	concurrencyLimit := cfg.Gateway.ConcurrencyLimit
-	if concurrencyLimit <= 0 {
-		concurrencyLimit = 2000
-	}
-	gwGroup.Use(middleware.ConcurrencyLimit(concurrencyLimit))
 	// API version stamp + deprecation headers (X-API-Version, Deprecation,
 	// Sunset — see docs/api-versioning.md). Mounted first so even aborted
 	// chain responses carry the headers.
 	gwGroup.Use(middleware.APIVersion("v1", func() []apidoc.Deprecation {
 		return apidoc.ActiveDeprecations
 	}))
+	// Failure-row logging must precede auth so rejected requests (401/429)
+	// are still recorded; it never touches the body.
+	gwGroup.Use(middleware.UsageLog(svcs.UsageSvc))
+	gwGroup.Use(middleware.AuthFailureLimit(rdb, 20, 15*time.Minute, ""))
+	// Auth is header-only (x-api-key / Authorization / X-Replay-Token), so it
+	// runs BEFORE anything buffers the body or takes a concurrency slot.
+	// Mounted after ReadBodyWithBudget, an unauthenticated client could hold a
+	// slot and up to 10MiB per connection for the whole ReadTimeout while its
+	// body was read ahead of the credential check (audit #5); ContextAssembler
+	// likewise answered template lookups before any credential was verified
+	// (audit #22). gateway_chain_order_test.go pins this ordering.
+	gwGroup.Use(middleware.Auth(cfg.Gateway.AuthKey, svcs.KeySvc, rdb, ext.IPPolicy, ext.KeyWindowPolicy, orgCache))
+	concurrencyLimit := cfg.Gateway.ConcurrencyLimit
+	if concurrencyLimit <= 0 {
+		concurrencyLimit = 2000
+	}
+	// Auth runs first, so the key is known here and can be held to its own
+	// in-flight cap (audit #18); both tenant levels are off unless configured.
+	gwGroup.Use(middleware.TenantConcurrencyLimit(concurrencyLimit, cfg.Gateway.KeyConcurrencyLimit, cfg.Gateway.OrgConcurrencyLimit))
 	if cfg.Gateway.InflightBodyBudgetBytes <= 0 {
 		// U-23: 0 means EXPLICITLY DISABLED (no aggregate inbound-body cap) —
 		// make that loud and observable instead of silent: the metric reports
@@ -926,11 +959,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	gwGroup.Use(middleware.ReadBodyWithBudget(10<<20,
 		middleware.NewInflightBodyBudget(cfg.Gateway.InflightBodyBudgetBytes),
 		cfg.Gateway.InflightMultipartReserveBytes))
+	// Template assembly needs the buffered body and must only run for
+	// authenticated callers (its 404/400 responses used to be a pre-auth
+	// oracle for template names and variable schemas — audit #22).
 	gwGroup.Use(middleware.ContextAssembler(templateRegistry, ext.AssemblerHook))
 	gwGroup.Use(debug.Middleware(debugStore))
-	gwGroup.Use(middleware.UsageLog(svcs.UsageSvc))
-	gwGroup.Use(middleware.AuthFailureLimit(rdb, 20, 15*time.Minute, ""))
-	gwGroup.Use(middleware.Auth(cfg.Gateway.AuthKey, svcs.KeySvc, rdb, ext.IPPolicy, ext.KeyWindowPolicy, orgCache))
 	gwGroup.Use(middleware.RequireModel())
 	gwGroup.Use(middleware.OrgResolve())
 	gwGroup.Use(middleware.GuardrailsRequest(guardrailSvc, ext.ToolObserver))
@@ -962,12 +995,17 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	}
 
 	{
+		// Every gateway route is inside an API key's allowed_routes scope (the
+		// route type follows the protocol family, as in the commercial
+		// extension routes) — except the model listing, which filters by
+		// allowed_models instead. gateway_route_scope_test.go fails when a new
+		// route ships with neither.
 		gwGroup.POST("/v1/messages", middleware.RequireRoute("anthropic"), anthropicHandler.HandleMessages)
 		gwGroup.POST("/v1/chat/completions", middleware.RequireRoute("openai"), openaiHandler.HandleChatCompletions)
 		gwGroup.GET("/v1/models", modelsHandler.ListModels)
-		gwGroup.POST("/v1/videos", videoHandler.CreateVideo)
-		gwGroup.GET("/v1/videos/:id", videoHandler.GetVideo)
-		gwGroup.GET("/v1/videos/:id/content", videoHandler.GetVideoContent)
+		gwGroup.POST("/v1/videos", middleware.RequireRoute("openai"), videoHandler.CreateVideo)
+		gwGroup.GET("/v1/videos/:id", middleware.RequireRoute("openai"), videoHandler.GetVideo)
+		gwGroup.GET("/v1/videos/:id/content", middleware.RequireRoute("openai"), videoHandler.GetVideoContent)
 
 		// Commercial gateway route extension point — inject multimodal/new-protocol
 		// public endpoints (e.g. /v1/images/generations, /v1/audio/*, /v1/embeddings, /v1/batch).
@@ -990,6 +1028,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// never fire for invalid credentials on this surface).
 	usageGroup.Use(middleware.AuthFailureLimit(rdb, 20, 15*time.Minute, ""))
 	usageGroup.Use(middleware.Auth(cfg.Gateway.AuthKey, svcs.KeySvc, rdb, ext.IPPolicy, ext.KeyWindowPolicy, orgCache))
+	// Auth never writes org_id — only OrgResolve derives it from the key.
+	// Without it the template catalog's org filter saw 0 ("no filter") and
+	// listed every tenant's templates to any key holder (audit #27).
+	usageGroup.Use(middleware.OrgResolve())
 	usageGroup.GET("/v1/usage", usageQueryHandler.GetUsage)
 	// Portal self-service API: same auth, but returns the portal-owned clean
 	// contract (decoupled from /v1/usage internal shape). See PortalUsageHandler.
@@ -1001,6 +1043,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// MCP gateway route extension point (independent route group from gwGroup)
 	if cfg.MCP.Enabled && ext.ExtraMCPRoutes != nil {
 		mcpGroup := r.Group("/mcp")
+		// The MCP entry records auth failures into the same per-IP counter as
+		// the gateway (mcp.MCPAuth), so it sits behind the same lock.
+		mcpGroup.Use(middleware.AuthFailureLimit(rdb, 20, 15*time.Minute, ""))
 		ext.ExtraMCPRoutes(mcpGroup, ext)
 	}
 
