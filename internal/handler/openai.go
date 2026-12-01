@@ -632,6 +632,15 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 	c.Set("input_price", route.InputPrice)
 	c.Set("output_price", route.OutputPrice)
 
+	cacheRead := domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens)
+	cacheCreation := resp.Usage.CacheCreationTokens
+	// Prompt-cache pricing (mapping extra_config; no adjustment unless the
+	// mapping opts in). The precomputed "cost" keeps the usage row and
+	// ReportBudgetUsage on the same number, as the /v1/messages path does.
+	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).Cost(
+		inputTokens, outputTokens, cacheRead, cacheCreation, route.InputPrice, route.OutputPrice)
+	c.Set("cost", cc.Cost)
+
 	latency := time.Since(start).Milliseconds()
 	pn := route.Provider.Name()
 	c.Set("provider", pn)
@@ -656,8 +665,10 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		FallbackCount:       result.FallbackCount,
 		RetryCount:          totalRetries,
 		ReasoningTokens:     extractReasoningTokens(resp.Usage.CompletionTokensDetails),
-		CacheReadTokens:     domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens),
-		CacheCreationTokens: resp.Usage.CacheCreationTokens,
+		CacheReadTokens:     cacheRead,
+		CacheCreationTokens: cacheCreation,
+		CacheDiscount:       &cc.Discount,
+		PrecomputedCost:     cc.Cost,
 		SessionID:           sessionID,
 		TemplateID:          templateID,
 		PriceMultiplier:     priceMult,
@@ -1081,6 +1092,11 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Set("input_price", route.InputPrice)
 	c.Set("output_price", route.OutputPrice)
 
+	// Prompt-cache pricing, same rule as the non-stream path.
+	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).Cost(
+		inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, route.InputPrice, route.OutputPrice)
+	c.Set("cost", cc.Cost)
+
 	latency := time.Since(start).Milliseconds()
 	pn := route.Provider.Name()
 	c.Set("provider", pn)
@@ -1108,6 +1124,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		ReasoningTokens:     reasoningTokens,
 		CacheReadTokens:     cacheReadTokens,
 		CacheCreationTokens: cacheCreationTokens,
+		CacheDiscount:       &cc.Discount,
+		PrecomputedCost:     cc.Cost,
 		SessionID:           sessionID,
 		TemplateID:          templateID,
 		PriceMultiplier:     priceMult,

@@ -492,9 +492,15 @@ func TestCalibrateTarget_R7_FarSegmentExactlyOnce(t *testing.T) {
 	start, end := periodBoundaries("monthly")
 	pk := PeriodKey("monthly")
 	tm := tid
-	// FAR row: created 72h ago (outside any default guard).
+	// FAR row: older than the settle guard (~71m), clamped INSIDE the current
+	// period — a fixed 72h offset falls out of the window on the month's first
+	// day(s) and the far SUM legitimately misses it (time-bomb, seen 2026-12-01).
+	farTS := time.Now().UTC().Add(-72 * time.Hour)
+	if farTS.Before(start) {
+		farTS = start.Add(time.Hour) // past the guard, inside the period
+	}
 	db.Create(&model.UsageLog{RequestID: "far-1", TeamID: &tm, Cost: 6.0, Currency: "CNY",
-		RouteType: "openai", StatusCode: 200, CreatedAt: time.Now().UTC().Add(-72 * time.Hour)})
+		RouteType: "openai", StatusCode: 200, CreatedAt: farTS})
 	tok, rel, _ := cal.acquireCalibrationLock(context.Background())
 	if rel == nil {
 		t.Fatal("lock")

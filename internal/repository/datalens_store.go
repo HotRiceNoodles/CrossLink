@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -253,8 +254,11 @@ func initMetricDefs() {
 			Label:  "Tool-Carrying Requests",
 			Format: "number",
 		},
+		// Divisions carry a "* 1.0" numerator — here and in the rates below. On
+		// SQLite both operands are INTEGERs otherwise and the result truncates
+		// (3/8 → 0, 1234.625 → 1234); on PostgreSQL the sums are already numeric.
 		"avg_latency": {
-			Expr:   "CASE WHEN SUM(latency_samples) > 0 THEN SUM(total_latency_ms) / SUM(latency_samples) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(latency_samples) > 0 THEN SUM(total_latency_ms) * 1.0 / SUM(latency_samples) ELSE 0 END",
 			Label:  "Avg Latency",
 			Format: "ms",
 		},
@@ -270,38 +274,50 @@ func initMetricDefs() {
 			Label:  "Cost per Request",
 			Format: "currency",
 		},
+		// The rates divide with "* 1.0" (see avg_latency): a CAST(... AS DECIMAL)
+		// numerator is still an INTEGER on SQLite, so that form truncated every
+		// rate below 100% to 0.
 		"error_rate": {
-			Expr:   "CASE WHEN SUM(request_count) > 0 THEN CAST(SUM(error_count) AS DECIMAL) / SUM(request_count) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(error_count) * 1.0 / SUM(request_count) ELSE 0 END",
 			Label:  "Error Rate",
 			Format: "percent",
 		},
 		"fallback_rate": {
-			Expr:   "CASE WHEN SUM(request_count) > 0 THEN CAST(SUM(fallback_count) AS DECIMAL) / SUM(request_count) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(fallback_count) * 1.0 / SUM(request_count) ELSE 0 END",
 			Label:  "Fallback Rate",
 			Format: "percent",
 		},
 		"retry_rate": {
-			Expr:   "CASE WHEN SUM(request_count) > 0 THEN CAST(SUM(retry_count) AS DECIMAL) / SUM(request_count) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(retry_count) * 1.0 / SUM(request_count) ELSE 0 END",
 			Label:  "Retry Rate",
 			Format: "percent",
 		},
 		"guardrail_rate": {
-			Expr:   "CASE WHEN SUM(request_count) > 0 THEN CAST(SUM(guardrail_blocks) AS DECIMAL) / SUM(request_count) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(guardrail_blocks) * 1.0 / SUM(request_count) ELSE 0 END",
 			Label:  "Guardrail Block Rate",
 			Format: "percent",
 		},
 		"cache_hit_rate": {
-			Expr:   "CASE WHEN SUM(request_count) > 0 THEN CAST(SUM(cache_hits) AS DECIMAL) / SUM(request_count) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(cache_hits) * 1.0 / SUM(request_count) ELSE 0 END",
 			Label:  "Cache Hit Rate",
 			Format: "percent",
 		},
+		// Prompt-cache hit rate: the share of input tokens the upstream served
+		// from its KV cache (cache_read_tokens / input_tokens; cache tokens are
+		// part of the input). Same denominator as the usage page's card. Not the
+		// gateway response cache — that is cache_hit_rate above.
+		"prompt_cache_hit_rate": {
+			Expr:   "CASE WHEN SUM(input_tokens) > 0 THEN SUM(cache_read_tokens) * 1.0 / SUM(input_tokens) ELSE 0 END",
+			Label:  "Prompt Cache Hit Rate",
+			Format: "percent",
+		},
 		"avg_ttft": {
-			Expr:   "CASE WHEN SUM(first_token_samples) > 0 THEN SUM(total_first_token_ms) / SUM(first_token_samples) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(first_token_samples) > 0 THEN SUM(total_first_token_ms) * 1.0 / SUM(first_token_samples) ELSE 0 END",
 			Label:  "Avg TTFT",
 			Format: "ms",
 		},
 		"io_ratio": {
-			Expr:         "CASE WHEN SUM(output_tokens) > 0 THEN CAST(SUM(input_tokens) AS DECIMAL) / SUM(output_tokens) ELSE 0 END",
+			Expr:         "CASE WHEN SUM(output_tokens) > 0 THEN SUM(input_tokens) * 1.0 / SUM(output_tokens) ELSE 0 END",
 			Label:        "I/O Ratio",
 			Format:       "number",
 			IsEnterprise: true,
@@ -354,7 +370,7 @@ var toolMetricDefs = map[string]metricDef{
 		Format: "number",
 	},
 	"mcp_avg_duration": {
-		Expr:   "CASE WHEN SUM(duration_samples) > 0 THEN SUM(total_duration_ms) / SUM(duration_samples) ELSE 0 END",
+		Expr:   "CASE WHEN SUM(duration_samples) > 0 THEN SUM(total_duration_ms) * 1.0 / SUM(duration_samples) ELSE 0 END",
 		Label:  "MCP Avg Duration",
 		Format: "ms",
 	},
@@ -428,6 +444,7 @@ func (s *PgMetricsStore) queryToolMetrics(ctx context.Context, params QueryParam
 	if err != nil {
 		return nil, fmt.Errorf("resolve time range: %w", err)
 	}
+	rangeStart, rangeEnd = alignDailyRange(rangeStart, rangeEnd)
 
 	gran := params.Granularity
 	if gran == "" {
@@ -507,7 +524,7 @@ func (s *PgMetricsStore) queryToolMetrics(ctx context.Context, params QueryParam
 	}
 
 	var rows []map[string]any
-	if err := s.db.WithContext(queryCtx).Raw(sql, whereArgs...).Scan(&rows).Error; err != nil {
+	if rows, err = scanMaps(queryCtx, s.db, sql, whereArgs, columnMeta); err != nil {
 		return nil, fmt.Errorf("execute tool query: %w", err)
 	}
 
@@ -581,6 +598,8 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 	if params.Granularity == "hour" {
 		table = "datalens_hourly_metrics"
 		bucketCol = "hour_bucket"
+	} else {
+		rangeStart, rangeEnd = alignDailyRange(rangeStart, rangeEnd)
 	}
 
 	// 3b. Resolve aggregation level early - needed by WHERE.
@@ -709,7 +728,7 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 	slog.Info("datalens query: executing main SQL", "table", table, "aggLevel", aggLevel, "timeMs", time.Since(start).Milliseconds())
 	slog.Debug("datalens query: SQL detail", "sql", sql, "args", whereArgs)
 	var rows []map[string]any
-	if err := s.db.WithContext(queryCtx).Raw(sql, whereArgs...).Scan(&rows).Error; err != nil {
+	if rows, err = scanMaps(queryCtx, s.db, sql, whereArgs, columnMeta); err != nil {
 		return nil, fmt.Errorf("execute query: %w", err)
 	}
 	slog.Debug("datalens query: main SQL done", "rows", len(rows), "timeMs", time.Since(start).Milliseconds())
@@ -947,7 +966,8 @@ func (s *PgMetricsStore) enrichMeta(ctx context.Context, meta *QueryMeta) {
 // computeComparisonMetrics handles period-over-period Enterprise metrics.
 // For each requested metric with NeedsComparison=true, it executes a second
 // query over the previous period, matches rows by dimension values, and
-// computes the percentage change.
+// writes the relative change as a fraction of the previous value (0.5 = up
+// half), the same scale as every other percent-format metric.
 func (s *PgMetricsStore) computeComparisonMetrics(
 	ctx context.Context,
 	params QueryParams,
@@ -1060,8 +1080,9 @@ func (s *PgMetricsStore) computeComparisonMetrics(
 			prevSQL += " GROUP BY " + strings.Join(prevGroupCols, ", ")
 		}
 
-		var prevRows []map[string]any
-		if err := s.db.WithContext(ctx).Raw(prevSQL, prevWhereArgs...).Scan(&prevRows).Error; err != nil {
+		prevColumns := []ColumnMeta{{Key: comp.baseMetric, Type: "metric"}}
+		prevRows, err := scanMaps(ctx, s.db, prevSQL, prevWhereArgs, prevColumns)
+		if err != nil {
 			return fmt.Errorf("execute comparison query for %s: %w", comp.metricKey, err)
 		}
 
@@ -1078,7 +1099,7 @@ func (s *PgMetricsStore) computeComparisonMetrics(
 			prevVal := prevLookup[key]
 			curVal := toFloat64(row[comp.baseMetric])
 			if prevVal != 0 {
-				row[comp.metricKey] = (curVal - prevVal) / prevVal * 100
+				row[comp.metricKey] = (curVal - prevVal) / prevVal
 			} else {
 				row[comp.metricKey] = float64(0)
 			}
@@ -1162,6 +1183,89 @@ func validateQueryParams(p *QueryParams) error {
 		}
 	}
 	return nil
+}
+
+// scanMaps runs a raw query and returns one map per row, keyed by SQL column
+// name. It does not use gorm's Scan(&[]map[string]any): that path fixes every
+// row's Go types from the FIRST row's column types, and a SQLite value's type
+// is per value — when the first row held 0 (INTEGER) and a later row 1.5
+// (REAL), the whole query failed with "converting float64 to int64". Here each
+// row carries what the driver returns for it: text as string, metric columns
+// that arrive as text (PostgreSQL NUMERIC) as float64, NULL columns absent.
+func scanMaps(ctx context.Context, db *gorm.DB, query string, args []any, columns []ColumnMeta) ([]map[string]any, error) {
+	rows, err := db.WithContext(ctx).Raw(query, args...).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	names, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	isMetric := make([]bool, len(names))
+	for i, name := range names {
+		for _, c := range columns {
+			if c.Key == name {
+				isMetric[i] = c.Type == "metric"
+				break
+			}
+		}
+	}
+
+	result := []map[string]any{}
+	values := make([]any, len(names))
+	targets := make([]any, len(names))
+	for i := range values {
+		targets[i] = &values[i]
+	}
+	for rows.Next() {
+		for i := range values {
+			values[i] = nil
+		}
+		if err := rows.Scan(targets...); err != nil {
+			return nil, err
+		}
+		row := make(map[string]any, len(names))
+		for i, name := range names {
+			v := values[i]
+			if v == nil {
+				continue
+			}
+			if b, ok := v.([]byte); ok {
+				v = string(b)
+			}
+			if isMetric[i] {
+				if s, ok := v.(string); ok {
+					if f, err := strconv.ParseFloat(s, 64); err == nil {
+						v = f
+					}
+				}
+			}
+			row[name] = v
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+// alignDailyRange widens a [start, end) range to whole UTC days for the daily
+// tables. day_bucket is a DATE: PostgreSQL truncates a time.Time bound to that
+// date, so "day_bucket < end" dropped the end day — and with it today from
+// every preset range (end = now) — while SQLite compared the full timestamp
+// and dropped a start day that began mid-day. With both bounds on UTC
+// midnights a day is in range on either dialect when it overlaps [start, end).
+func alignDailyRange(start, end time.Time) (time.Time, time.Time) {
+	utcMidnight := func(t time.Time) time.Time {
+		u := t.UTC()
+		return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	alignedStart := utcMidnight(start)
+	alignedEnd := utcMidnight(end)
+	if alignedEnd.Before(end) {
+		alignedEnd = alignedEnd.AddDate(0, 0, 1)
+	}
+	return alignedStart, alignedEnd
 }
 
 // resolveTimeRange converts a TimeRange (preset/relative/absolute) to concrete times.

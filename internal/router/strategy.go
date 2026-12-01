@@ -144,10 +144,10 @@ var DialectExtensionFields = map[string]bool{
 }
 
 // ValidateModelExtensionConfig validates the request_overrides,
-// allowed_extensions, Responses billing and in-route retry keys of a model
-// mapping's extra_config BEFORE the row is persisted (M3.2 "配置写入和实际执行
-// 双重校验" — write half). Values are shape-checked against the allow-table
-// types; the execution half re-checks at dispatch.
+// allowed_extensions, Responses billing, prompt-cache pricing and in-route
+// retry keys of a model mapping's extra_config BEFORE the row is persisted
+// (M3.2 "配置写入和实际执行双重校验" — write half). Values are shape-checked
+// against the allow-table types; the execution half re-checks at dispatch.
 func ValidateModelExtensionConfig(raw json.RawMessage) error {
 	if len(raw) == 0 {
 		return nil
@@ -193,7 +193,44 @@ func ValidateModelExtensionConfig(raw json.RawMessage) error {
 			return fmt.Errorf("tool_prices: %q must be >= 0 (got %v)", tool, price)
 		}
 	}
+	if err := validateCachePricing(raw); err != nil {
+		return err
+	}
 	return validateRetryConfig(raw)
+}
+
+// validateCachePricing checks the prompt-cache price multipliers of a mapping's
+// extra_config (read by service.CachePricingOf). A value that is not a
+// positive number is refused instead of silently falling back to the route
+// default: pricing config must not be dropped on a typo. Decoded as `any` for
+// the same reason as validateRetryConfig.
+func validateCachePricing(raw json.RawMessage) error {
+	var cp struct {
+		CacheReadMultiplier  any `json:"cache_read_multiplier"`
+		CacheWriteMultiplier any `json:"cache_write_multiplier"`
+	}
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil // unreachable with `any` fields; same lane rule as the caller
+	}
+	for _, k := range []struct {
+		name  string
+		value any
+	}{
+		{"cache_read_multiplier", cp.CacheReadMultiplier},
+		{"cache_write_multiplier", cp.CacheWriteMultiplier},
+	} {
+		if k.value == nil {
+			continue
+		}
+		f, ok := k.value.(float64)
+		if !ok {
+			return fmt.Errorf("%s: must be a number (got %T)", k.name, k.value)
+		}
+		if f <= 0 {
+			return fmt.Errorf("%s: must be > 0 (got %v)", k.name, f)
+		}
+	}
+	return nil
 }
 
 // validateRetryConfig range-checks the flat in-route retry keys of a mapping's

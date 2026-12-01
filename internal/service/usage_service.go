@@ -140,6 +140,9 @@ type UsageEntry struct {
 	ReasoningTokens     int
 	CacheReadTokens     int
 	CacheCreationTokens int
+	// CacheDiscount records the prompt-cache price adjustment (see
+	// model.UsageLog.CacheDiscount); nil = not recorded.
+	CacheDiscount *float64
 	// Responses observability (方案 L1): populated by the overlay responses
 	// handler — service_tier (empty = default) and tools_used audit JSON.
 	ServiceTier     string
@@ -211,6 +214,7 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		ReasoningTokens:     entry.ReasoningTokens,
 		CacheReadTokens:     entry.CacheReadTokens,
 		CacheCreationTokens: entry.CacheCreationTokens,
+		CacheDiscount:       entry.CacheDiscount,
 		ServiceTier:         entry.ServiceTier,
 		ToolsUsed:           entry.ToolsUsed,
 		SessionID:           entry.SessionID,

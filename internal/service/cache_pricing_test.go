@@ -1,0 +1,91 @@
+package service
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestCachePricingZeroValueIsNoOp(t *testing.T) {
+	t.Parallel()
+	got := CachePricing{}.Cost(1000, 500, 400, 100, 2.0, 8.0)
+	if want := 2.0 + 4.0; got.Cost != want || got.Full != want || got.Discount != 0 {
+		t.Fatalf("zero-value pricing must bill list price: %+v (want %v)", got, want)
+	}
+}
+
+func TestCachePricingAnthropicList(t *testing.T) {
+	t.Parallel()
+	// read 400 @ 0.1×, write 100 @ 1.25×, both folded into the 1000 input tokens
+	got := AnthropicCachePricing.Cost(1000, 500, 400, 100, 2.0, 8.0)
+	if got.Full != 6.0 {
+		t.Fatalf("full cost: got %v want 6", got.Full)
+	}
+	// 2*1000/1000 − 2*400*0.9/1000 + 2*100*0.25/1000 + 8*500/1000
+	want := 2.0 - 0.72 + 0.05 + 4.0
+	if diff := got.Cost - want; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("adjusted cost: got %v want %v", got.Cost, want)
+	}
+	if diff := got.Discount - (6.0 - want); diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("discount: got %v want %v", got.Discount, 6.0-want)
+	}
+}
+
+func TestCachePricingWriteOnlyIsNegativeDiscount(t *testing.T) {
+	t.Parallel()
+	// A request that only writes cache costs MORE than list price: the
+	// discount is signed, never clamped to zero.
+	got := AnthropicCachePricing.Cost(1000, 0, 0, 1000, 2.0, 0)
+	if got.Discount >= 0 {
+		t.Fatalf("write-only request must report a negative discount: %+v", got)
+	}
+	if got.Cost <= got.Full {
+		t.Fatalf("write-only request must cost more than list price: %+v", got)
+	}
+}
+
+func TestCachePricingCostNeverNegative(t *testing.T) {
+	t.Parallel()
+	// Malformed upstream usage (more cached than prompt tokens) must not
+	// produce a negative charge
+	got := AnthropicCachePricing.Cost(100, 0, 200, 0, 2.0, 0)
+	if got.Cost != 0 {
+		t.Fatalf("cost must clamp at 0: %+v", got)
+	}
+}
+
+func TestDefaultCachePricingPerRoute(t *testing.T) {
+	t.Parallel()
+	if DefaultCachePricing("anthropic") != AnthropicCachePricing {
+		t.Fatal("anthropic route must keep the 0.1x/1.25x list")
+	}
+	for _, rt := range []string{"openai", "responses", "playground", ""} {
+		if DefaultCachePricing(rt) != (CachePricing{}) {
+			t.Fatalf("route %q must default to no adjustment", rt)
+		}
+	}
+}
+
+func TestCachePricingOfOverridesAndFallbacks(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  string
+		base CachePricing
+		want CachePricing
+	}{
+		{"no config keeps default", "", AnthropicCachePricing, AnthropicCachePricing},
+		{"no cache keys keeps default", `{"num_retries":2}`, CachePricing{}, CachePricing{}},
+		{"read override", `{"cache_read_multiplier":0.5}`, CachePricing{}, CachePricing{ReadDiscount: 0.5}},
+		{"write override", `{"cache_write_multiplier":1.5}`, CachePricing{}, CachePricing{WritePremium: 0.5}},
+		{"both overrides replace the anthropic list", `{"cache_read_multiplier":0.5,"cache_write_multiplier":2}`, AnthropicCachePricing, CachePricing{ReadDiscount: 0.5, WritePremium: 1}},
+		{"non-positive is ignored", `{"cache_read_multiplier":0,"cache_write_multiplier":-1}`, AnthropicCachePricing, AnthropicCachePricing},
+		{"wrong type falls back to default", `{"cache_read_multiplier":"0.5"}`, CachePricing{}, CachePricing{}},
+		{"malformed json falls back to default", `{not json`, AnthropicCachePricing, AnthropicCachePricing},
+	}
+	for _, tc := range cases {
+		raw := json.RawMessage(tc.raw)
+		if got := CachePricingOf(tc.base, raw); got != tc.want {
+			t.Errorf("%s: got %+v want %+v", tc.name, got, tc.want)
+		}
+	}
+}
