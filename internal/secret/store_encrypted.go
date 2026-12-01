@@ -20,20 +20,37 @@ import (
 // Format v2: "enc2://" prefix, AES-256-GCM (standard mode) or SM4-GCM (GM mode).
 type EncryptedDBStore struct {
 	mu        sync.RWMutex
-	masterKey []byte // AES: 32 bytes, SM4: 16 bytes
+	masterKey []byte   // AES: 32 bytes, SM4: 16 bytes
+	previous  [][]byte // keys retired by a rotation: tried when masterKey cannot open a value
 	cp        crypto.CryptoProvider
 }
 
 func NewEncryptedDBStore(masterKeyBase64 string, cp crypto.CryptoProvider) (*EncryptedDBStore, error) {
+	key, err := decodeKey(masterKeyBase64, cp)
+	if err != nil {
+		return nil, err
+	}
+	return &EncryptedDBStore{masterKey: key, cp: cp}, nil
+}
+
+// GenerateKey returns a fresh master key in the encoding NewEncryptedDBStore takes.
+func GenerateKey(cp crypto.CryptoProvider) (string, error) {
+	key := make([]byte, cp.CipherKeySize())
+	if _, err := rand.Read(key); err != nil {
+		return "", fmt.Errorf("generate key: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(key), nil
+}
+
+func decodeKey(masterKeyBase64 string, cp crypto.CryptoProvider) ([]byte, error) {
 	key, err := base64.StdEncoding.DecodeString(masterKeyBase64)
 	if err != nil {
 		return nil, fmt.Errorf("decode base64 key: %w", err)
 	}
-	expectedLen := cp.CipherKeySize()
-	if len(key) != expectedLen {
-		return nil, fmt.Errorf("encryption key must be %d bytes, got %d", expectedLen, len(key))
+	if len(key) != cp.CipherKeySize() {
+		return nil, fmt.Errorf("encryption key must be %d bytes, got %d", cp.CipherKeySize(), len(key))
 	}
-	return &EncryptedDBStore{masterKey: key, cp: cp}, nil
+	return key, nil
 }
 
 func (s *EncryptedDBStore) Name() string { return "enc" }
@@ -60,7 +77,7 @@ func (s *encV2Store) GetSecret(_ context.Context, key string) (string, error) {
 
 // IsEncrypted returns true if s starts with "enc://" or "enc2://".
 func (s *EncryptedDBStore) IsEncrypted(s2 string) bool {
-	return strings.HasPrefix(s2, "enc://") || strings.HasPrefix(s2, "enc2://")
+	return IsEncryptedRef(s2)
 }
 
 // Encrypt encrypts plaintext using the current provider's cipher (v2 format).
@@ -89,11 +106,28 @@ func (s *EncryptedDBStore) Encrypt(plaintext string) (string, error) {
 // Decrypt decrypts an "enc://..." or "enc2://..." string back to plaintext.
 // v1 (enc://) always uses AES-256-GCM for backward compatibility.
 // v2 (enc2://) uses the current provider's cipher.
+// A value the current key cannot open is tried against the keys retired by earlier rotations, so
+// instances that have not reloaded yet, guard nodes that were not restarted, and values written
+// during a rotation keep working. GCM rejects a wrong key, so a false match is not possible.
 func (s *EncryptedDBStore) Decrypt(encrypted string) (string, error) {
 	s.mu.RLock()
-	key := s.masterKey
+	keys := make([][]byte, 0, 1+len(s.previous))
+	keys = append(keys, s.masterKey)
+	keys = append(keys, s.previous...)
 	s.mu.RUnlock()
 
+	var err error
+	for _, key := range keys {
+		var plaintext string
+		plaintext, err = s.open(key, encrypted)
+		if err == nil {
+			return plaintext, nil
+		}
+	}
+	return "", err
+}
+
+func (s *EncryptedDBStore) open(key []byte, encrypted string) (string, error) {
 	var useV1 bool
 	var raw string
 	if strings.HasPrefix(encrypted, "enc2://") {
@@ -136,18 +170,38 @@ func (s *EncryptedDBStore) Decrypt(encrypted string) (string, error) {
 
 // SetMasterKey replaces the encryption key. Used during key rotation.
 func (s *EncryptedDBStore) SetMasterKey(masterKeyBase64 string) error {
-	key, err := base64.StdEncoding.DecodeString(masterKeyBase64)
+	key, err := decodeKey(masterKeyBase64, s.cp)
 	if err != nil {
-		return fmt.Errorf("decode base64 key: %w", err)
-	}
-	expectedLen := s.cp.CipherKeySize()
-	if len(key) != expectedLen {
-		return fmt.Errorf("encryption key must be %d bytes, got %d", expectedLen, len(key))
+		return err
 	}
 	s.mu.Lock()
 	s.masterKey = key
 	s.mu.Unlock()
 	return nil
+}
+
+// SetPreviousKeys names the keys a rotation retired. They are only ever used to decrypt; a wrong or
+// empty list leaves the store with the current key alone. All keys are validated before any is set.
+func (s *EncryptedDBStore) SetPreviousKeys(masterKeysBase64 []string) error {
+	keys := make([][]byte, 0, len(masterKeysBase64))
+	for _, k := range masterKeysBase64 {
+		key, err := decodeKey(k, s.cp)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, key)
+	}
+	s.mu.Lock()
+	s.previous = keys
+	s.mu.Unlock()
+	return nil
+}
+
+// Key returns the current master key in the encoding NewEncryptedDBStore takes.
+func (s *EncryptedDBStore) Key() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return base64.StdEncoding.EncodeToString(s.masterKey)
 }
 
 // newBlock creates the appropriate cipher.Block based on the crypto provider.
