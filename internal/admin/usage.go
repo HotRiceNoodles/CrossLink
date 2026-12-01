@@ -193,6 +193,22 @@ func (h *UsageHandler) List(c *gin.Context) {
 	})
 }
 
+// Cache discount aggregates, split by the cache that produced them. A
+// response-cache HIT row (cache_hit = TRUE) never carries prompt-cache
+// tokens, and a row priced for prompt-cache tokens is never a HIT, so the
+// flag separates the two cleanly. cache_discount / cache_discount_rows are
+// prompt-cache only (the usage page's prompt-cache card reads them); the
+// cache_hit_* aggregates are the response cache's share — what the mapping's
+// HIT multiplier took off. TRUE/FALSE literals compare the boolean column
+// alike on PostgreSQL, MySQL and SQLite.
+const (
+	cacheDiscountSumSQL     = "COALESCE(SUM(CASE WHEN cache_hit = FALSE THEN cache_discount END), 0)"
+	cacheDiscountRowsSQL    = "COUNT(CASE WHEN cache_hit = FALSE THEN cache_discount END)"
+	cacheHitRequestsSQL     = "COUNT(CASE WHEN cache_hit = TRUE THEN 1 END)"
+	cacheHitDiscountSumSQL  = "COALESCE(SUM(CASE WHEN cache_hit = TRUE THEN cache_discount END), 0)"
+	cacheHitDiscountRowsSQL = "COUNT(CASE WHEN cache_hit = TRUE THEN cache_discount END)"
+)
+
 type usageStats struct {
 	TotalRequests       int64 `json:"total_requests"`
 	TotalSessions       int64 `json:"total_sessions"`
@@ -203,25 +219,33 @@ type usageStats struct {
 	CacheReadTokens     int64 `json:"cache_read_tokens"`
 	CacheCreationTokens int64 `json:"cache_creation_tokens"`
 	// CacheRequests counts requests with cache_read_tokens > 0 (prompt-cache
-	// hits). CacheDiscount sums usage_logs.cache_discount (signed, cost basis);
+	// hits). CacheDiscount sums usage_logs.cache_discount of those rows only
+	// (signed, cost basis — response-cache HITs are counted separately below);
 	// CacheDiscountRows counts the rows that recorded one, so a client can tell
 	// "no discount" (rows > 0, sum 0) from "nothing recorded yet" (rows == 0,
 	// e.g. a window of rows written before the column existed).
 	CacheRequests     int64   `json:"cache_requests"`
 	CacheDiscount     float64 `json:"cache_discount"`
 	CacheDiscountRows int64   `json:"cache_discount_rows"`
-	TotalCost         float64 `json:"total_cost"`
-	CostPer1kTokens   float64 `json:"cost_per_1k_tokens"`
-	CostPerRequest    float64 `json:"cost_per_request"`
-	AvgLatencyMs      float64 `json:"avg_latency_ms"`
-	AvgFirstTokenMs   float64 `json:"avg_first_token_ms"`
-	ErrorRate         float64 `json:"error_rate"`
-	ActiveAPIKeys     int64   `json:"active_api_keys"`
-	TotalImages       int64   `json:"total_images"`
-	FallbackRate      float64 `json:"fallback_rate"`
-	RetryRate         float64 `json:"retry_rate"`
-	GuardrailRate     float64 `json:"guardrail_block_rate"`
-	Currency          string  `json:"currency"`
+	// Response-cache share: CacheHitRequests counts gateway HIT rows
+	// (cache_hit = true); CacheHitDiscount / CacheHitDiscountRows are the
+	// discount the mapping's HIT multiplier gave them, same rows-vs-sum
+	// contract as above.
+	CacheHitRequests     int64   `json:"cache_hit_requests"`
+	CacheHitDiscount     float64 `json:"cache_hit_discount"`
+	CacheHitDiscountRows int64   `json:"cache_hit_discount_rows"`
+	TotalCost            float64 `json:"total_cost"`
+	CostPer1kTokens      float64 `json:"cost_per_1k_tokens"`
+	CostPerRequest       float64 `json:"cost_per_request"`
+	AvgLatencyMs         float64 `json:"avg_latency_ms"`
+	AvgFirstTokenMs      float64 `json:"avg_first_token_ms"`
+	ErrorRate            float64 `json:"error_rate"`
+	ActiveAPIKeys        int64   `json:"active_api_keys"`
+	TotalImages          int64   `json:"total_images"`
+	FallbackRate         float64 `json:"fallback_rate"`
+	RetryRate            float64 `json:"retry_rate"`
+	GuardrailRate        float64 `json:"guardrail_block_rate"`
+	Currency             string  `json:"currency"`
 }
 
 func (h *UsageHandler) Stats(c *gin.Context) {
@@ -259,7 +283,8 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 			"COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, " +
 			"COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, " +
 			"COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, " +
-			"COALESCE(SUM(cache_discount), 0) as cache_discount, COUNT(cache_discount) as cache_discount_rows, " +
+			cacheDiscountSumSQL + " as cache_discount, " + cacheDiscountRowsSQL + " as cache_discount_rows, " +
+			cacheHitRequestsSQL + " as cache_hit_requests, " + cacheHitDiscountSumSQL + " as cache_hit_discount, " + cacheHitDiscountRowsSQL + " as cache_hit_discount_rows, " +
 			"COALESCE(AVG(latency_ms), 0) as avg_latency_ms, " +
 			"COALESCE(AVG(CASE WHEN first_token_ms IS NOT NULL THEN first_token_ms END), 0) as avg_first_token_ms, " +
 			"COUNT(DISTINCT api_key_id) as active_api_keys, " +
@@ -313,29 +338,32 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	// the deployment currency; "currency" above carries it for display.
 
 	data := gin.H{
-		"total_requests":        stats.TotalRequests,
-		"total_sessions":        stats.TotalSessions,
-		"total_tokens":          stats.TotalTokens,
-		"input_tokens":          stats.InputTokens,
-		"output_tokens":         stats.OutputTokens,
-		"reasoning_tokens":      stats.ReasoningTokens,
-		"cache_read_tokens":     stats.CacheReadTokens,
-		"cache_creation_tokens": stats.CacheCreationTokens,
-		"cache_requests":        stats.CacheRequests,
-		"cache_discount":        stats.CacheDiscount,
-		"cache_discount_rows":   stats.CacheDiscountRows,
-		"total_cost":            stats.TotalCost,
-		"cost_per_1k_tokens":    stats.CostPer1kTokens,
-		"cost_per_request":      stats.CostPerRequest,
-		"avg_latency_ms":        stats.AvgLatencyMs,
-		"avg_first_token_ms":    stats.AvgFirstTokenMs,
-		"error_rate":            stats.ErrorRate,
-		"active_api_keys":       stats.ActiveAPIKeys,
-		"total_images":          stats.TotalImages,
-		"fallback_rate":         stats.FallbackRate,
-		"retry_rate":            stats.RetryRate,
-		"guardrail_block_rate":  stats.GuardrailRate,
-		"currency":              stats.Currency,
+		"total_requests":          stats.TotalRequests,
+		"total_sessions":          stats.TotalSessions,
+		"total_tokens":            stats.TotalTokens,
+		"input_tokens":            stats.InputTokens,
+		"output_tokens":           stats.OutputTokens,
+		"reasoning_tokens":        stats.ReasoningTokens,
+		"cache_read_tokens":       stats.CacheReadTokens,
+		"cache_creation_tokens":   stats.CacheCreationTokens,
+		"cache_requests":          stats.CacheRequests,
+		"cache_discount":          stats.CacheDiscount,
+		"cache_discount_rows":     stats.CacheDiscountRows,
+		"cache_hit_requests":      stats.CacheHitRequests,
+		"cache_hit_discount":      stats.CacheHitDiscount,
+		"cache_hit_discount_rows": stats.CacheHitDiscountRows,
+		"total_cost":              stats.TotalCost,
+		"cost_per_1k_tokens":      stats.CostPer1kTokens,
+		"cost_per_request":        stats.CostPerRequest,
+		"avg_latency_ms":          stats.AvgLatencyMs,
+		"avg_first_token_ms":      stats.AvgFirstTokenMs,
+		"error_rate":              stats.ErrorRate,
+		"active_api_keys":         stats.ActiveAPIKeys,
+		"total_images":            stats.TotalImages,
+		"fallback_rate":           stats.FallbackRate,
+		"retry_rate":              stats.RetryRate,
+		"guardrail_block_rate":    stats.GuardrailRate,
+		"currency":                stats.Currency,
 	}
 
 	// Global-view-only resource totals. These are point-in-time counts of
@@ -392,7 +420,7 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 	bucketExpr := dayBucketExpr(h.db.Dialector.Name(), "created_at")
 	dataQuery := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select(bucketExpr+" as date, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(output_tokens), 0) as output_tokens, COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, COALESCE(SUM(cache_discount), 0) as cache_discount, COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count_daily, COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count_daily, COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count_daily, COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count_daily, COALESCE(SUM(cost), 0) as cost").
+		Select(bucketExpr+" as date, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(output_tokens), 0) as output_tokens, COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount, COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count_daily, COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count_daily, COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count_daily, COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count_daily, COALESCE(SUM(cost), 0) as cost").
 		Where("created_at >= ?", localMidnight(time.Now().AddDate(0, 0, -days))).
 		Group(bucketExpr).
 		Order("date ASC")
@@ -501,7 +529,7 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 	if err := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
 		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, "+
-			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, COALESCE(SUM(cache_discount), 0) as cache_discount").
+			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount").
 		Where("created_at >= ?", time.Now().AddDate(0, 0, -days)).
 		Group("model_requested").
 		Order("count DESC").
@@ -548,7 +576,7 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	// tab and team filter were fed by it).
 	windowed := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("team_id", "input_tokens", "output_tokens", "cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount")
+		Select("team_id", "input_tokens", "output_tokens", "cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount", "cache_hit")
 	if days > 0 {
 		windowed = windowed.Where("created_at >= ?", time.Now().AddDate(0, 0, -days))
 	}
@@ -556,10 +584,13 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	var results []TeamStat
 	if err := h.db.WithContext(c.Request.Context()).
 		Table("(?) AS u", windowed).
-		Select("u.team_id, COALESCE(teams.display_name, 'Unknown') AS team_name, COUNT(*) AS total_requests, " +
+		// Ungrouped rows (team_id NULL → 0) carry an empty team_name; the
+		// client localizes them as the default group ("默认分组") — a known
+		// bucket of users outside any team, not missing data ("Unknown").
+		Select("COALESCE(u.team_id, 0) AS team_id, COALESCE(teams.display_name, '') AS team_name, COUNT(*) AS total_requests, " +
 			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost, " +
 			"COALESCE(SUM(u.input_tokens), 0) AS input_tokens, COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens, " +
-			"COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens, COUNT(CASE WHEN u.cache_read_tokens > 0 THEN 1 END) AS cache_requests, COALESCE(SUM(u.cache_discount), 0) AS cache_discount").
+			"COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens, COUNT(CASE WHEN u.cache_read_tokens > 0 THEN 1 END) AS cache_requests, COALESCE(SUM(CASE WHEN u.cache_hit = FALSE THEN u.cache_discount END), 0) AS cache_discount").
 		Joins("LEFT JOIN teams ON teams.id = u.team_id").
 		Group("u.team_id, teams.display_name").
 		Order("total_cost DESC").

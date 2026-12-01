@@ -16,11 +16,12 @@ import (
 // admission enforcement. The biller runs on the HIT path and goes through
 // submitUsageEntryFunc — WAL-first, emergency-overflow and exactly one
 // durable row per served request — with CacheHit=true so analytics can tell
-// cached servings from upstream ones. Budget reservation/settlement is NOT
-// done here: BudgetCheck/ReportBudgetUsage now wrap the Cache middleware and
-// settle from the context tokens+prices the HIT path restores.
+// cached servings from upstream ones. The row carries the HIT's priced cost
+// (price snapshot × the mapping's HIT multiplier) and the discount it implies.
+// Budget reservation/settlement is NOT done here: BudgetCheck/ReportBudgetUsage
+// now wrap the Cache middleware and settle from the same precomputed cost.
 func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
-	return func(c *gin.Context, cached *service.CacheEntry) {
+	return func(c *gin.Context, cached *service.CacheEntry, cost service.CacheCost) {
 		if cached == nil {
 			return
 		}
@@ -37,22 +38,27 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 			latencyMs, _ = v.(int64)
 		}
 		entry := &service.UsageEntry{
-			GinRequestID:   c.GetString("request_id"),
-			RouteType:      cacheBillRouteType(c.FullPath()),
-			ModelRequested: cached.Model,
-			ModelUsed:      cached.Model,
-			InputTokens:    cached.InputTokens,
-			OutputTokens:   cached.OutputTokens,
-			InputPrice:     cached.InputPrice,
-			OutputPrice:    cached.OutputPrice,
-			StatusCode:     http.StatusOK,
-			LatencyMs:      latencyMs,
-			APIKeyID:       apiKeyID,
-			TeamID:         teamID,
-			OrgID:          orgID,
-			CacheHit:       true,
-			SessionID:      c.GetHeader("X-Session-ID"),
-			TemplateID:     readTemplateID(c),
+			GinRequestID:    c.GetString("request_id"),
+			RouteType:       cacheBillRouteType(c.FullPath()),
+			ModelRequested:  cached.Model,
+			ModelUsed:       cached.Model,
+			InputTokens:     cached.InputTokens,
+			OutputTokens:    cached.OutputTokens,
+			InputPrice:      cached.InputPrice,
+			OutputPrice:     cached.OutputPrice,
+			StatusCode:      http.StatusOK,
+			LatencyMs:       latencyMs,
+			APIKeyID:        apiKeyID,
+			TeamID:          teamID,
+			OrgID:           orgID,
+			CacheHit:        true,
+			SessionID:       c.GetHeader("X-Session-ID"),
+			TemplateID:      readTemplateID(c),
+			PrecomputedCost: cost.Cost,
+			CacheDiscount:   &cost.Discount,
+			// A HIT is billed like any served request: the key's markup
+			// applies to it as it does to the row that populated the entry.
+			PriceMultiplier: readPriceMultiplier(c),
 		}
 		submitUsageEntryFunc(log, entry, func() {
 			if v, ok := c.Get("guardrail_triggered"); ok {

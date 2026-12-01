@@ -557,6 +557,9 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	c.Set("input_price", result.InputPrice)
 	c.Set("output_price", result.OutputPrice)
 	c.Set("usage_logged", true)
+	// Stash for the debug recorder (internal/debug reads these keys off the context).
+	c.Set("cache_read_tokens", result.CacheReadTokens)
+	c.Set("cache_creation_tokens", result.CacheCreationTokens)
 
 	// Cache-aware cost so the usage row and ReportBudgetUsage agree (the budget
 	// middleware prefers the precomputed "cost" context value).
@@ -1051,6 +1054,8 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	c.Set("input_price", result.InputPrice)
 	c.Set("output_price", result.OutputPrice)
 	c.Set("usage_logged", true)
+	c.Set("cache_read_tokens", result.CacheReadTokens)
+	c.Set("cache_creation_tokens", result.CacheCreationTokens)
 
 	// Cache-aware cost (see the non-stream path): keeps the usage row and
 	// ReportBudgetUsage on the same number.

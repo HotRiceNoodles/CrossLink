@@ -82,6 +82,13 @@ func Middleware(store *Store) gin.HandlerFunc {
 			RespBody:     wrapper.CapturedBody(),
 			InputTokens:  c.GetInt("input_tokens"),
 			OutputTokens: c.GetInt("output_tokens"),
+			// Same context keys the /v1/responses handler already stashes its
+			// usage under; absent (no cache traffic, usage not reported) reads 0.
+			CacheReadTokens:     c.GetInt("cache_read_tokens"),
+			CacheCreationTokens: c.GetInt("cache_creation_tokens"),
+			// Set by the response-cache middleware on a HIT; this recorder sits
+			// outside it in the chain, so the flag is visible here.
+			CacheHit: c.GetBool("cache_hit"),
 		}
 		entry.UpstreamCalls = collector.Calls()
 		orgID, _ := c.Get("org_id")

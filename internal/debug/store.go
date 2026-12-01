@@ -31,6 +31,17 @@ type Entry struct {
 	RespBody     []byte
 	InputTokens  int
 	OutputTokens int
+	// Prompt-cache counters the gateway settled the request on (upstream KV
+	// cache): tokens read back from cache / tokens written to it. Both are
+	// subsets of InputTokens; 0 = no cache traffic or usage not reported.
+	CacheReadTokens     int
+	CacheCreationTokens int
+	// CacheHit marks a response-cache HIT: the gateway replayed a stored body
+	// and the request never reached the upstream. RespBody is then the ORIGINAL
+	// request's response, so its usage block (prompt-cache counters included)
+	// describes that request, not this one — the counters above are what the
+	// usage row carries (0/0).
+	CacheHit bool
 
 	UpstreamCalls []upstream.UpstreamCall // upstream HTTP call chain
 }

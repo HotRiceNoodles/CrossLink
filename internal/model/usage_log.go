@@ -71,11 +71,13 @@ type UsageLog struct {
 	// 1.25× input price; folded into InputTokens for cost, split out here for
 	// observability).
 	CacheCreationTokens int `gorm:"default:0" json:"cache_creation_tokens"`
-	// CacheDiscount is the prompt-cache price adjustment of this request on the
-	// cost basis: list-price cost − Cost. Positive = the cache saved money,
-	// negative = cache writes cost more than the reads saved. NULL = not
-	// recorded (rows written before the column, and requests priced without a
-	// cache rule such as images/video) — never read as 0.
+	// CacheDiscount is the cache price adjustment of this request on the cost
+	// basis: list-price cost − Cost. Positive = the cache saved money, negative =
+	// cache writes cost more than the reads saved. Two producers, told apart by
+	// CacheHit: prompt-cache read/write pricing on rows that reached an
+	// upstream, the mapping's HIT multiplier on response-cache HIT rows. NULL =
+	// not recorded (rows written before the column, and requests priced without
+	// a cache rule such as images/video) — never read as 0.
 	CacheDiscount *float64 `gorm:"type:decimal(16,8)" json:"cache_discount"`
 	// Responses observability (方案 L1): effective service tier on /v1/responses
 	// passthrough (empty = default / non-responses request) and the tool audit

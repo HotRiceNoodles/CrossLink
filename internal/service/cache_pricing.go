@@ -82,3 +82,31 @@ func CachePricingOf(routeDefault CachePricing, extraConfig json.RawMessage) Cach
 	}
 	return p
 }
+
+// CacheHitMultiplierOf reads extra_config.cache_hit_multiplier: what a
+// response-cache HIT costs relative to the mapping's unit prices (0.5 = a HIT
+// bills at half the list price). Unset, unparsable or not a positive number
+// is 1 — the HIT bills at list price, as it did before the key existed; a
+// pricing knob is never guessed.
+func CacheHitMultiplierOf(extraConfig json.RawMessage) float64 {
+	var cfg struct {
+		CacheHitMultiplier *float64 `json:"cache_hit_multiplier"`
+	}
+	if len(extraConfig) == 0 || json.Unmarshal(extraConfig, &cfg) != nil || cfg.CacheHitMultiplier == nil || *cfg.CacheHitMultiplier <= 0 {
+		return 1
+	}
+	return *cfg.CacheHitMultiplier
+}
+
+// CacheHitCost prices one response-cache HIT: the cached token counts at the
+// price snapshot the entry carries (the serving prices of the request that
+// populated it), times the mapping's HIT multiplier. A multiplier that is not
+// positive means 1.
+func CacheHitCost(inputTokens, outputTokens int, inputPrice, outputPrice, multiplier float64) CacheCost {
+	full := inputPrice*float64(inputTokens)/1000 + outputPrice*float64(outputTokens)/1000
+	cost := full
+	if multiplier > 0 {
+		cost = full * multiplier
+	}
+	return CacheCost{Full: full, Cost: cost, Discount: full - cost}
+}

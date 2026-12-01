@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -139,6 +140,18 @@ func TestPlayground_Chat_RecordsCacheTokensAndPricedCost(t *testing.T) {
 	assert.InDelta(t, pgCachePricedCost, c.GetFloat64("cost"), 1e-12,
 		"AdminReportBudgetUsage reads this; it used to fall back to tokens x list price")
 
+	// The client sees the same cache counters the row is settled on.
+	var resp struct {
+		Data struct {
+			Tokens pgClientUsage `json:"tokens"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp), "body=%s", w.Body.String())
+	assert.Equal(t, 1000, resp.Data.Tokens.Input)
+	assert.Equal(t, 50, resp.Data.Tokens.Output)
+	assert.Equal(t, 600, resp.Data.Tokens.CacheReadTokens, "non-stream: cache counters ride the tokens block")
+	assert.Equal(t, 0, resp.Data.Tokens.CacheCreationTokens)
+
 	row := waitForPlaygroundRow(t, db)
 	assert.Equal(t, 600, row.CacheReadTokens)
 	assert.Equal(t, 0, row.CacheCreationTokens)
@@ -158,12 +171,50 @@ func TestPlayground_StreamChat_RecordsCacheTokensAndPricedCost(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	assert.InDelta(t, pgCachePricedCost, c.GetFloat64("cost"), 1e-12)
 
+	// The gateway usage event (the last data: line before the final [DONE])
+	// carries the cache counters the row is settled on.
+	usageEv := playgroundUsageEvent(t, w.Body.String())
+	assert.Equal(t, 1000, usageEv.Input)
+	assert.Equal(t, 50, usageEv.Output)
+	assert.Equal(t, 600, usageEv.CacheReadTokens, "stream: cache counters ride the gateway usage event")
+	assert.Equal(t, 200, usageEv.CacheCreationTokens)
+
 	row := waitForPlaygroundRow(t, db)
 	assert.Equal(t, 600, row.CacheReadTokens)
 	assert.Equal(t, 200, row.CacheCreationTokens, "the write side rides the stream usage chunk too")
 	assert.InDelta(t, pgCachePricedCost, row.Cost, 1e-12)
 	require.NotNil(t, row.CacheDiscount)
 	assert.InDelta(t, pgCacheDiscount, *row.CacheDiscount, 1e-12)
+}
+
+// playgroundUsageEvent decodes the gateway's own {"type":"usage"} event from a
+// playground SSE body (what the console reads for latency / provider / tokens).
+type pgClientUsage struct {
+	Input               int `json:"input"`
+	Output              int `json:"output"`
+	CacheReadTokens     int `json:"cache_read_tokens"`
+	CacheCreationTokens int `json:"cache_creation_tokens"`
+}
+
+func playgroundUsageEvent(t *testing.T, sseBody string) pgClientUsage {
+	t.Helper()
+	for _, line := range strings.Split(sseBody, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		// The event is a Go map, so key order is sorted ("data" before "type"): match on the decoded type.
+		var ev struct {
+			Type string        `json:"type"`
+			Data pgClientUsage `json:"data"`
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev) != nil || ev.Type != "usage" {
+			continue
+		}
+		return ev.Data
+	}
+	t.Fatalf("no gateway usage event in stream body:\n%s", sseBody)
+	return pgClientUsage{}
 }
 
 // Without a multiplier the playground default is the /v1/chat/completions one: cache

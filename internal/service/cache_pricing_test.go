@@ -89,3 +89,45 @@ func TestCachePricingOfOverridesAndFallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheHitMultiplierOf(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		raw  string
+		want float64
+	}{
+		{"unset is list price", `{"num_retries":2}`, 1},
+		{"empty is list price", ``, 1},
+		{"configured", `{"cache_hit_multiplier":0.5}`, 0.5},
+		{"markup above list is allowed", `{"cache_hit_multiplier":1.2}`, 1.2},
+		{"zero is ignored", `{"cache_hit_multiplier":0}`, 1},
+		{"negative is ignored", `{"cache_hit_multiplier":-1}`, 1},
+		{"wrong type is ignored", `{"cache_hit_multiplier":"0.5"}`, 1},
+		{"malformed json is ignored", `{not json`, 1},
+	}
+	for _, tc := range cases {
+		if got := CacheHitMultiplierOf(json.RawMessage(tc.raw)); got != tc.want {
+			t.Errorf("%s: got %v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCacheHitCost(t *testing.T) {
+	t.Parallel()
+	// 12 in @ 3 and 6 out @ 12 per 1K = 0.108 at list price.
+	near := func(a, b float64) bool { d := a - b; return d < 1e-12 && d > -1e-12 }
+	if got := CacheHitCost(12, 6, 3, 12, 0.5); !near(got.Full, 0.108) || !near(got.Cost, 0.054) || !near(got.Discount, 0.054) {
+		t.Fatalf("half-price HIT: %+v", got)
+	}
+	// Multiplier 1 and a non-positive one both bill list price, discount 0.
+	for _, m := range []float64{1, 0, -1} {
+		if got := CacheHitCost(12, 6, 3, 12, m); !near(got.Full, 0.108) || !near(got.Cost, 0.108) || got.Discount != 0 {
+			t.Fatalf("multiplier %v: %+v", m, got)
+		}
+	}
+	// A price-less entry (legacy or zero-price model) stays free.
+	if got := CacheHitCost(7, 3, 0, 0, 0.5); got != (CacheCost{}) {
+		t.Fatalf("price-less HIT: %+v", got)
+	}
+}

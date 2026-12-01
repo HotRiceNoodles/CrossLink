@@ -634,6 +634,9 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 
 	cacheRead := domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens)
 	cacheCreation := resp.Usage.CacheCreationTokens
+	// Stash for the debug recorder (internal/debug reads these keys off the context).
+	c.Set("cache_read_tokens", cacheRead)
+	c.Set("cache_creation_tokens", cacheCreation)
 	// Prompt-cache pricing (mapping extra_config; no adjustment unless the
 	// mapping opts in). The precomputed "cost" keeps the usage row and
 	// ReportBudgetUsage on the same number, as the /v1/messages path does.
@@ -1091,6 +1094,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Set("output_tokens", outputTokens)
 	c.Set("input_price", route.InputPrice)
 	c.Set("output_price", route.OutputPrice)
+	c.Set("cache_read_tokens", cacheReadTokens)
+	c.Set("cache_creation_tokens", cacheCreationTokens)
 
 	// Prompt-cache pricing, same rule as the non-stream path.
 	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).Cost(

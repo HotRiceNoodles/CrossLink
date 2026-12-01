@@ -336,10 +336,14 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
-			"response":   resp,
-			"model":      result.Route.ProviderModel,
-			"provider":   pn,
-			"tokens":     gin.H{"input": resp.Usage.PromptTokens, "output": resp.Usage.CompletionTokens},
+			"response": resp,
+			"model":    result.Route.ProviderModel,
+			"provider": pn,
+			"tokens": gin.H{
+				"input": resp.Usage.PromptTokens, "output": resp.Usage.CompletionTokens,
+				// prompt-cache counters the row is settled on (subsets of input)
+				"cache_read_tokens": cacheRead, "cache_creation_tokens": cacheCreation,
+			},
 			"latency_ms": latencyMs,
 			"fallback":   playgroundFallback(result),
 		},
@@ -586,6 +590,9 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			"latency_ms": latencyMs,
 			"provider":   pn,
 			"fallback":   playgroundFallback(result),
+			// prompt-cache counters the usage row is settled on (subsets of input)
+			"cache_read_tokens":     cacheRead,
+			"cache_creation_tokens": cacheCreation,
 		},
 	})
 	fmt.Fprintf(c.Writer, "data: %s\n\n", usageData)

@@ -55,9 +55,12 @@ type ModelCacheStat struct {
 }
 
 type modelCacheEntry struct {
-	ttl       time.Duration
-	disabled  bool
-	expiresAt time.Time
+	ttl      time.Duration
+	disabled bool
+	// hitMultiplier is the mapping's response-cache HIT price multiplier
+	// (extra_config.cache_hit_multiplier); 1 = list price.
+	hitMultiplier float64
+	expiresAt     time.Time
 }
 
 type CacheService struct {
@@ -148,10 +151,25 @@ func (s *CacheService) GetTTLForEndpoint(path string) time.Duration {
 }
 
 func (s *CacheService) GetModelCacheConfig(ctx context.Context, modelName string) (time.Duration, bool) {
+	cfg := s.modelConfig(ctx, modelName)
+	return cfg.ttl, cfg.disabled
+}
+
+// GetCacheHitMultiplier is the response-cache HIT price multiplier of the
+// model's mapping (extra_config.cache_hit_multiplier, relative to its unit
+// prices): 1 = list price when unset or unresolvable.
+func (s *CacheService) GetCacheHitMultiplier(ctx context.Context, modelName string) float64 {
+	return s.modelConfig(ctx, modelName).hitMultiplier
+}
+
+// modelConfig resolves a model's mapping-level cache policy (TTL override,
+// disabled flag, HIT price multiplier) through the first active mapping of
+// that model name, memoized for two minutes.
+func (s *CacheService) modelConfig(ctx context.Context, modelName string) *modelCacheEntry {
 	if cached, ok := s.modelCache.Load(modelName); ok {
 		entry := cached.(*modelCacheEntry)
 		if time.Now().Before(entry.expiresAt) {
-			return entry.ttl, entry.disabled
+			return entry
 		}
 		s.modelCache.Delete(modelName)
 	}
@@ -168,11 +186,12 @@ func (s *CacheService) GetModelCacheConfig(ctx context.Context, modelName string
 	pm, err := s.modelConfigReader(lctx, modelName)
 	cancel()
 	if err != nil {
-		return 0, false
+		return &modelCacheEntry{hitMultiplier: 1}
 	}
 
 	result := &modelCacheEntry{
-		expiresAt: time.Now().Add(2 * time.Minute),
+		hitMultiplier: 1,
+		expiresAt:     time.Now().Add(2 * time.Minute),
 	}
 
 	if pm.ExtraConfig != nil {
@@ -186,10 +205,11 @@ func (s *CacheService) GetModelCacheConfig(ctx context.Context, modelName string
 			}
 			result.disabled = cfg.CacheDisabled
 		}
+		result.hitMultiplier = CacheHitMultiplierOf(json.RawMessage(pm.ExtraConfig))
 	}
 
 	s.modelCache.Store(modelName, result)
-	return result.ttl, result.disabled
+	return result
 }
 
 func (s *CacheService) Get(ctx context.Context, key string) (*CacheEntry, bool) {

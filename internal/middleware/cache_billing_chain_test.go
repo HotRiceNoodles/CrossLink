@@ -28,6 +28,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	glogger "gorm.io/gorm/logger"
 )
@@ -42,21 +43,25 @@ type hitBillRecorder struct {
 	calls           int
 	lastMu          sync.Mutex
 	lastIn, lastOut float64
+	lastCost        service.CacheCost
 }
 
-func (h *hitBillRecorder) bill(c *gin.Context, cached *service.CacheEntry) {
+func (h *hitBillRecorder) bill(c *gin.Context, cached *service.CacheEntry, cost service.CacheCost) {
 	h.mu.Lock()
 	h.calls++
 	h.mu.Unlock()
 	h.lastMu.Lock()
 	h.lastIn, h.lastOut = cached.InputPrice, cached.OutputPrice
+	h.lastCost = cost
 	h.lastMu.Unlock()
 }
 
 // buildChain wires BudgetCheck → ReportBudgetUsage → Cache(innermost) over
 // one miniredis, mirroring app.go's gateway order for the billing-relevant
-// middlewares (rate/TPM omitted — not under test here).
-func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client, *hitBillRecorder) {
+// middlewares (rate/TPM omitted — not under test here). The sqlite handle is
+// returned so a test can seed the provider_models row the per-model cache
+// policy (TTL, disabled, HIT multiplier) is resolved from.
+func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client, *gorm.DB, *hitBillRecorder) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -108,12 +113,70 @@ func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client,
 		c.Set("usage_logged", true)
 		c.Data(http.StatusOK, "application/json", []byte(`{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":12,"completion_tokens":6}}`))
 	})
-	return r, rdb, rec
+	return r, rdb, gdb, rec
+}
+
+// near is the tolerance every money assertion in this file uses: the settle
+// path goes through Redis INCRBYFLOAT.
+func near(a, b float64) bool { d := a - b; return d < 1e-9 && d > -1e-9 }
+
+// The HIT price is a mapping setting: extra_config.cache_hit_multiplier scales
+// the entry's price snapshot. At 0.5 the second identical request settles half
+// the list price — on the ledger row the biller writes and on the key's budget
+// counter alike; a mapping without the key keeps billing list price.
+func TestCacheHit_PricedByMappingHitMultiplier(t *testing.T) {
+	apiKey := &model.APIKey{ID: 990661, MaxBudget: 10, BudgetPeriod: "monthly"}
+	r, rdb, gdb, rec := buildChain(t, apiKey)
+	for name, extra := range map[string]string{
+		"mock-hit-half": `{"cache_hit_multiplier":0.5}`,
+		"mock-hit-list": `{"cache_ttl_minutes":3}`,
+	} {
+		if err := gdb.Create(&model.ProviderModel{ModelName: name, Status: 1, ExtraConfig: datatypes.JSON(extra)}).Error; err != nil {
+			t.Fatalf("seed mapping %s: %v", name, err)
+		}
+	}
+
+	post := func(modelName string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"model":%q,"stream":false,"messages":[{"role":"user","content":"p"}]}`, modelName)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// list price per serving = 12*3/1000 + 6*12/1000 = 0.108
+	settled := 0.0
+	for modelName, hitCost := range map[string]float64{"mock-hit-half": 0.054, "mock-hit-list": 0.108} {
+		if w := post(modelName); w.Code != 200 || w.Header().Get("X-Cache") != "MISS" {
+			t.Fatalf("%s first request: status=%d X-Cache=%q, want 200/MISS", modelName, w.Code, w.Header().Get("X-Cache"))
+		}
+		if w := post(modelName); w.Code != 200 || w.Header().Get("X-Cache") != "HIT" {
+			t.Fatalf("%s second request: status=%d X-Cache=%q, want 200/HIT", modelName, w.Code, w.Header().Get("X-Cache"))
+		}
+		rec.lastMu.Lock()
+		cost := rec.lastCost
+		rec.lastMu.Unlock()
+		if !near(cost.Full, 0.108) || !near(cost.Cost, hitCost) || !near(cost.Discount, 0.108-hitCost) {
+			t.Fatalf("%s HIT cost = %+v, want full 0.108 / cost %v / discount %v", modelName, cost, hitCost, 0.108-hitCost)
+		}
+		settled += 0.108 + hitCost
+	}
+
+	pk := service.PeriodKey("monthly")
+	got, err := strconv.ParseFloat(rdb.Get(context.Background(), "budget:key:990661:"+pk).Val(), 64)
+	if err != nil {
+		t.Fatalf("budget counter not numeric: %v", err)
+	}
+	// two MISSs at list + one HIT at half + one HIT at list = 0.378
+	if !near(got, settled) || !near(got, 0.378) {
+		t.Fatalf("key budget settled = %v, want %v (each HIT at its mapping's multiplier)", got, settled)
+	}
 }
 
 func TestCacheHit_IsBilledSettledAndAdmitted(t *testing.T) {
 	apiKey := &model.APIKey{ID: 990655, MaxBudget: 10, BudgetPeriod: "monthly"}
-	r, rdb, rec := buildChain(t, apiKey)
+	r, rdb, _, rec := buildChain(t, apiKey)
 
 	body := `{"model":"mock-r63","stream":false,"messages":[{"role":"user","content":"p"}]}`
 	post := func() *httptest.ResponseRecorder {
@@ -162,7 +225,7 @@ func TestCacheHit_IsBilledSettledAndAdmitted(t *testing.T) {
 // path passes BudgetCheck admission, which rejects before the cache is read.
 func TestCacheHit_OverBudgetKey_IsRejected(t *testing.T) {
 	apiKey := &model.APIKey{ID: 990656, MaxBudget: 0.1, BudgetPeriod: "monthly"}
-	r, rdb, rec := buildChain(t, apiKey)
+	r, rdb, _, rec := buildChain(t, apiKey)
 	pk := service.PeriodKey("monthly")
 
 	body := `{"model":"mock-r63","stream":false,"messages":[{"role":"user","content":"p"}]}`
@@ -193,7 +256,7 @@ func TestCacheHit_OverBudgetKey_IsRejected(t *testing.T) {
 // billed again as a cache HIT on top of the idem layer's bill-once.
 func TestCacheSkips_IdempotencyKeyRequests(t *testing.T) {
 	apiKey := &model.APIKey{ID: 990657, MaxBudget: 10, BudgetPeriod: "monthly"}
-	r, _, rec := buildChain(t, apiKey)
+	r, _, _, rec := buildChain(t, apiKey)
 
 	body := `{"model":"mock-r63","stream":false,"messages":[{"role":"user","content":"p"}]}`
 	hits := 0
@@ -251,7 +314,7 @@ func writeCacheEntryAt(t *testing.T, rdb *redis.Client, cp crypto.CryptoProvider
 // re-bills at today's prices, and the entry is overwritten priced.
 func TestCacheBypass_UnpricedLegacyEntry(t *testing.T) {
 	apiKey := &model.APIKey{ID: 990658, MaxBudget: 10, BudgetPeriod: "monthly"}
-	r, rdb, rec := buildChain(t, apiKey)
+	r, rdb, _, rec := buildChain(t, apiKey)
 	cp, _ := crypto.NewProvider("standard")
 
 	body := `{"model":"mock-r64","stream":false,"messages":[{"role":"user","content":"legacy"}]}`
@@ -313,7 +376,7 @@ func TestCacheBypass_UnpricedLegacyEntry(t *testing.T) {
 // not on the zero value.
 func TestCacheServes_PricedZeroPriceEntry(t *testing.T) {
 	apiKey := &model.APIKey{ID: 990659, MaxBudget: 10, BudgetPeriod: "monthly"}
-	r, rdb, rec := buildChain(t, apiKey)
+	r, rdb, _, rec := buildChain(t, apiKey)
 	cp, _ := crypto.NewProvider("standard")
 
 	body := `{"model":"free-model","stream":false,"messages":[{"role":"user","content":"z"}]}`
@@ -352,7 +415,7 @@ func TestCacheServes_PricedZeroPriceEntry(t *testing.T) {
 // bodies after cache TTL, or immediately via a cl:cache:* flush.
 func TestCachePricingSnapshot_PriceChangeAudit(t *testing.T) {
 	apiKey := &model.APIKey{ID: 990660, MaxBudget: 100, BudgetPeriod: "monthly"}
-	r, rdb, rec := buildChain(t, apiKey)
+	r, rdb, _, rec := buildChain(t, apiKey)
 
 	body := `{"model":"mock-r64","stream":false,"messages":[{"role":"user","content":"price-audit"}]}`
 	curIn, curOut := 3.0, 12.0

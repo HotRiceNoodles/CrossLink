@@ -140,7 +140,7 @@ type UsageEntry struct {
 	ReasoningTokens     int
 	CacheReadTokens     int
 	CacheCreationTokens int
-	// CacheDiscount records the prompt-cache price adjustment (see
+	// CacheDiscount records the cache price adjustment (see
 	// model.UsageLog.CacheDiscount); nil = not recorded.
 	CacheDiscount *float64
 	// Responses observability (方案 L1): populated by the overlay responses

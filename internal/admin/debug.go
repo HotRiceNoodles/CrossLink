@@ -64,6 +64,8 @@ type debugEntrySummary struct {
 	RetryCount        int    `json:"retry_count"`
 	FallbackCount     int    `json:"fallback_count"`
 	LastUpstreamError string `json:"last_upstream_error,omitempty"`
+	// Response-cache HIT: the response body is a replay of the original request's.
+	CacheHit bool `json:"cache_hit,omitempty"`
 }
 
 func (h *DebugHandler) List(c *gin.Context) {
@@ -107,6 +109,7 @@ func (h *DebugHandler) List(c *gin.Context) {
 			RetryCount:        retryCount,
 			FallbackCount:     fallbackCount,
 			LastUpstreamError: lastErr,
+			CacheHit:          e.CacheHit,
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"data": summaries})
@@ -146,6 +149,8 @@ type debugEntryDetail struct {
 	RespHeaders   map[string][]string   `json:"resp_headers"`
 	RespBody      string                `json:"resp_body"`
 	UpstreamCalls []upstreamCallSummary `json:"upstream_calls"`
+	// Response-cache HIT: the response body is a replay of the original request's.
+	CacheHit bool `json:"cache_hit,omitempty"`
 }
 
 func (h *DebugHandler) Get(c *gin.Context) {
@@ -220,6 +225,7 @@ func (h *DebugHandler) Get(c *gin.Context) {
 			RespHeaders:   normalizeHeaders(upstream.RedactHeaders(entry.RespHeaders)),
 			RespBody:      respBody,
 			UpstreamCalls: upstreamCalls,
+			CacheHit:      entry.CacheHit,
 		},
 	})
 }

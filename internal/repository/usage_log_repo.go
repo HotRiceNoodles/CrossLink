@@ -70,10 +70,7 @@ func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) 
 					ids = append(ids, l)
 				}
 			}
-			if err := r.db.WithContext(ctx).Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "event_id"}},
-				DoNothing: true,
-			}).CreateInBatches(ids, len(ids)).Error; err != nil {
+			if err := r.insertBatch(ctx, ids, true); err != nil {
 				return err
 			}
 		}
@@ -83,10 +80,39 @@ func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) 
 				legacy = append(legacy, l)
 			}
 		}
-		return r.db.WithContext(ctx).CreateInBatches(legacy, len(legacy)).Error
+		return r.insertBatch(ctx, legacy, false)
 	}
-	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+	return r.insertBatch(ctx, logs, true)
+}
+
+// insertBatch writes one statement's worth of rows; idempotent rows carry ON CONFLICT DO NOTHING.
+// SQLite takes them as single-row inserts inside one transaction: in a multi-values statement
+// GORM puts a bare DEFAULT wherever a row lacks a value that another row of the batch carries in
+// a defaulted column, and SQLite rejects that ("near DEFAULT: syntax error") — a replay round that
+// mixed rows with and without upstream_status then stayed in the spill for good. One commit either
+// way, which is what the batching is for.
+func (r *UsageLogRepo) insertBatch(ctx context.Context, logs []*model.UsageLog, idempotent bool) error {
+	onConflict := clause.OnConflict{
 		Columns:   []clause.Column{{Name: "event_id"}},
 		DoNothing: true,
-	}).CreateInBatches(logs, len(logs)).Error
+	}
+	db := r.db.WithContext(ctx)
+	if r.db.Dialector.Name() != "sqlite" {
+		if idempotent {
+			db = db.Clauses(onConflict)
+		}
+		return db.CreateInBatches(logs, len(logs)).Error
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, l := range logs {
+			q := tx
+			if idempotent {
+				q = q.Clauses(onConflict)
+			}
+			if err := q.Create(l).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

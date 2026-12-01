@@ -42,8 +42,9 @@ func (w *responseCapture) WriteString(s string) (int, error) {
 
 // CacheHitBiller bills one semantic-cache HIT: it must produce exactly one
 // durable usage row (cache_hit=true) through the same submit pipeline the
-// handlers use. Wired in app.go to handler.NewCacheHitBiller.
-type CacheHitBiller func(c *gin.Context, cached *service.CacheEntry)
+// handlers use. Wired in app.go to handler.NewCacheHitBiller. cost is the
+// HIT's priced cost — the row and the budget settle carry the same number.
+type CacheHitBiller func(c *gin.Context, cached *service.CacheEntry, cost service.CacheCost)
 
 // Cache returns a middleware that caches non-streaming responses in Redis via CacheService.
 // It must be mounted INNERMOST (after BudgetCheck/TPM/ReportBudgetUsage, just
@@ -202,12 +203,19 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 				c.Set("input_price", cached.InputPrice)
 				c.Set("output_price", cached.OutputPrice)
 			}
+			// Price the HIT once for both consumers — the ledger row the biller
+			// writes and the budget settle, which prefers the precomputed "cost"
+			// over tokens × prices: the entry's price snapshot × the mapping's
+			// HIT multiplier (1 = list price unless the mapping opts in).
+			cc := service.CacheHitCost(cached.InputTokens, cached.OutputTokens, cached.InputPrice, cached.OutputPrice,
+				cacheSvc.GetCacheHitMultiplier(ctx, probe.Model))
+			c.Set("cost", cc.Cost)
 			// One durable ledger row per served HIT, before the abort cuts
 			// the chain down to the handlers (the row submit itself is
 			// WAL-first and never blocks on this response path).
 			if billHit != nil {
 				c.Set("cache_hit_latency_ms", time.Since(hitStart).Milliseconds())
-				billHit(c, cached)
+				billHit(c, cached, cc)
 			}
 			RecordCacheHit(probe.Model)
 			c.Abort()

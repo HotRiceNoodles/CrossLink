@@ -12,6 +12,7 @@ type CacheServiceInterface interface {
 	IsEnabled() bool
 	MaxBodySize() int
 	GetModelCacheConfig(ctx context.Context, model string) (ttl time.Duration, disabled bool)
+	GetCacheHitMultiplier(ctx context.Context, model string) float64
 	GetTTLForEndpoint(path string) time.Duration
 	Get(ctx context.Context, key string) (*CacheEntry, bool)
 	Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice float64) error
