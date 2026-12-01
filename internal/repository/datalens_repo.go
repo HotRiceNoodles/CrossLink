@@ -147,7 +147,7 @@ func (r *DataLensRepository) GetSchedule(ctx context.Context, id int64) (*model.
 }
 
 func (r *DataLensRepository) CreateSchedule(ctx context.Context, sched *model.DataLensSchedule) error {
-	return r.db.WithContext(ctx).Create(sched).Error
+	return CreateKeepingFalse(r.db.WithContext(ctx), sched, "enabled")
 }
 
 func (r *DataLensRepository) UpdateSchedule(ctx context.Context, sched *model.DataLensSchedule) error {

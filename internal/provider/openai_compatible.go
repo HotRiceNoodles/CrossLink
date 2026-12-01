@@ -592,12 +592,23 @@ func (p *OpenAICompatibleProvider) SubmitVideoTask(ctx context.Context, req *dom
 	if resp.StatusCode != http.StatusOK {
 		return nil, parseProviderError(resp)
 	}
-	var result domain.VideoTask
+	// The OpenAI Videos format names the task "id"; an upstream that follows MiniMax names it
+	// "task_id" (the tag on domain.VideoTask.TaskID). Both are read: with only the tag, an
+	// OpenAI-style upstream left TaskID empty, every status query went out for task "" and the
+	// task never completed or was billed.
+	var result struct {
+		domain.VideoTask
+		ID string `json:"id"`
+	}
 	if err := decodeBoundedJSON(resp, &result, maxResponseRead, "provider response"); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
-	result.Status = mapOpenAIStatus(result.Status)
-	return &result, nil
+	task := result.VideoTask
+	if task.TaskID == "" {
+		task.TaskID = result.ID
+	}
+	task.Status = mapOpenAIStatus(task.Status)
+	return &task, nil
 }
 
 func (p *OpenAICompatibleProvider) GetVideoTaskStatus(ctx context.Context, taskID string, apiKey string) (*domain.VideoTask, error) {

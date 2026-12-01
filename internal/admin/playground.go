@@ -256,6 +256,8 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 
 	latencyMs := time.Since(start).Milliseconds()
 	pn := result.Route.ProviderRow.Name
+	cacheRead, cacheCreation := promptCacheTokens(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens, resp.Usage.CacheCreationTokens)
+	cc := playgroundCacheCost(result.Route, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation)
 
 	// Response-side guardrail check
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() {
@@ -287,7 +289,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 				if grResult.Blocked && (grResult.Action == "block" || grResult.Action == "review") {
 					// Upstream tokens were already consumed — record usage before returning.
 					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, openaiReq,
-						resp.Usage.PromptTokens, resp.Usage.CompletionTokens,
+						resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, nil,
 						result.Route, pn, latencyMs, result.FallbackCount, totalRetries,
 						true, grResult.RuleName, grResult.Truncated, "")
 					reason := "blocked by guardrail"
@@ -318,6 +320,9 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	c.Set("output_tokens", resp.Usage.CompletionTokens)
 	c.Set("input_price", result.Route.InputPrice)
 	c.Set("output_price", result.Route.OutputPrice)
+	// The budget middleware charges this number, so the org budget and the
+	// usage row agree (it would otherwise price the tokens at list).
+	c.Set("cost", cc.Cost)
 
 	var respText string
 	if len(resp.Choices) > 0 {
@@ -326,7 +331,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 
 	sessionID := c.GetHeader("X-Session-ID")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens,
+	go h.logUsage(sessionID, orgID, openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, nil,
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -438,7 +443,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 		defer result.CancelStream()
 	}
 
-	var inputTokens, outputTokens int
+	var inputTokens, outputTokens, cacheRead, cacheCreation int
 	var outputEstimate int
 	var modelRespBuf strings.Builder
 	var gotDone bool
@@ -487,8 +492,9 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				if outTok == 0 {
 					outTok = outputEstimate
 				}
+				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
 				_, _, grTrunc := guardrailContext(c)
-				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, openaiReq, inputTokens, outTok,
+				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc, nil,
 					result.Route, pn, time.Since(start).Milliseconds(), result.FallbackCount, totalRetries,
 					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String())
 				return
@@ -510,6 +516,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			if chunk.Chunk.Usage != nil {
 				inputTokens = chunk.Chunk.Usage.PromptTokens
 				outputTokens = chunk.Chunk.Usage.CompletionTokens
+				cacheRead, cacheCreation = promptCacheTokens(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens, chunk.Chunk.Usage.CacheCreationTokens)
 			}
 			if len(chunk.Chunk.Choices) > 0 {
 				content := chunk.Chunk.Choices[0].Delta.Content
@@ -545,6 +552,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			if chunk.Chunk.Usage != nil {
 				inputTokens = chunk.Chunk.Usage.PromptTokens
 				outputTokens = chunk.Chunk.Usage.CompletionTokens
+				cacheRead, cacheCreation = promptCacheTokens(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens, chunk.Chunk.Usage.CacheCreationTokens)
 			}
 			if len(chunk.Chunk.Choices) > 0 {
 				content := chunk.Chunk.Choices[0].Delta.Content
@@ -589,16 +597,45 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 
 	c.Set("input_tokens", inputTokens)
 	c.Set("output_tokens", outputTokens)
+	cc := playgroundCacheCost(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation)
+	// The budget middleware charges this number, so the org budget and the
+	// usage row agree (it would otherwise price the tokens at list).
+	c.Set("cost", cc.Cost)
 
 	sessionID := c.GetHeader("X-Session-ID")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, openaiReq, inputTokens, outputTokens,
+	go h.logUsage(sessionID, orgID, openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc, nil,
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
+}
+
+// promptCacheTokens pairs the two prompt-cache counters of an OpenAI-shaped usage
+// block (response or stream chunk): the read side from prompt_tokens_details.cached_tokens
+// or the DeepSeek dialect field, the write side from the internal-only
+// cache_creation_tokens (set by the Anthropic adapter on the way back).
+func promptCacheTokens(details *domain.PromptTokensDetails, dialectHit, creation int) (read, write int) {
+	return domain.CacheReadTokensOf(details, dialectHit), creation
+}
+
+// playgroundCacheCost prices one playground request under the mapping's prompt-cache
+// pricing exactly like /v1/chat/completions: cache tokens at the input price by
+// default, the mapping's cache_read_multiplier / cache_write_multiplier when set. A
+// playground row and an API row for the same mapping therefore carry the same cost
+// and the same cache discount.
+func playgroundCacheCost(route *router.RouteResult, in, out, cacheRead, cacheCreation int) service.CacheCost {
+	return service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).
+		Cost(in, out, cacheRead, cacheCreation, route.InputPrice, route.OutputPrice)
 }
 
 func (h *PlaygroundHandler) logUsage(
 	sessionID string, orgID int64, req *domain.OpenAIRequest,
-	inputTokens, outputTokens int,
+	inputTokens, outputTokens, cacheRead, cacheCreation int,
+	// cost is the request's priced cost. nil = this path captured no upstream
+	// usage: no cache fields, no precomputed cost and no recorded discount on
+	// the row.
+	cost *service.CacheCost,
+	// extra is the Responses billing observability (tier, tools, reasoning);
+	// nil for the chat paths.
+	extra *playgroundUsageExtra,
 	route *router.RouteResult, providerName string,
 	latencyMs int64, fallbackCount, retryCount int,
 	guardrailTriggered bool, guardrailRule string,
@@ -621,6 +658,17 @@ func (h *PlaygroundHandler) logUsage(
 		LatencyMs:      latencyMs,
 		FallbackCount:  fallbackCount,
 		RetryCount:     retryCount,
+	}
+	if cost != nil {
+		entry.CacheReadTokens = cacheRead
+		entry.CacheCreationTokens = cacheCreation
+		entry.PrecomputedCost = cost.Cost
+		entry.CacheDiscount = &cost.Discount
+	}
+	if extra != nil {
+		entry.ReasoningTokens = extra.ReasoningTokens
+		entry.ServiceTier = extra.ServiceTier
+		entry.ToolsUsed = extra.ToolsUsed
 	}
 	if guardrailTriggered {
 		entry.GuardrailTriggered = true

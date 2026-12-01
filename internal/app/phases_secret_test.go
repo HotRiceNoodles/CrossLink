@@ -144,6 +144,16 @@ func TestEncryptionWatcher_HotReload(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	assert.Equal(t, key2, *activeKeyPtr, "active key must hot-reload to the rotated value")
+
+	// The key held until now stays as the fallback: a value another instance
+	// wrote under it before it reloaded still opens.
+	retired, err := secret.NewEncryptedDBStore(key1, cp)
+	require.NoError(t, err)
+	leftBehind, err := retired.Encrypt("written-before-the-reload")
+	require.NoError(t, err)
+	plain, err := store.Decrypt(leftBehind)
+	require.NoError(t, err, "a value under the retired key must still decrypt after the reload")
+	assert.Equal(t, "written-before-the-reload", plain)
 }
 
 // TestBuildSecrets_KeylessFreshInstall ensures the bundle shape when no key

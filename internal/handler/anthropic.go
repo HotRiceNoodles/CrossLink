@@ -560,9 +560,9 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 
 	// Cache-aware cost so the usage row and ReportBudgetUsage agree (the budget
 	// middleware prefers the precomputed "cost" context value).
-	cost := anthropicCacheAdjustedCost(result.InputTokens, result.OutputTokens,
+	cc := result.CachePricing.Cost(result.InputTokens, result.OutputTokens,
 		result.CacheReadTokens, result.CacheCreationTokens, result.InputPrice, result.OutputPrice)
-	c.Set("cost", cost)
+	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
 		GinRequestID:   c.GetString("request_id"),
@@ -585,13 +585,14 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		RetryCount:      result.RetryCount,
 		ReasoningTokens: result.ReasoningTokens,
 		CacheReadTokens: result.CacheReadTokens,
-		// 断点 A 修复(非流+流式):成本已按 1.25× 计(anthropicCacheAdjustedCost),
+		// 断点 A 修复(非流+流式):成本已按写入 1.25× 计(result.CachePricing，默认即 Anthropic 价目表),
 		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
 		CacheCreationTokens: result.CacheCreationTokens,
 		SessionID:           sessionID,
 		TemplateID:          templateID,
 		PriceMultiplier:     priceMult,
-		PrecomputedCost:     cost,
+		PrecomputedCost:     cc.Cost,
+		CacheDiscount:       &cc.Discount,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1053,9 +1054,9 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 
 	// Cache-aware cost (see the non-stream path): keeps the usage row and
 	// ReportBudgetUsage on the same number.
-	cost := anthropicCacheAdjustedCost(result.InputTokens, result.OutputTokens,
+	cc := result.CachePricing.Cost(result.InputTokens, result.OutputTokens,
 		result.CacheReadTokens, result.CacheCreationTokens, result.InputPrice, result.OutputPrice)
-	c.Set("cost", cost)
+	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
 		GinRequestID:   c.GetString("request_id"),
@@ -1079,13 +1080,14 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		RetryCount:      result.RetryCount,
 		ReasoningTokens: result.ReasoningTokens,
 		CacheReadTokens: result.CacheReadTokens,
-		// 断点 A 修复(非流+流式):成本已按 1.25× 计(anthropicCacheAdjustedCost),
+		// 断点 A 修复(非流+流式):成本已按写入 1.25× 计(result.CachePricing，默认即 Anthropic 价目表),
 		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
 		CacheCreationTokens: result.CacheCreationTokens,
 		SessionID:           sessionID,
 		TemplateID:          templateID,
 		PriceMultiplier:     priceMult,
-		PrecomputedCost:     cost,
+		PrecomputedCost:     cc.Cost,
+		CacheDiscount:       &cc.Discount,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1142,24 +1144,6 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 			inputTokens:    result.InputTokens,
 		}).apply(entry)
 	})
-}
-
-// anthropicCacheAdjustedCost applies Anthropic prompt-cache pricing on top of
-// the plain token cost. Cache-read tokens are included in inputTokens (OpenAI
-// semantics) but Anthropic bills them at 0.1Ã the input price, so discount the
-// 0.9Ã; cache-creation (write) tokens are billed at 1.25Ã, so add the 0.25Ã.
-func anthropicCacheAdjustedCost(inputTokens, outputTokens, cacheRead, cacheCreation int, inputPrice, outputPrice float64) float64 {
-	cost := inputPrice*float64(inputTokens)/1000 + outputPrice*float64(outputTokens)/1000
-	if cacheRead > 0 {
-		cost -= inputPrice * float64(cacheRead) * 0.9 / 1000
-	}
-	if cacheCreation > 0 {
-		cost += inputPrice * float64(cacheCreation) * 0.25 / 1000
-	}
-	if cost < 0 {
-		cost = 0
-	}
-	return cost
 }
 
 // gatewayErrorStatus maps a GatewayService error to the client-facing HTTP

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/config"
+	"github.com/crosslink/internal/secret"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -367,14 +368,23 @@ func (s *MCPService) createTransport(srv *MCPServer) Transport {
 	}
 }
 
-// decryptValue returns plaintext for enc:// values, or the value unchanged.
+// decryptValue returns plaintext for enc:// values, or the value unchanged. A value that looks
+// encrypted but cannot be opened is not passed on as if it were the credential: the upstream would
+// receive stored ciphertext as a bearer token.
 func (s *MCPService) decryptValue(val string) string {
-	if s.encStore != nil && s.encStore.IsEncrypted(val) {
+	if !secret.IsEncryptedRef(val) {
+		return val
+	}
+	if s.encStore != nil {
 		if plain, err := s.encStore.Decrypt(val); err == nil {
 			return plain
+		} else {
+			slog.Warn("mcp: a stored credential cannot be decrypted with the active key", "error", err)
 		}
+	} else {
+		slog.Warn("mcp: a stored credential is encrypted but no encryption key is configured")
 	}
-	return val
+	return ""
 }
 
 // SetEncStore allows late binding of the encryption store (called from app.go after key resolution).

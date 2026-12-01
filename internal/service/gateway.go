@@ -60,9 +60,13 @@ type ChatResult struct {
 	RetryCount      int
 	ReasoningTokens int
 	CacheReadTokens int
-	// CacheCreationTokens: Anthropic prompt-cache write tokens (billed at 1.25×
-	// the input price by the handler); included in InputTokens.
+	// CacheCreationTokens: Anthropic prompt-cache write tokens; included in
+	// InputTokens. Priced by the handler under CachePricing.
 	CacheCreationTokens int
+	// CachePricing is the executed mapping's prompt-cache pricing: the
+	// Anthropic-inbound default with the mapping's extra_config overrides
+	// applied, so the handler bills the route that actually served.
+	CachePricing CachePricing
 	// Attempts carries the fallback timeline (incl. M0 ParamStrips audit
 	// records) on SUCCESS too — the default-value strip happens on clean
 	// requests, so the usage row needs the timeline beyond the error path.
@@ -217,6 +221,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		ReasoningTokens:     extractReasoningTokens(openaiResp.Usage.CompletionTokensDetails),
 		CacheReadTokens:     domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
 		CacheCreationTokens: openaiResp.Usage.CacheCreationTokens,
+		CachePricing:        CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
 	}, nil
 }
 
@@ -417,6 +422,7 @@ loop:
 		ReasoningTokens:     st.ReasoningTokens(),
 		CacheReadTokens:     st.CacheReadTokens(),
 		CacheCreationTokens: st.CacheCreationTokens(),
+		CachePricing:        CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
 	}, nil
 }
 
@@ -451,9 +457,13 @@ type StreamResult struct {
 	RetryCount      int
 	ReasoningTokens int
 	CacheReadTokens int
-	// CacheCreationTokens: Anthropic prompt-cache write tokens (billed at 1.25×
-	// the input price by the handler); included in InputTokens.
+	// CacheCreationTokens: Anthropic prompt-cache write tokens; included in
+	// InputTokens. Priced by the handler under CachePricing.
 	CacheCreationTokens int
+	// CachePricing is the executed mapping's prompt-cache pricing: the
+	// Anthropic-inbound default with the mapping's extra_config overrides
+	// applied, so the handler bills the route that actually served.
+	CachePricing CachePricing
 	// Attempts carries the fallback timeline (incl. M0 ParamStrips audit
 	// records) on SUCCESS too — the default-value strip happens on clean
 	// requests, so the usage row needs the timeline beyond the error path.

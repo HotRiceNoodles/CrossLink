@@ -24,56 +24,67 @@ func NewUsageHandler(db *gorm.DB, _ string, auditSvc *service.AuditService) *Usa
 	return &UsageHandler{db: db, auditSvc: auditSvc}
 }
 
+// applyUsageFilters narrows a usage_logs query from the list endpoints' query
+// string. Every column is table-qualified: callers that add a JOIN (teams,
+// prompt_templates, api_keys) share column names with usage_logs, and an
+// unqualified "created_at" fails as ambiguous in every dialect.
 func applyUsageFilters(query *gorm.DB, c *gin.Context) *gorm.DB {
 	if m := c.Query("model"); m != "" {
-		query = query.Where("model_requested = ?", m)
+		query = query.Where("usage_logs.model_requested = ?", m)
 	}
 	if providerID := c.Query("provider_id"); providerID != "" {
-		query = query.Where("provider_id = ?", providerID)
+		query = query.Where("usage_logs.provider_id = ?", providerID)
 	}
 	if teamID := c.Query("team_id"); teamID != "" {
-		query = query.Where("team_id = ?", teamID)
+		query = query.Where("usage_logs.team_id = ?", teamID)
 	}
 	if apiKeyID := c.Query("api_key_id"); apiKeyID != "" {
-		query = query.Where("api_key_id = ?", apiKeyID)
+		query = query.Where("usage_logs.api_key_id = ?", apiKeyID)
 	}
 	if start := c.Query("start_date"); start != "" {
 		if t, err := time.ParseInLocation("2006-01-02", start, statsLoc); err == nil {
-			query = query.Where("created_at >= ?", t)
+			query = query.Where("usage_logs.created_at >= ?", t)
 		}
 	}
 	if end := c.Query("end_date"); end != "" {
 		if t, err := time.ParseInLocation("2006-01-02", end, statsLoc); err == nil {
-			query = query.Where("created_at < ?", t.AddDate(0, 0, 1))
+			query = query.Where("usage_logs.created_at < ?", t.AddDate(0, 0, 1))
 		}
 	}
 	if hasFallback := c.Query("has_fallback"); hasFallback == "true" {
-		query = query.Where("fallback_count > 0")
+		query = query.Where("usage_logs.fallback_count > 0")
+	}
+	// Prompt-cache drill-down (用量页「仅看缓存命中」): same exact-"true" contract
+	// as has_fallback. A cache read > 0 means the upstream served part of the
+	// prompt from its KV cache; this is unrelated to cache_hit (gateway
+	// response cache), which never carries cache tokens.
+	if hasCacheRead := c.Query("has_cache_read"); hasCacheRead == "true" {
+		query = query.Where("usage_logs.cache_read_tokens > 0")
 	}
 	// Guardrail-hit drill-down (护栏管理「拦截记录」): both optional and exact-match
 	// only — an absent or non-"true" guardrail_triggered narrows nothing, same contract
 	// as has_fallback. guardrail_rule is the rule NAME captured at hit time, so rows of
 	// a since-renamed or deleted rule stay reachable by their recorded value.
 	if triggered := c.Query("guardrail_triggered"); triggered == "true" {
-		query = query.Where("guardrail_triggered = ?", true)
+		query = query.Where("usage_logs.guardrail_triggered = ?", true)
 	}
 	if rule := c.Query("guardrail_rule"); rule != "" {
-		query = query.Where("guardrail_rule = ?", rule)
+		query = query.Where("usage_logs.guardrail_rule = ?", rule)
 	}
 	if status := c.Query("status"); status != "" {
 		switch status {
 		case "2xx":
-			query = query.Where("status_code >= 200 AND status_code < 300")
+			query = query.Where("usage_logs.status_code >= 200 AND usage_logs.status_code < 300")
 		case "4xx":
-			query = query.Where("status_code >= 400 AND status_code < 500")
+			query = query.Where("usage_logs.status_code >= 400 AND usage_logs.status_code < 500")
 		case "5xx":
-			query = query.Where("status_code >= 500")
+			query = query.Where("usage_logs.status_code >= 500")
 		case "429":
-			query = query.Where("status_code = 429")
+			query = query.Where("usage_logs.status_code = 429")
 		}
 	}
 	if rt := c.Query("route_type"); rt != "" {
-		query = query.Where("route_type = ?", rt)
+		query = query.Where("usage_logs.route_type = ?", rt)
 	}
 	return query
 }
@@ -109,7 +120,7 @@ var usageListColumns = []string{
 	"id", "request_id", "api_key_id", "provider_id", "route_type",
 	"model_requested", "model_used",
 	"input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_creation_tokens",
-	"cost", "billable_cost", "currency",
+	"cost", "billable_cost", "currency", "cache_discount",
 	"latency_ms", "first_token_ms", "status_code", "error_type",
 	"team_id", "org_id", "session_id", "template_id",
 	"fallback_count", "retry_count", "guardrail_triggered", "guardrail_rule",
@@ -152,7 +163,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		q.Set("start_date", time.Now().AddDate(0, 0, -30).Format("2006-01-02"))
 		c.Request.URL.RawQuery = q.Encode()
 	}
-	query := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).Order("created_at DESC"), c), c), c)
+	query := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).Order("usage_logs.created_at DESC"), c), c), c)
 
 	var total int64
 	applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c), c), c).Count(&total)
@@ -183,26 +194,34 @@ func (h *UsageHandler) List(c *gin.Context) {
 }
 
 type usageStats struct {
-	TotalRequests       int64   `json:"total_requests"`
-	TotalSessions       int64   `json:"total_sessions"`
-	TotalTokens         int64   `json:"total_tokens"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	TotalCost           float64 `json:"total_cost"`
-	CostPer1kTokens     float64 `json:"cost_per_1k_tokens"`
-	CostPerRequest      float64 `json:"cost_per_request"`
-	AvgLatencyMs        float64 `json:"avg_latency_ms"`
-	AvgFirstTokenMs     float64 `json:"avg_first_token_ms"`
-	ErrorRate           float64 `json:"error_rate"`
-	ActiveAPIKeys       int64   `json:"active_api_keys"`
-	TotalImages         int64   `json:"total_images"`
-	FallbackRate        float64 `json:"fallback_rate"`
-	RetryRate           float64 `json:"retry_rate"`
-	GuardrailRate       float64 `json:"guardrail_block_rate"`
-	Currency            string  `json:"currency"`
+	TotalRequests       int64 `json:"total_requests"`
+	TotalSessions       int64 `json:"total_sessions"`
+	TotalTokens         int64 `json:"total_tokens"`
+	InputTokens         int64 `json:"input_tokens"`
+	OutputTokens        int64 `json:"output_tokens"`
+	ReasoningTokens     int64 `json:"reasoning_tokens"`
+	CacheReadTokens     int64 `json:"cache_read_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_tokens"`
+	// CacheRequests counts requests with cache_read_tokens > 0 (prompt-cache
+	// hits). CacheDiscount sums usage_logs.cache_discount (signed, cost basis);
+	// CacheDiscountRows counts the rows that recorded one, so a client can tell
+	// "no discount" (rows > 0, sum 0) from "nothing recorded yet" (rows == 0,
+	// e.g. a window of rows written before the column existed).
+	CacheRequests     int64   `json:"cache_requests"`
+	CacheDiscount     float64 `json:"cache_discount"`
+	CacheDiscountRows int64   `json:"cache_discount_rows"`
+	TotalCost         float64 `json:"total_cost"`
+	CostPer1kTokens   float64 `json:"cost_per_1k_tokens"`
+	CostPerRequest    float64 `json:"cost_per_request"`
+	AvgLatencyMs      float64 `json:"avg_latency_ms"`
+	AvgFirstTokenMs   float64 `json:"avg_first_token_ms"`
+	ErrorRate         float64 `json:"error_rate"`
+	ActiveAPIKeys     int64   `json:"active_api_keys"`
+	TotalImages       int64   `json:"total_images"`
+	FallbackRate      float64 `json:"fallback_rate"`
+	RetryRate         float64 `json:"retry_rate"`
+	GuardrailRate     float64 `json:"guardrail_block_rate"`
+	Currency          string  `json:"currency"`
 }
 
 func (h *UsageHandler) Stats(c *gin.Context) {
@@ -229,7 +248,9 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	// needed — read the platform currency directly.
 	primaryCurrency := settings.PlatformCurrency()
 	var stats usageStats
-	newQuery().Select(
+	// Aggregate scans are checked: a failed query must surface as an error, not
+	// as a zeroed report that looks like "no traffic".
+	if err := newQuery().Select(
 		"COUNT(*) as total_requests, " +
 			"COUNT(DISTINCT CASE WHEN session_id != '' THEN session_id END) as total_sessions, " +
 			"COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens, " +
@@ -237,11 +258,16 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 			"COALESCE(SUM(output_tokens), 0) as output_tokens, " +
 			"COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, " +
 			"COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, " +
+			"COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, " +
+			"COALESCE(SUM(cache_discount), 0) as cache_discount, COUNT(cache_discount) as cache_discount_rows, " +
 			"COALESCE(AVG(latency_ms), 0) as avg_latency_ms, " +
 			"COALESCE(AVG(CASE WHEN first_token_ms IS NOT NULL THEN first_token_ms END), 0) as avg_first_token_ms, " +
 			"COUNT(DISTINCT api_key_id) as active_api_keys, " +
 			"COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as total_images",
-	).Scan(&stats)
+	).Scan(&stats).Error; err != nil {
+		internalErr(c, err, "usage stats failed")
+		return
+	}
 
 	// Error/fallback/retry/guardrail counts (independent query)
 	var rates struct {
@@ -250,18 +276,24 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		RetryCount     int64
 		GuardrailCount int64
 	}
-	newQuery().Select(
+	if err := newQuery().Select(
 		"COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count, " +
 			"COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count, " +
 			"COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count, " +
 			"COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count",
-	).Scan(&rates)
+	).Scan(&rates).Error; err != nil {
+		internalErr(c, err, "usage stats failed")
+		return
+	}
 
 	// Cost (independent query) — single currency, no filtering needed
 	var costResult struct{ Total float64 }
-	newQuery().
+	if err := newQuery().
 		Select("COALESCE(SUM(cost), 0) as total").
-		Scan(&costResult)
+		Scan(&costResult).Error; err != nil {
+		internalErr(c, err, "usage stats failed")
+		return
+	}
 	stats.TotalCost = costResult.Total
 	stats.Currency = primaryCurrency
 
@@ -289,6 +321,9 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		"reasoning_tokens":      stats.ReasoningTokens,
 		"cache_read_tokens":     stats.CacheReadTokens,
 		"cache_creation_tokens": stats.CacheCreationTokens,
+		"cache_requests":        stats.CacheRequests,
+		"cache_discount":        stats.CacheDiscount,
+		"cache_discount_rows":   stats.CacheDiscountRows,
 		"total_cost":            stats.TotalCost,
 		"cost_per_1k_tokens":    stats.CostPer1kTokens,
 		"cost_per_request":      stats.CostPerRequest,
@@ -320,14 +355,17 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 }
 
 type DailyStat struct {
-	Date                string  `json:"date"`
-	Count               int64   `json:"count"`
-	Tokens              int64   `json:"tokens"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	ReasoningTokens     int64   `json:"reasoning_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	Date                string `json:"date"`
+	Count               int64  `json:"count"`
+	Tokens              int64  `json:"tokens"`
+	InputTokens         int64  `json:"input_tokens"`
+	OutputTokens        int64  `json:"output_tokens"`
+	ReasoningTokens     int64  `json:"reasoning_tokens"`
+	CacheReadTokens     int64  `json:"cache_read_tokens"`
+	CacheCreationTokens int64  `json:"cache_creation_tokens"`
+	// CacheRequests / CacheDiscount: per-day counterparts of usageStats (see there)
+	CacheRequests       int64   `json:"cache_requests"`
+	CacheDiscount       float64 `json:"cache_discount"`
 	FallbackCountDaily  int64   `json:"fallback_count_daily"`
 	RetryCountDaily     int64   `json:"retry_count_daily"`
 	GuardrailCountDaily int64   `json:"guardrail_count_daily"`
@@ -354,7 +392,7 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 	bucketExpr := dayBucketExpr(h.db.Dialector.Name(), "created_at")
 	dataQuery := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select(bucketExpr+" as date, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(output_tokens), 0) as output_tokens, COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count_daily, COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count_daily, COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count_daily, COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count_daily, COALESCE(SUM(cost), 0) as cost").
+		Select(bucketExpr+" as date, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(output_tokens), 0) as output_tokens, COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, COALESCE(SUM(cache_discount), 0) as cache_discount, COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count_daily, COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count_daily, COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count_daily, COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count_daily, COALESCE(SUM(cost), 0) as cost").
 		Where("created_at >= ?", localMidnight(time.Now().AddDate(0, 0, -days))).
 		Group(bucketExpr).
 		Order("date ASC")
@@ -367,7 +405,7 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 
 	for rows.Next() {
 		var s DailyStat
-		if err := rows.Scan(&s.Date, &s.Count, &s.Tokens, &s.InputTokens, &s.OutputTokens, &s.ReasoningTokens, &s.CacheReadTokens, &s.CacheCreationTokens, &s.FallbackCountDaily, &s.RetryCountDaily, &s.GuardrailCountDaily, &s.ErrorCountDaily, &s.Cost); err != nil {
+		if err := rows.Scan(&s.Date, &s.Count, &s.Tokens, &s.InputTokens, &s.OutputTokens, &s.ReasoningTokens, &s.CacheReadTokens, &s.CacheCreationTokens, &s.CacheRequests, &s.CacheDiscount, &s.FallbackCountDaily, &s.RetryCountDaily, &s.GuardrailCountDaily, &s.ErrorCountDaily, &s.Cost); err != nil {
 			continue
 		}
 		results = append(results, s)
@@ -385,6 +423,13 @@ type ModelDist struct {
 	Tokens     int64   `json:"tokens"`
 	Cost       float64 `json:"cost"`
 	ImageCount *int64  `json:"image_count"`
+	// Prompt-cache breakdown (input is the denominator of the hit rate; the
+	// cache fields mirror usageStats). 0 on deployments without cache traffic.
+	InputTokens         int64   `json:"input_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CacheRequests       int64   `json:"cache_requests"`
+	CacheDiscount       float64 `json:"cache_discount"`
 }
 
 type TemplateStat struct {
@@ -415,17 +460,30 @@ func (h *UsageHandler) TemplateStats(c *gin.Context) {
 	if d, err := strconv.Atoi(c.Query("days")); err == nil && d > 0 {
 		days = d
 	}
-	var results []TemplateStat
 
-	applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
+	// Filters and tenant scope run on usage_logs ALONE, as a subquery:
+	// prompt_templates shares created_at and org_id with usage_logs, so on the
+	// joined query both the date filters and applyOrgScope were ambiguous for
+	// every tenant-scoped caller, and the unchecked Scan served "[]" as if no
+	// template had traffic (same failure as TeamStats).
+	windowed := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("usage_logs.template_id as template_id, prompt_templates.name as template_name, COUNT(*) as total_requests, COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens, COALESCE(SUM(cost), 0) as total_cost").
-		Joins("LEFT JOIN prompt_templates ON prompt_templates.id = usage_logs.template_id").
-		Where("usage_logs.template_id IS NOT NULL AND usage_logs.created_at >= ?", time.Now().AddDate(0, 0, -days)).
-		Group("usage_logs.template_id, prompt_templates.name").
+		Select("template_id", "input_tokens", "output_tokens", "cost").
+		Where("template_id IS NOT NULL AND created_at >= ?", time.Now().AddDate(0, 0, -days))
+
+	var results []TemplateStat
+	if err := h.db.WithContext(c.Request.Context()).
+		Table("(?) AS u", windowed).
+		Select("u.template_id AS template_id, COALESCE(prompt_templates.name, '') AS template_name, COUNT(*) AS total_requests, " +
+			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost").
+		Joins("LEFT JOIN prompt_templates ON prompt_templates.id = u.template_id").
+		Group("u.template_id, prompt_templates.name").
 		Order("total_requests DESC").
 		Limit(20).
-		Scan(&results)
+		Scan(&results).Error; err != nil {
+		internalErr(c, err, "template stats failed")
+		return
+	}
 
 	if results == nil {
 		results = []TemplateStat{}
@@ -440,14 +498,18 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 	}
 	var results []ModelDist
 
-	applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
+	if err := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count").
+		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, "+
+			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, COALESCE(SUM(cache_discount), 0) as cache_discount").
 		Where("created_at >= ?", time.Now().AddDate(0, 0, -days)).
 		Group("model_requested").
 		Order("count DESC").
 		Limit(10).
-		Scan(&results)
+		Scan(&results).Error; err != nil {
+		internalErr(c, err, "model distribution failed")
+		return
+	}
 
 	if results == nil {
 		results = []ModelDist{}
@@ -461,6 +523,12 @@ type TeamStat struct {
 	TotalRequests int64   `json:"total_requests"`
 	TotalTokens   int64   `json:"total_tokens"`
 	TotalCost     float64 `json:"total_cost"`
+	// Prompt-cache breakdown, same shape as ModelDist
+	InputTokens         int64   `json:"input_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CacheRequests       int64   `json:"cache_requests"`
+	CacheDiscount       float64 `json:"cache_discount"`
 }
 
 func (h *UsageHandler) TeamStats(c *gin.Context) {
@@ -472,18 +540,34 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	// Single-currency design: no detection, no row filtering.
 	primaryCurrency := settings.PlatformCurrency()
 
-	var results []TeamStat
-	query := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
+	// Filters run on usage_logs ALONE, as a subquery. applyTeamScope /
+	// applyOrgScope emit UNQUALIFIED column names, and the teams join shares
+	// org_id with usage_logs: the old single joined query died on "ambiguous
+	// column name" in every dialect, and the unchecked Scan turned that into an
+	// empty team list (since the endpoint was written — the usage page's team
+	// tab and team filter were fed by it).
+	windowed := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("usage_logs.team_id, COALESCE(teams.display_name, 'Unknown') as team_name, COUNT(*) as total_requests, COALESCE(SUM(input_tokens + output_tokens), 0) as total_tokens, COALESCE(SUM(usage_logs.cost), 0) as total_cost").
-		Joins("LEFT JOIN teams ON teams.id = usage_logs.team_id")
+		Select("team_id", "input_tokens", "output_tokens", "cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount")
 	if days > 0 {
-		query = query.Where("created_at >= ?", time.Now().AddDate(0, 0, -days))
+		windowed = windowed.Where("created_at >= ?", time.Now().AddDate(0, 0, -days))
 	}
-	query.Group("usage_logs.team_id, teams.display_name").
+
+	var results []TeamStat
+	if err := h.db.WithContext(c.Request.Context()).
+		Table("(?) AS u", windowed).
+		Select("u.team_id, COALESCE(teams.display_name, 'Unknown') AS team_name, COUNT(*) AS total_requests, " +
+			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost, " +
+			"COALESCE(SUM(u.input_tokens), 0) AS input_tokens, COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens, " +
+			"COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens, COUNT(CASE WHEN u.cache_read_tokens > 0 THEN 1 END) AS cache_requests, COALESCE(SUM(u.cache_discount), 0) AS cache_discount").
+		Joins("LEFT JOIN teams ON teams.id = u.team_id").
+		Group("u.team_id, teams.display_name").
 		Order("total_cost DESC").
 		Limit(10).
-		Scan(&results)
+		Scan(&results).Error; err != nil {
+		internalErr(c, err, "team stats failed")
+		return
+	}
 
 	if results == nil {
 		results = []TeamStat{}
@@ -557,6 +641,15 @@ type reconciliationRow struct {
 	UpstreamCost float64 `json:"upstream_cost"`
 	BillableCost float64 `json:"billable_cost"`
 	Profit       float64 `json:"profit"`
+	// Prompt-cache token sums (subsets of input_tokens); both are subsets of
+	// InputTokens, so a reader reconciles them against it, not against it plus.
+	CacheReadTokens     int64 `json:"cache_read_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_tokens"`
+	// CacheDiscount sums the recorded prompt-cache price adjustments (positive =
+	// saved, negative = cache writes cost more than reads saved). NULL when no
+	// row of the group recorded one, so the CSV can tell "nothing recorded"
+	// from "recorded, zero".
+	CacheDiscount *float64 `json:"cache_discount"`
 }
 
 // ReconciliationExport exports per-Key+Model aggregated usage as CSV for
@@ -579,7 +672,10 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 			COALESCE(SUM(CASE WHEN u.status_code = 200 THEN u.image_count END), 0) AS image_count,
 			COALESCE(SUM(u.cost), 0) AS upstream_cost,
 			COALESCE(SUM(u.billable_cost), 0) AS billable_cost,
-			COALESCE(SUM(u.billable_cost - u.cost), 0) AS profit`).
+			COALESCE(SUM(u.billable_cost - u.cost), 0) AS profit,
+			COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens,
+			COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens,
+			SUM(u.cache_discount) AS cache_discount`).
 		Joins("LEFT JOIN api_keys k ON k.id = u.api_key_id").
 		Where("u.created_at >= ?", time.Now().AddDate(0, 0, -days))
 
@@ -607,9 +703,12 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 	}
 
 	var rows []reconciliationRow
-	q.Group("k.name, k.key_prefix, u.model_used").
+	if err := q.Group("k.name, k.key_prefix, u.model_used").
 		Order("billable_cost DESC").
-		Scan(&rows)
+		Scan(&rows).Error; err != nil {
+		internalErr(c, err, "reconciliation export failed")
+		return
+	}
 
 	// Build CSV with UTF-8 BOM for Excel compatibility.
 	var buf bytes.Buffer
@@ -617,16 +716,23 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 	startDate := time.Now().AddDate(0, 0, -days).Format("2006-01-02")
 	endDate := time.Now().Format("2006-01-02")
 	buf.WriteString(fmt.Sprintf("# 日期范围: %s ~ %s\n", startDate, endDate))
-	buf.WriteString("Key名称,Key前缀,模型,请求数,Input Tokens,Output Tokens,图片数,上游成本,计费成本,利润,币种\n")
+	// The cache columns are appended AFTER the historical ones so parsers that
+	// read by position keep working.
+	buf.WriteString("Key名称,Key前缀,模型,请求数,Input Tokens,Output Tokens,图片数,上游成本,计费成本,利润,币种,缓存读取Token,缓存写入Token,缓存折扣额\n")
 	for _, r := range rows {
 		profit := "-"
 		if r.BillableCost > 0 {
 			profit = strconv.FormatFloat(r.Profit, 'f', 4, 64)
 		}
-		fmt.Fprintf(&buf, "%s,%s,%s,%d,%d,%d,%d,%.4f,%.4f,%s,%s\n",
+		cacheDiscount := ""
+		if r.CacheDiscount != nil {
+			cacheDiscount = strconv.FormatFloat(*r.CacheDiscount, 'f', 4, 64)
+		}
+		fmt.Fprintf(&buf, "%s,%s,%s,%d,%d,%d,%d,%.4f,%.4f,%s,%s,%d,%d,%s\n",
 			r.KeyName, r.KeyPrefix, r.ModelUsed, r.Requests,
 			r.InputTokens, r.OutputTokens, r.ImageCount,
-			r.UpstreamCost, r.BillableCost, profit, settings.PlatformCurrency())
+			r.UpstreamCost, r.BillableCost, profit, settings.PlatformCurrency(),
+			r.CacheReadTokens, r.CacheCreationTokens, cacheDiscount)
 	}
 
 	c.Header("Content-Type", "text/csv; charset=utf-8")

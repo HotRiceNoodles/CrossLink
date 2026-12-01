@@ -56,6 +56,13 @@ func main() {
 		return
 	}
 
+	// `crosslink -rotate-encryption-key` moves every stored secret to a new
+	// master key (rotate.go). Dispatched the same way; the server is never
+	// started in this mode.
+	if handled, code := rotateKeyCommand(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+
 	// -migrate-only: one-shot schema migration for the controlled Job flow
 	// (templates/kubernetes/migrate-job.yaml). Exit contract: 0 = migrations
 	// applied (or already up to date — idempotent), non-zero = failure. The

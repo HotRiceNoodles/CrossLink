@@ -100,8 +100,8 @@ func buildSecrets(db *gorm.DB, cfg *config.Config, ext *Extensions, cp crypto.Cr
 	secretResolver := secret.NewSecretResolver(cfg.SecretManager.CacheTTL)
 	secretResolver.Register(secret.NewEnvSecretStore())
 
-	// Resolve active encryption key + construct store via the shared helper.
-	encStore, activeKey, err := secret.InitActiveEncryption(db, cfg.SecretManager.EncryptionKey, cp)
+	// Resolve active key + construct store via the shared helper.
+	encStore, activeKey, err := secret.InitActiveEncryptionWithPrevious(db, cfg.SecretManager.EncryptionKey, cfg.SecretManager.PreviousEncryptionKey, cp)
 	if err != nil {
 		slog.Error("no valid encryption key available, encrypted secrets are inaccessible", "error", err)
 		os.Exit(1)
@@ -121,6 +121,14 @@ func buildSecrets(db *gorm.DB, cfg *config.Config, ext *Extensions, cp crypto.Cr
 
 	if encStore != nil {
 		registerEnc(encStore)
+		// A stored value the key cannot open means the configured key is not the one the data was
+		// written with. Say so before anything fails in a less obvious way (a provider skipped
+		// with a warning, a mail password kept at its baseline).
+		if undecryptable, err := secret.UndecryptableRows(db, encStore); err != nil {
+			slog.Warn("could not check the stored secrets against the encryption key", "error", err)
+		} else if len(undecryptable) > 0 {
+			slog.Error("stored secrets cannot be decrypted with the active encryption key", "undecryptable", undecryptable, "hint", "restore the key the data was written with (CL_ENCRYPTION_KEY, or the previous key in system_settings / CL_PREVIOUS_ENCRYPTION_KEY), or enter the secret again on those rows; `crosslink -rotate-encryption-key -dry-run` lists them")
+		}
 		if result, err := secret.MigratePlaintextSecrets(db, encStore); err != nil {
 			slog.Warn("secret migration encountered errors", "error", err)
 		} else if len(result.Failed) > 0 {
@@ -175,6 +183,16 @@ func runEncryptionWatcher(ctx context.Context, db *gorm.DB, secretResolver *secr
 			switch {
 			case encStore != nil && watchKey.Value != *activeKeyPtr:
 				if err := encStore.SetMasterKey(watchKey.Value); err == nil {
+					// The key held until now opens everything written before the rotation, by
+					// this instance or by one that has not reloaded yet: keep it as the fallback
+					// unless the rotation recorded one.
+					previous := secret.PreviousKey(db, "", watchKey.Value)
+					if previous == "" {
+						previous = *activeKeyPtr
+					}
+					if err := encStore.SetPreviousKeys([]string{previous}); err != nil {
+						slog.Warn("previous encryption key is invalid, values left under it will not decrypt", "error", err)
+					}
 					*activeKeyPtr = watchKey.Value
 					secretResolver.InvalidateCache()
 					slog.Info("encryption key reloaded from DB (changed by another instance)")
@@ -187,6 +205,9 @@ func runEncryptionWatcher(ctx context.Context, db *gorm.DB, secretResolver *secr
 						warnedInvalidKey = true
 					}
 				} else {
+					if previous := secret.PreviousKey(db, "", watchKey.Value); previous != "" {
+						_ = store.SetPreviousKeys([]string{previous})
+					}
 					encStore = store
 					*activeKeyPtr = watchKey.Value
 					registerEnc(store)

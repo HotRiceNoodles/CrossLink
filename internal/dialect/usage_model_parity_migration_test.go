@@ -10,6 +10,7 @@ package dialect
 import (
 	"context"
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -59,6 +60,7 @@ func fullUsageLog() *model.UsageLog {
 	imgSize := "1024x1024"
 	imgQuality := "hd"
 	sys, hist, q, tool, toolOut, ctxWin, util, flags := 10, 20, 30, 40, 50, 128000, 8123, 7
+	disc := -0.01234567
 	return &model.UsageLog{
 		RequestID: "chain-1",
 		EventID:   strPtr("evt-chain-1"),
@@ -74,7 +76,8 @@ func fullUsageLog() *model.UsageLog {
 		GuardrailTruncated: true, CacheHit: false, AgentType: "codex",
 		SecurityEvents:  datatypes.JSON(`[{"rule":"keyword"}]`),
 		ReasoningTokens: 5, CacheReadTokens: 6, CacheCreationTokens: 7, SessionID: "sess-1", TemplateID: &tpl,
-		ImageCount: &imgCount, ImageSize: &imgSize, ImageQuality: &imgQuality,
+		CacheDiscount: &disc,
+		ImageCount:    &imgCount, ImageSize: &imgSize, ImageQuality: &imgQuality,
 		SystemTokens: &sys, HistoryTokens: &hist, QuestionTokens: &q, ToolTokens: &tool,
 		ToolOutputTokens: &toolOut, ContextWindow: &ctxWin, ContextUtilizationBp: &util,
 		AnalysisFlags: &flags, ContextSnapshot: datatypes.JSON(`{"v":1}`),
@@ -118,6 +121,10 @@ func assertFullUsageLog(t *testing.T, got *model.UsageLog) {
 	if got.ReasoningTokens != 5 || got.CacheReadTokens != 6 || got.SessionID != "sess-1" {
 		t.Fatalf("token columns lost: %+v", got)
 	}
+	// decimal(16,8) rounds to 8 places; the signed value must survive the round trip
+	if got.CacheDiscount == nil || math.Abs(*got.CacheDiscount+0.01234567) > 1e-9 {
+		t.Fatalf("cache_discount lost: %+v", got.CacheDiscount)
+	}
 	if got.TemplateID == nil || *got.TemplateID != 9 || got.ImageCount == nil || *got.ImageCount != 2 ||
 		got.ImageSize == nil || *got.ImageSize != "1024x1024" || got.ImageQuality == nil || *got.ImageQuality != "hd" {
 		t.Fatalf("template/image columns lost: %+v", got)
@@ -148,7 +155,7 @@ func insertAndReadBack(t *testing.T, db *gorm.DB, label string) {
 // the current model writes and reads back EVERY field.
 func TestFreshInstallFullChainModelWriteAllFields(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
 	// Parity columns must come from 000004 only — the duplicate-column guard
 	// for this migration class.
 	if !hasUsageColumn(t, db, "billable_cost") || !hasUsageColumn(t, db, "attempts") || !hasUsageColumn(t, db, "context_snapshot") {
@@ -170,7 +177,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 	} else {
 		t.Logf("pre-upgrade write fails as expected: %v", err)
 	}
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
 	insertAndReadBack(t, db, "deployed upgrade 000003+000004+000007")
 }
 
@@ -180,7 +187,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 // parity-column DATA (column-drop semantics), which is asserted explicitly.
 func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
 	insertAndReadBack(t, db, "before rollback")
 
 	applyChain(t, db, migEventIDDn)
@@ -205,7 +212,7 @@ func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 		t.Fatal("000003 down left guardrail_truncated behind")
 	}
 
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
 	if err := db.Exec("DELETE FROM usage_logs").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -388,3 +395,7 @@ func TestSQLiteRunMigrationsReturnsErrorWhenDiskFull(t *testing.T) {
 // Responses observability columns (community chain 000113, 方案 L1): extend
 // the hand-written chain list per the migration-sync lesson (e510ed4).
 const migResponsesObsUp = migDir + "000113_usage_responses_observation.up.sql"
+
+// Prompt-cache price adjustment column (sqlite chain 000118, same line):
+// usage_logs.cache_discount — nullable, NULL = not recorded.
+const migCacheDiscountUp = migDir + "000118_usage_cache_discount.up.sql"

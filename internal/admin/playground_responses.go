@@ -174,21 +174,28 @@ func (h *PlaygroundHandler) responsesNonStream(c *gin.Context, rawBody []byte, r
 
 	switch r := result.Response.(type) {
 	case *pgResponsesRaw:
+		// The upstream's usage rides the result body; it is billed even when
+		// the response-direction guardrail then withholds the body.
+		usage, _ := pgResponsesUsageFromPayload(r.raw)
 		// Response-direction check on the raw body BEFORE it is delivered.
 		if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() && pgResponsesGuardBlocked(c, h.guardrailSvc, req.Model, pgExtractResponsesText(r.raw)) {
-			h.logResponsesUsage(c, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil)
+			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil, usage)
 			return
 		}
-		h.logResponsesUsage(c, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, r.raw)
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, r.raw, usage)
 		c.Data(r.status, "application/json", r.raw)
 	case *domain.ResponsesResponse:
-		if buf, err := json.Marshal(r); err == nil {
+		buf, err := json.Marshal(r)
+		// The translated object carries the chat upstream's usage in the
+		// Responses shape (cached reads included).
+		usage, _ := pgResponsesUsageFromPayload(buf)
+		if err == nil {
 			if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() && pgResponsesGuardBlocked(c, h.guardrailSvc, req.Model, pgExtractResponsesText(buf)) {
-				h.logResponsesUsage(c, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil)
+				h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil, usage)
 				return
 			}
 		}
-		h.logResponsesUsage(c, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil)
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil, usage)
 		c.JSON(http.StatusOK, r)
 	default:
 		c.JSON(http.StatusBadGateway, gin.H{"error": "unexpected response type"})
@@ -235,7 +242,12 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			}
 		}
 		cancel()
-		h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+		// The relay copied the stream through unread; the usage of its terminal
+		// response.completed event is stashed on the request context.
+		completed, _ := c.Get(responsesCompletedKey)
+		payload, _ := completed.([]byte)
+		usage, _ := pgResponsesUsageFromPayload(payload)
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, usage)
 		return
 	}
 
@@ -322,6 +334,17 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 
 	emit(builder.Start())
 	var lastUsage domain.OpenAIUsage
+	var cacheRead, cacheCreation int
+	usageSeen := false
+	// What the translated stream captured so far; the usage chunk is the
+	// chat upstream's last message, so a stream cut before it bills nothing.
+	streamUsage := func() pgResponsesUsage {
+		if !usageSeen {
+			return pgResponsesUsage{}
+		}
+		return pgResponsesUsage{measured: true, inputTokens: lastUsage.PromptTokens, outputTokens: lastUsage.CompletionTokens,
+			cacheRead: cacheRead, cacheCreation: cacheCreation}
+	}
 	var finishReason string
 	completed := false
 	for chunk := range res.StreamCh {
@@ -341,6 +364,8 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			}
 			if chunk.Chunk.Usage != nil {
 				lastUsage = domain.OpenAIUsage{PromptTokens: chunk.Chunk.Usage.PromptTokens, CompletionTokens: chunk.Chunk.Usage.CompletionTokens, TotalTokens: chunk.Chunk.Usage.TotalTokens}
+				cacheRead, cacheCreation = promptCacheTokens(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens, chunk.Chunk.Usage.CacheCreationTokens)
+				usageSeen = true
 			}
 			emit(builder.Next(chunk.Chunk))
 		}
@@ -354,7 +379,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	}
 	if overflow {
 		capFail()
-		h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
 		return
 	}
 	// The provider closes the channel without a Done chunk when the upstream
@@ -363,7 +388,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	// one; the client is told the stream was interrupted instead (audit #19).
 	if !completed {
 		pgStreamError(c, "upstream stream interrupted")
-		h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
 		return
 	}
 	emit(builder.Finish(lastUsage, finishReason, req.Model))
@@ -393,7 +418,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 				if f, _ := c.Writer.(http.Flusher); f != nil {
 					f.Flush()
 				}
-				h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+				h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
 				return
 			}
 		}
@@ -410,7 +435,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			if f, _ := c.Writer.(http.Flusher); f != nil {
 				f.Flush()
 			}
-			h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
 			return
 		}
 		if grErr == nil && grResult != nil && grResult.Action == "log" {
@@ -427,7 +452,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			flusher.Flush()
 		}
 	}
-	h.logResponsesUsage(c, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil)
+	h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
 }
 
 func (h *PlaygroundHandler) writeStreamHeader(c *gin.Context) {
@@ -589,7 +614,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 				if data, ok := pgSSEData(line); ok {
 					heldEvents++
 					text.WriteString(pgExtractResponsesText(data))
-					terminal = terminal || pgSSETerminal(data)
+					terminal = terminal || pgNoteTerminal(c, data)
 				}
 				if heldBytes > maxBytes || heldEvents > maxEvents {
 					overflow = true
@@ -606,7 +631,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 				}
 				if data, ok := pgSSEData(line); ok {
 					text.WriteString(pgExtractResponsesText(data))
-					terminal = terminal || pgSSETerminal(data)
+					terminal = terminal || pgNoteTerminal(c, data)
 				}
 			}
 		}
@@ -715,17 +740,36 @@ type pgRelayEnd struct {
 // Responses stream. A stream that closes without one was cut short, not
 // finished.
 func pgSSETerminal(data []byte) bool {
+	return pgSSEEventType(data) != ""
+}
+
+// pgSSEEventType returns the type of a data: payload when it is one of the
+// terminal Responses events, "" otherwise.
+func pgSSEEventType(data []byte) string {
 	var ev struct {
 		Type string `json:"type"`
 	}
 	if json.Unmarshal(data, &ev) != nil {
-		return false
+		return ""
 	}
 	switch ev.Type {
 	case "response.completed", "response.incomplete", "response.failed":
-		return true
+		return ev.Type
 	}
-	return false
+	return ""
+}
+
+// pgNoteTerminal marks a data: payload that ends the stream and, when it is
+// response.completed, keeps the payload on the request context: it carries
+// the authoritative usage of a stream the relay copies through unread.
+func pgNoteTerminal(c *gin.Context, data []byte) bool {
+	switch pgSSEEventType(data) {
+	case "":
+		return false
+	case "response.completed":
+		c.Set(responsesCompletedKey, data)
+	}
+	return true
 }
 
 // pgSSEData returns the JSON payload of a "data:" SSE line.
@@ -899,7 +943,12 @@ func pgCanonicalJSON(raw string) string {
 	return raw
 }
 
-func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, req *PlaygroundResponsesRequest, route *router.RouteResult, providerName string, latencyMs int64, fallbackCount, retryCount int, rawResp []byte) {
+// logResponsesUsage records one Responses request. usage is what the dispatch
+// path captured from the upstream (zero value = nothing was measured); it is
+// priced exactly like the gateway's /v1/responses row (see
+// priceResponsesUsage). rawResp is the non-stream result body for the content
+// log; streams pass none, as before.
+func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, rawBody []byte, req *PlaygroundResponsesRequest, route *router.RouteResult, providerName string, latencyMs int64, fallbackCount, retryCount int, rawResp []byte, usage pgResponsesUsage) {
 	// Translate to OpenAI request shape for content logging consistency.
 	oaiReq, _ := translator.ResponsesToOpenAI(&domain.ResponsesRequest{
 		Model: req.Model, Input: req.Input, Instructions: req.Instructions,
@@ -910,5 +959,7 @@ func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, req *PlaygroundRes
 	}
 	orgID := c.GetInt64("org_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	h.logUsage("", orgID, oaiReq, 0, 0, route, providerName, latencyMs, fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary)
+	cost, extra := priceResponsesUsage(c, rawBody, route, usage)
+	h.logUsage("", orgID, oaiReq, usage.inputTokens, usage.outputTokens, usage.cacheRead, usage.cacheCreation, cost, extra,
+		route, providerName, latencyMs, fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary)
 }

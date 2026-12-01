@@ -262,10 +262,14 @@ func (s *VideoTaskService) StartSettlement(ctx context.Context) {
 // with several gateway instances each task is handled once per round. A task
 // that is still running goes back into the set for the next round.
 func (s *VideoTaskService) settlePending(ctx context.Context) {
+	// A task that is still running goes back into the set only once the round is over. Putting it
+	// straight back let the next pop in the same round take it again: one running task was asked
+	// about up to settlementBatch times per round (401 status queries in two minutes, on an instance).
+	var again []string
 	for i := 0; i < settlementBatch; i++ {
 		gwTaskID, err := s.rdb.SPop(ctx, videoPendingKey).Result()
 		if err != nil || gwTaskID == "" {
-			return
+			break
 		}
 		done := false
 		if state, err := s.getStoredState(ctx, gwTaskID); err == nil && state.CreatedAt > 0 &&
@@ -277,9 +281,12 @@ func (s *VideoTaskService) settlePending(ctx context.Context) {
 			cancel()
 		}
 		if !done {
-			if err := s.rdb.SAdd(ctx, videoPendingKey, gwTaskID).Err(); err != nil {
-				slog.Warn("video task pending-set restore failed", "task_id", gwTaskID, "error", err)
-			}
+			again = append(again, gwTaskID)
+		}
+	}
+	if len(again) > 0 {
+		if err := s.rdb.SAdd(ctx, videoPendingKey, again).Err(); err != nil {
+			slog.Warn("video task pending-set restore failed", "tasks", len(again), "error", err)
 		}
 	}
 }

@@ -457,8 +457,15 @@ type CacheConfig struct {
 }
 
 type SecretManagerConfig struct {
-	EncryptionKey string        `mapstructure:"encryption_key"`
-	CacheTTL      time.Duration `mapstructure:"cache_ttl"`
+	EncryptionKey string `mapstructure:"encryption_key"`
+	// PreviousEncryptionKey names the key the last rotation retired (what
+	// `crosslink -rotate-encryption-key` printed as the old key). Decryption
+	// only: values written before the rotation, by an instance that had not
+	// reloaded yet or during the rotation, still open with it. Normally not
+	// needed — the rotation also records the key in system_settings — set it
+	// when the deployment's environment is the only place the key is kept.
+	PreviousEncryptionKey string        `mapstructure:"previous_encryption_key"`
+	CacheTTL              time.Duration `mapstructure:"cache_ttl"`
 	// AllowWizardGeneration gates the setup wizard / settings page
 	// "generate encryption key" control. The generated key lands in
 	// system_settings — the SAME database as the provider ciphertexts — so a
@@ -1072,6 +1079,7 @@ func setDefaults(v *viper.Viper) {
 
 	// Allow both short and long env var names for the encryption key
 	v.BindEnv("secret_manager.encryption_key", "CL_ENCRYPTION_KEY", "CL_SECRET_MANAGER_ENCRYPTION_KEY")
+	v.BindEnv("secret_manager.previous_encryption_key", "CL_PREVIOUS_ENCRYPTION_KEY", "CL_SECRET_MANAGER_PREVIOUS_ENCRYPTION_KEY")
 	v.BindEnv("secret_manager.allow_wizard_generation", "CL_SECRET_MANAGER_ALLOW_WIZARD_GENERATION")
 	// Install-time decisions (single .env install manifest): short aliases so
 	// the manifest reads CL_BILLING_CURRENCY / CL_CRYPTO_MODE instead of the

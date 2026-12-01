@@ -31,6 +31,13 @@ type stubVideoProvider struct {
 	mu      sync.Mutex
 	status  string
 	failing bool
+	queries int // GetVideoTaskStatus calls
+}
+
+func (p *stubVideoProvider) queryCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.queries
 }
 
 func (p *stubVideoProvider) Name() string { return "stub-video" }
@@ -46,6 +53,7 @@ func (p *stubVideoProvider) SubmitVideoTask(context.Context, *domain.VideoReques
 func (p *stubVideoProvider) GetVideoTaskStatus(context.Context, string, string) (*domain.VideoTask, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.queries++
 	if p.failing {
 		return nil, assert.AnError
 	}
@@ -184,4 +192,28 @@ func TestVideoSettlement_KeepsRunningAndDropsHopeless(t *testing.T) {
 	e.svc.settlePending(ctx)
 	assert.Empty(t, e.tracked(ctx), "a task whose record is gone is dropped")
 	assert.Empty(t, e.usageRows(t))
+}
+
+// A running task is asked about once per round. It used to go back into the set right after each
+// check, so the next pop of the same round took it again: settlementBatch upstream queries per
+// round for one task.
+func TestVideoSettlement_ARunningTaskIsAskedAboutOncePerRound(t *testing.T) {
+	t.Parallel()
+	e := newVideoEnv(t)
+	ctx := context.Background()
+
+	_, err := e.svc.SubmitTask(ctx, VideoSubmitParams{UpstreamTaskID: "up-1", ProviderName: "stub-video", APIKey: "k", Model: "vid", OrgID: 9, InputPrice: 1})
+	require.NoError(t, err)
+
+	e.svc.settlePending(ctx)
+	assert.Equal(t, 1, e.stub.queryCount(), "upstream status queries in one round")
+	assert.Len(t, e.tracked(ctx), 1, "still running: stays tracked for the next round")
+
+	e.svc.settlePending(ctx)
+	assert.Equal(t, 2, e.stub.queryCount(), "once per round")
+
+	e.stub.setStatus("completed", false)
+	e.svc.settlePending(ctx)
+	assert.Empty(t, e.tracked(ctx))
+	assert.Len(t, e.usageRows(t), 1)
 }

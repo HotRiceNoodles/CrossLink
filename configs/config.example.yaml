@@ -146,6 +146,14 @@ secret_manager:
   # Provision at install time via env CL_ENCRYPTION_KEY or here; UI generation
   # in the setup wizard is policy-disabled by default (see allow_wizard_generation).
   encryption_key: "aU8za9Ezj+PMGvWr0F2YLb1oLiNxD7nEq4CbdWsP5ek="    # gm: 3DYiFuVMEbi77ENlkqyWqg==
+  # The key a rotation retired, decryption only: values written before the rotation — by an
+  # instance that had not reloaded yet, or while it ran — still open with it. `crosslink
+  # -rotate-encryption-key -yes` records it in system_settings (encryption_key_previous), so
+  # this is only for deployments that keep the key in the environment alone.
+  # env: CL_PREVIOUS_ENCRYPTION_KEY
+  # previous_encryption_key: ""
+  # Rotating to a new key: `crosslink -rotate-encryption-key` (check only; -yes to write) — it
+  # re-encrypts everything the old key encrypted. Changing encryption_key here alone does not.
   # cache_ttl: 5m              # TTL for resolved external secret references
   # allow_wizard_generation: false   # eval/demo ONLY: re-enables the wizard's
   #                                   "generate encryption key" entry (key lands
