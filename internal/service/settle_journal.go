@@ -134,6 +134,20 @@ func openSettleJournal(dir string) (*settleJournal, error) {
 	return &settleJournal{dir: dir, path: path, f: f}, nil
 }
 
+// Close releases the active file. The journal lives as long as the process
+// does; only tests (TempDir cleanup) need to let go of it early — Windows
+// refuses to remove a directory while it holds an open file.
+func (j *settleJournal) Close() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.f == nil {
+		return nil
+	}
+	err := j.f.Close()
+	j.f = nil
+	return err
+}
+
 // OpenSettleJournal arms the crash floor. Callers treat an error as FATAL
 // (billing-integrity component unavailable) — the strict boot gate.
 func (s *BudgetService) OpenSettleJournal(dir string) error {
@@ -143,22 +157,6 @@ func (s *BudgetService) OpenSettleJournal(dir string) error {
 	}
 	s.journal = j
 	return nil
-}
-
-// CloseSettleJournal releases the active-file handle. Production never calls
-// it (the journal lives for the process lifetime); tests need it so
-// t.TempDir cleanup can delete the directory on Windows, where an open
-// handle locks the file (same constraint as the usage spool's Close).
-func (s *BudgetService) CloseSettleJournal() {
-	if s.journal == nil {
-		return
-	}
-	s.journal.mu.Lock()
-	defer s.journal.mu.Unlock()
-	if s.journal.f != nil {
-		s.journal.f.Close()
-		s.journal.f = nil
-	}
 }
 
 // append writes one intent to the ACTIVE file (never a sealed segment).
@@ -292,10 +290,10 @@ func (s *BudgetService) replaySegment(ctx context.Context, seg string, verify fu
 	if err != nil {
 		return nil, fmt.Errorf("segment open: %w", err)
 	}
-	// Close BEFORE the trailing os.Remove(seg): Windows refuses to delete a
-	// file with an open handle (defer would close only at return, after the
-	// remove already failed). The scanner is the only reader; the settle
-	// phase below never touches f.
+	// Covers the scan-error return below; the happy path closes explicitly
+	// right after the scan.
+	defer f.Close()
+
 	var lines []journalLine
 	seen := make(map[string]bool)
 	sc := bufio.NewScanner(f)
@@ -328,11 +326,14 @@ func (s *BudgetService) replaySegment(ctx context.Context, seg string, verify fu
 		lines = append(lines, l)
 	}
 	if err := sc.Err(); err != nil {
-		f.Close()
 		// Segment retained: scan error must not drop lines.
 		return nil, fmt.Errorf("segment scan: %w", err)
 	}
-	f.Close() // before Remove: Windows cannot delete an open file
+	// Release the handle before the segment is removed at the end of the
+	// replay: Windows refuses to delete an open file, and a handle held until
+	// the deferred close made every boot replay after an unclean shutdown
+	// retry the removal forever ("serving waits").
+	f.Close()
 
 	var kept []journalLine
 	for i := 0; i < len(lines); i += journalBatchSize {

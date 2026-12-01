@@ -19,6 +19,7 @@ type stubDriver struct {
 	version uint
 	dirty   bool
 	err     error
+	forced  []int // records SetVersion calls (Force)
 }
 
 func (d *stubDriver) Close() error                             { return nil }
@@ -27,7 +28,10 @@ func (d *stubDriver) Lock() error                              { return nil }
 func (d *stubDriver) Unlock() error                            { return nil }
 func (d *stubDriver) Run(io.Reader) error                      { return nil }
 func (d *stubDriver) Drop() error                              { return nil }
-func (d *stubDriver) SetVersion(version int, dirty bool) error { return nil }
+func (d *stubDriver) SetVersion(version int, dirty bool) error {
+	d.forced = append(d.forced, version)
+	return nil
+}
 func (d *stubDriver) Version() (int, bool, error) {
 	if d.err != nil {
 		return 0, false, d.err
@@ -58,33 +62,80 @@ func TestSkipForeignSchemaVersion(t *testing.T) {
 	t.Parallel()
 	// Chain provides 1 and 105, mirroring a community build whose tail is 105.
 	dir := writeChain(t, 1, 105)
+	// Full-shape chain: community 1,105 + 111-118 with the overlay gap 106-110.
+	gapDir := writeChain(t, 1, 105, 111, 118)
 
 	tests := []struct {
-		name    string
-		version uint
-		dirty   bool
-		err     error
-		skip    bool
+		name     string
+		dir      string
+		version  uint
+		dirty    bool
+		err      error
+		skip     bool
+		forcedTo int // expected Force target; 0 = no Force expected
 	}{
-		{name: "version in chain", version: 105, skip: false},
-		{name: "version ahead of chain (higher edition migrated)", version: 110, skip: true},
-		{name: "version below chain gap", version: 3, skip: true},
-		{name: "dirty state defers to Up", version: 110, dirty: true, skip: false},
-		{name: "fresh database defers to Up", version: 0, err: migrate.ErrNilVersion, skip: false},
+		{name: "version in chain", dir: dir, version: 105, skip: false},
+		{name: "version ahead of chain (higher edition migrated)", dir: dir, version: 110, skip: true},
+		{name: "foreign version in disjoint gap below chain max rebases to floor", dir: gapDir, version: 110, skip: false, forcedTo: 105},
+		{name: "foreign version below chain rebases to floor", dir: dir, version: 3, skip: false, forcedTo: 1},
+		{name: "dirty state defers to Up", dir: dir, version: 110, dirty: true, skip: false},
+		{name: "fresh database defers to Up", dir: dir, version: 0, err: migrate.ErrNilVersion, skip: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			m, err := migrate.NewWithDatabaseInstance("file://"+filepath.ToSlash(dir), "stub", &stubDriver{version: tc.version, dirty: tc.dirty, err: tc.err})
+			drv := &stubDriver{version: tc.version, dirty: tc.dirty, err: tc.err}
+			m, err := migrate.NewWithDatabaseInstance("file://"+filepath.ToSlash(tc.dir), "stub", drv)
 			if err != nil {
 				t.Fatalf("create migrator: %v", err)
 			}
-			skip, err := skipForeignSchemaVersion(m, dir)
+			skip, err := skipForeignSchemaVersion(m, tc.dir)
 			if err != nil {
 				t.Fatalf("skipForeignSchemaVersion: %v", err)
 			}
 			if skip != tc.skip {
 				t.Fatalf("skip = %v, want %v", skip, tc.skip)
+			}
+			if tc.forcedTo == 0 {
+				if len(drv.forced) != 0 {
+					t.Fatalf("unexpected Force calls: %v", drv.forced)
+				}
+			} else {
+				if len(drv.forced) != 1 || drv.forced[0] != tc.forcedTo {
+					t.Fatalf("Force calls = %v, want [%d]", drv.forced, tc.forcedTo)
+				}
+			}
+		})
+	}
+}
+
+func TestAssertSchemaVersionCurrent(t *testing.T) {
+	t.Parallel()
+	dir := writeChain(t, 1, 105, 111, 118)
+
+	tests := []struct {
+		name    string
+		version uint
+		dirty   bool
+		wantErr bool
+	}{
+		{name: "version at chain max", version: 118, wantErr: false},
+		{name: "version lags chain max", version: 105, wantErr: true},
+		{name: "dirty state", version: 118, dirty: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := migrate.NewWithDatabaseInstance("file://"+filepath.ToSlash(dir), "stub", &stubDriver{version: tc.version, dirty: tc.dirty})
+			if err != nil {
+				t.Fatalf("create migrator: %v", err)
+			}
+			err = assertSchemaVersionCurrent(m, dir)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}

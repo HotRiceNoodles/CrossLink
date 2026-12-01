@@ -28,8 +28,8 @@ import (
 // line, and not wedge the boot gate.
 func TestSettleJournal_T27_TornTailLine(t *testing.T) {
 	s, cal, rdb, path := newJournalHarness(t)
-	appendJournalLine(t, path, "key", "71", "t27-a", 2.0, time.Now().Unix())
-	appendJournalLine(t, path, "key", "71", "t27-b", 3.0, time.Now().Unix())
+	appendJournalLine(t, path, "key", "71", "2026-10", "t27-a", 2.0, time.Now().Unix())
+	appendJournalLine(t, path, "key", "71", "2026-10", "t27-b", 3.0, time.Now().Unix())
 	// Torn tail: first 17 bytes of a valid record, no newline.
 	full, _ := os.ReadFile(path)
 	torn := append(full, []byte(`{"scope":"key","target":"71","per`)...)
@@ -43,7 +43,7 @@ func TestSettleJournal_T27_TornTailLine(t *testing.T) {
 	if st.Total != 2 || st.Recovered != 2 || st.Expired != 0 {
 		t.Fatalf("T27 total=%d recovered=%d expired=%d, want 2/2/0 (torn line is NOT a recovered intent)", st.Total, st.Recovered, st.Expired)
 	}
-	settled, _ := rdb.Get(context.Background(), "budgetset:key:71:"+PeriodKey("monthly")).Float64()
+	settled, _ := rdb.Get(context.Background(), "budgetset:key:71:2026-10").Float64()
 	if settled != 5.0 {
 		t.Fatalf("T27 settled=%v want 5.0 (complete lines only)", settled)
 	}
@@ -57,14 +57,14 @@ func TestSettleJournal_T27_TornTailLine(t *testing.T) {
 func TestSettleJournal_T28_MidFileGarbage(t *testing.T) {
 	s, cal, rdb, path := newJournalHarness(t)
 	now := time.Now().Unix()
-	appendJournalLine(t, path, "key", "72", "t28-a", 1.0, now)
+	appendJournalLine(t, path, "key", "72", "2026-10", "t28-a", 1.0, now)
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.WriteString("not-json-at-all\n\x00\x01garbage\n")
 	f.Close()
-	appendJournalLine(t, path, "key", "72", "t28-b", 4.0, now)
+	appendJournalLine(t, path, "key", "72", "2026-10", "t28-b", 4.0, now)
 	st, err := s.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if err != nil {
 		t.Fatalf("T28 round: %v", err)
@@ -72,7 +72,7 @@ func TestSettleJournal_T28_MidFileGarbage(t *testing.T) {
 	if st.Total != 2 || st.Recovered != 2 {
 		t.Fatalf("T28 total=%d recovered=%d, want 2/2 (garbage lines dropped)", st.Total, st.Recovered)
 	}
-	settled, _ := rdb.Get(context.Background(), "budgetset:key:72:"+PeriodKey("monthly")).Float64()
+	settled, _ := rdb.Get(context.Background(), "budgetset:key:72:2026-10").Float64()
 	if settled != 5.0 {
 		t.Fatalf("T28 settled=%v want 5.0", settled)
 	}
@@ -97,7 +97,7 @@ func TestSettleJournal_T29_UnwrittenTailHealsViaCalibration(t *testing.T) {
 	if err := s.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.CloseSettleJournal)
+	t.Cleanup(func() { _ = s.journal.Close() })
 	cal := NewBudgetCalibrationService(db, rdb)
 	cal.SetLiveIntentCheck(func(time.Duration) int64 { return 0 })
 
@@ -114,7 +114,7 @@ func TestSettleJournal_T29_UnwrittenTailHealsViaCalibration(t *testing.T) {
 	if _, err := s.SettleJournalRound(context.Background(), cal, 5*time.Second); err != nil {
 		t.Fatalf("T29 empty round: %v", err)
 	}
-	b0, _ := rdb.Get(context.Background(), fmt.Sprintf("budget:team:%d:"+PeriodKey("monthly"), tid)).Float64()
+	b0, _ := rdb.Get(context.Background(), fmt.Sprintf("budget:team:%d:2026-10", tid)).Float64()
 	if b0 != 0 {
 		t.Fatalf("T29 pre-calibration budget=%v want 0 (journal never had the line)", b0)
 	}
@@ -124,11 +124,11 @@ func TestSettleJournal_T29_UnwrittenTailHealsViaCalibration(t *testing.T) {
 		t.Fatal("T29 lock")
 	}
 	start, end := periodBoundaries("monthly")
-	if _, err := cal.calibrateTarget(context.Background(), token, "team", tid, PeriodKey("monthly"), "monthly", start, end); err != nil {
+	if _, err := cal.calibrateTarget(context.Background(), token, "team", tid, "2026-10", "monthly", start, end); err != nil {
 		t.Fatalf("T29 calibrate: %v", err)
 	}
 	rel()
-	b1, _ := rdb.Get(context.Background(), fmt.Sprintf("budget:team:%d:"+PeriodKey("monthly"), tid)).Float64()
+	b1, _ := rdb.Get(context.Background(), fmt.Sprintf("budget:team:%d:2026-10", tid)).Float64()
 	if b1 != 6.0 {
 		t.Fatalf("T29 post-calibration budget=%v want 6.0 (unwritten tail heals via DB, exactly once)", b1)
 	}
@@ -136,7 +136,7 @@ func TestSettleJournal_T29_UnwrittenTailHealsViaCalibration(t *testing.T) {
 		t.Fatalf("T29 healed row must carry a settledmark (idempotent against any late owner)")
 	}
 	// A late journal line for the SAME row (re-discovered tail) must no-op.
-	appendJournalLine(t, s.journal.path, "team", "73", "t29-lost", 6.0, time.Now().Unix())
+	appendJournalLine(t, s.journal.path, "team", "73", "2026-10", "t29-lost", 6.0, time.Now().Unix())
 	st, rerr := s.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if rerr != nil {
 		t.Fatalf("T29 late round: %v", rerr)
@@ -144,7 +144,7 @@ func TestSettleJournal_T29_UnwrittenTailHealsViaCalibration(t *testing.T) {
 	if st.Recovered != 0 {
 		t.Fatalf("T29 late round recovered=%d want 0 (mark shields the re-found line)", st.Recovered)
 	}
-	b2, _ := rdb.Get(context.Background(), fmt.Sprintf("budget:team:%d:"+PeriodKey("monthly"), tid)).Float64()
+	b2, _ := rdb.Get(context.Background(), fmt.Sprintf("budget:team:%d:2026-10", tid)).Float64()
 	if b2 != 6.0 {
 		t.Fatalf("T29 final budget=%v want 6.0", b2)
 	}

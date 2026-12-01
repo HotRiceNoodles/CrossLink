@@ -104,8 +104,11 @@ func (m *MySQLDialect) RunMigrations(ctx context.Context) error {
 		if err := mg.Up(); err != nil && err != migrate.ErrNoChange {
 			return fmt.Errorf("run migrations: %w", err)
 		}
+		if err := assertSchemaVersionCurrent(mg, m.MigrationDir()); err != nil {
+			return err
+		}
+		slog.Info("database migrated successfully", "driver", m.Name())
 	}
-	slog.Info("database migrated successfully", "driver", m.Name())
 	return nil
 }
 

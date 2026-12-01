@@ -108,6 +108,9 @@ func (p *PostgresDialect) RunMigrations(ctx context.Context) error {
 		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 			return fmt.Errorf("run migrations: %w", err)
 		}
+		if err := assertSchemaVersionCurrent(m, p.MigrationDir()); err != nil {
+			return err
+		}
 	}
 	return nil
 }

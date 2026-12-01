@@ -199,15 +199,18 @@ func ValidateModelExtensionConfig(raw json.RawMessage) error {
 	return validateRetryConfig(raw)
 }
 
-// validateCachePricing checks the prompt-cache price multipliers of a mapping's
-// extra_config (read by service.CachePricingOf). A value that is not a
-// positive number is refused instead of silently falling back to the route
-// default: pricing config must not be dropped on a typo. Decoded as `any` for
-// the same reason as validateRetryConfig.
+// validateCachePricing checks the cache price multipliers of a mapping's
+// extra_config: the prompt-cache read/write pair (read by
+// service.CachePricingOf) and the response-cache HIT multiplier (read by
+// service.CacheHitMultiplierOf). A value that is not a positive number is
+// refused instead of silently falling back to the default: pricing config
+// must not be dropped on a typo. Decoded as `any` for the same reason as
+// validateRetryConfig.
 func validateCachePricing(raw json.RawMessage) error {
 	var cp struct {
 		CacheReadMultiplier  any `json:"cache_read_multiplier"`
 		CacheWriteMultiplier any `json:"cache_write_multiplier"`
+		CacheHitMultiplier   any `json:"cache_hit_multiplier"`
 	}
 	if err := json.Unmarshal(raw, &cp); err != nil {
 		return nil // unreachable with `any` fields; same lane rule as the caller
@@ -218,6 +221,7 @@ func validateCachePricing(raw json.RawMessage) error {
 	}{
 		{"cache_read_multiplier", cp.CacheReadMultiplier},
 		{"cache_write_multiplier", cp.CacheWriteMultiplier},
+		{"cache_hit_multiplier", cp.CacheHitMultiplier},
 	} {
 		if k.value == nil {
 			continue

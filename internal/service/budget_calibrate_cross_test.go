@@ -160,7 +160,7 @@ func TestCalibrateCross_X2_ExpiredForeignIntentConvergesViaFar(t *testing.T) {
 	if err := s.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.CloseSettleJournal) // Windows: release the journal handle for TempDir cleanup
+	t.Cleanup(func() { _ = s.journal.Close() })
 	cal := NewBudgetCalibrationService(db, rdb)
 	cal.SetLiveIntentCheck(func(time.Duration) int64 { return 0 })
 
@@ -188,7 +188,7 @@ func TestCalibrateCross_X2_ExpiredForeignIntentConvergesViaFar(t *testing.T) {
 	}
 	// Late boot replay of the expired line: the journal round must
 	// classify it EXPIRED (calibration owns the heal), not apply it.
-	appendJournalLine(t, s.journal.path, "team", fmt.Sprintf("%d", tid), "x2-dead-1", 3.0, oldT.Unix())
+	appendJournalLine(t, s.journal.path, "team", fmt.Sprintf("%d", tid), pk, "x2-dead-1", 3.0, oldT.Unix())
 	st, rerr := s.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if rerr != nil {
 		t.Fatalf("X2 round: %v", rerr)

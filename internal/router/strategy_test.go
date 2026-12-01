@@ -231,9 +231,10 @@ func TestValidateRetryConfig(t *testing.T) {
 	}
 }
 
-// Write half of prompt-cache pricing: a multiplier that is not a positive
-// number is refused, so a typo can never silently drop a configured discount
-// back to the route default.
+// Write half of cache pricing: a multiplier that is not a positive number is
+// refused, so a typo can never silently drop a configured discount back to
+// the default. Covers the prompt-cache read/write pair and the response-cache
+// HIT multiplier.
 func TestValidateCachePricing(t *testing.T) {
 	ok := []string{
 		``,
@@ -242,6 +243,10 @@ func TestValidateCachePricing(t *testing.T) {
 		`{"cache_write_multiplier":1.25}`,
 		`{"cache_read_multiplier":0.1,"cache_write_multiplier":2,"service_tier_multipliers":{"priority":1.5}}`,
 		`{"cache_read_multiplier":null,"cache_write_multiplier":null}`,
+		`{"cache_hit_multiplier":0.5}`,
+		// a HIT may be priced above list (a surcharge), only non-positive values are refused
+		`{"cache_hit_multiplier":1.2}`,
+		`{"cache_hit_multiplier":null}`,
 	}
 	for _, raw := range ok {
 		assert.NoError(t, ValidateModelExtensionConfig(json.RawMessage(raw)), raw)
@@ -253,8 +258,12 @@ func TestValidateCachePricing(t *testing.T) {
 		`{"cache_write_multiplier":0}`:    "cache_write_multiplier: must be > 0 (got 0)",
 		`{"cache_read_multiplier":"0.5"}`: "cache_read_multiplier: must be a number (got string)",
 		`{"cache_write_multiplier":true}`: "cache_write_multiplier: must be a number (got bool)",
+		`{"cache_hit_multiplier":0}`:      "cache_hit_multiplier: must be > 0 (got 0)",
+		`{"cache_hit_multiplier":-0.5}`:   "cache_hit_multiplier: must be > 0 (got -0.5)",
+		`{"cache_hit_multiplier":"1"}`:    "cache_hit_multiplier: must be a number (got string)",
 		// read is checked first, so the reported key is stable
 		`{"cache_read_multiplier":0,"cache_write_multiplier":0}`: "cache_read_multiplier: must be > 0 (got 0)",
+		`{"cache_read_multiplier":0.5,"cache_hit_multiplier":0}`: "cache_hit_multiplier: must be > 0 (got 0)",
 	}
 	for raw, want := range bad {
 		err := ValidateModelExtensionConfig(json.RawMessage(raw))

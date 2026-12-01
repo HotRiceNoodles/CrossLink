@@ -40,20 +40,20 @@ func newJournalHarness(t *testing.T) (*BudgetService, *BudgetCalibrationService,
 	if err := s.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatalf("journal open: %v", err)
 	}
-	t.Cleanup(s.CloseSettleJournal)
+	t.Cleanup(func() { _ = s.journal.Close() })
 	cal := NewBudgetCalibrationService(nil, nil)
 	cal.rdb = rdb
 	return s, cal, rdb, s.journal.path
 }
 
-func appendJournalLine(t *testing.T, path, scope, target, reqID string, cost float64, ts int64) {
+func appendJournalLine(t *testing.T, path, scope, target, pk, reqID string, cost float64, ts int64) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		t.Fatalf("append: %v", err)
 	}
 	defer f.Close()
-	b, _ := json.Marshal(journalLine{Scope: scope, Target: target, Period: "monthly", Pk: PeriodKey("monthly"),
+	b, _ := json.Marshal(journalLine{Scope: scope, Target: target, Period: "monthly", Pk: pk,
 		ReqID: reqID, Cost: cost, Ts: ts, Version: 1})
 	f.Write(append(b, '\n'))
 }
@@ -64,7 +64,7 @@ func TestSettleJournal_T17_StreamsPastTwentyThousand(t *testing.T) {
 	now := time.Now().Unix()
 	var sb strings.Builder
 	for i := 0; i < 25000; i++ {
-		b, _ := json.Marshal(journalLine{Scope: "key", Target: "7", Period: "monthly", Pk: PeriodKey("monthly"),
+		b, _ := json.Marshal(journalLine{Scope: "key", Target: "7", Period: "monthly", Pk: "2026-10",
 			ReqID: fmt.Sprintf("id-%05d", i), Cost: 0.001, Ts: now, Version: 1})
 		sb.Write(append(b, '\n'))
 	}
@@ -78,7 +78,7 @@ func TestSettleJournal_T17_StreamsPastTwentyThousand(t *testing.T) {
 	if st.Total != 25000 || st.Recovered != 25000 || st.KeptForRetry != 0 {
 		t.Fatalf("T17: total=%d recovered=%d kept=%d, want 25000/25000/0", st.Total, st.Recovered, st.KeptForRetry)
 	}
-	settled, _ := rdb.Get(context.Background(), "budgetset:key:7:"+PeriodKey("monthly")).Float64()
+	settled, _ := rdb.Get(context.Background(), "budgetset:key:7:2026-10").Float64()
 	if d := settled - 25.0; d < -1e-6 || d > 1e-6 {
 		t.Fatalf("T17 settled=%v want 25.0 (25000x0.001)", settled)
 	}
@@ -92,8 +92,8 @@ func TestSettleJournal_T17_StreamsPastTwentyThousand(t *testing.T) {
 func TestSettleJournal_T18_GuardWindowExpiry(t *testing.T) {
 	s, cal, rdb, path := newJournalHarness(t)
 	old := time.Now().Add(-3 * time.Hour).Unix() // guard ~= 71m with markerTTL=1m
-	appendJournalLine(t, path, "key", "8", "old-1", 5.0, old)
-	appendJournalLine(t, path, "key", "8", "new-1", 2.0, time.Now().Unix())
+	appendJournalLine(t, path, "key", "8", "2026-10", "old-1", 5.0, old)
+	appendJournalLine(t, path, "key", "8", "2026-10", "new-1", 2.0, time.Now().Unix())
 	st, err := s.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if err != nil {
 		t.Fatalf("round: %v", err)
@@ -101,7 +101,7 @@ func TestSettleJournal_T18_GuardWindowExpiry(t *testing.T) {
 	if st.Expired != 1 || st.Recovered != 1 {
 		t.Fatalf("T18: expired=%d recovered=%d, want 1/1", st.Expired, st.Recovered)
 	}
-	settled, _ := rdb.Get(context.Background(), "budgetset:key:8:"+PeriodKey("monthly")).Float64()
+	settled, _ := rdb.Get(context.Background(), "budgetset:key:8:2026-10").Float64()
 	if d := settled - 2.0; d < -1e-9 || d > 1e-9 {
 		t.Fatalf("T18 settled=%v want exactly 2.0 (expired line NOT applied)", settled)
 	}
@@ -111,8 +111,8 @@ func TestSettleJournal_T18_GuardWindowExpiry(t *testing.T) {
 // never interpreted as mark-absent (double-apply) or mark-present (loss).
 func TestSettleJournal_T19_RedisReadErrorKeepsLines(t *testing.T) {
 	s, cal, _, path := newJournalHarness(t)
-	appendJournalLine(t, path, "key", "9", "keep-1", 1.0, time.Now().Unix())
-	appendJournalLine(t, path, "key", "9", "keep-2", 1.0, time.Now().Unix())
+	appendJournalLine(t, path, "key", "9", "2026-10", "keep-1", 1.0, time.Now().Unix())
+	appendJournalLine(t, path, "key", "9", "2026-10", "keep-2", 1.0, time.Now().Unix())
 	dead := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	t.Cleanup(func() { dead.Close() })
 	s.rdb = dead
@@ -129,7 +129,7 @@ func TestSettleJournal_T19_RedisReadErrorKeepsLines(t *testing.T) {
 // T20: replay defers (loud error) while a calibrator holds the lock.
 func TestSettleJournal_T20_LockMutualExclusion(t *testing.T) {
 	s, cal, _, path := newJournalHarness(t)
-	appendJournalLine(t, path, "key", "10", "race-1", 1.0, time.Now().Unix())
+	appendJournalLine(t, path, "key", "10", "2026-10", "race-1", 1.0, time.Now().Unix())
 	_, release, err := cal.acquireCalibrationLock(context.Background())
 	if err != nil || release == nil {
 		t.Fatalf("calibrator could not take the lock: %v (release nil: %v)", err, release == nil)
@@ -153,12 +153,12 @@ func TestSettleJournal_T20_LockMutualExclusion(t *testing.T) {
 func TestSettleJournal_T21_NoDBDependency(t *testing.T) {
 	s, cal, rdb, path := newJournalHarness(t)
 	// cal.db is nil in this harness already.
-	appendJournalLine(t, path, "team", "11", "nodb-1", 3.0, time.Now().Unix())
+	appendJournalLine(t, path, "team", "11", "2026-10", "nodb-1", 3.0, time.Now().Unix())
 	st, err := s.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if err != nil || st.Recovered != 1 {
 		t.Fatalf("T21: %+v %v", st, err)
 	}
-	v, _ := rdb.Get(context.Background(), "budgetset:team:11:"+PeriodKey("monthly")).Float64()
+	v, _ := rdb.Get(context.Background(), "budgetset:team:11:2026-10").Float64()
 	if v != 3.0 {
 		t.Fatalf("T21 settled=%v want 3.0", v)
 	}
@@ -168,14 +168,14 @@ func TestSettleJournal_T21_NoDBDependency(t *testing.T) {
 // and counters stay exactly once.
 func TestSettleJournal_T22_Idempotent(t *testing.T) {
 	s, cal, rdb, path := newJournalHarness(t)
-	appendJournalLine(t, path, "org", "12", "idem-1", 0.5, time.Now().Unix())
+	appendJournalLine(t, path, "org", "12", "2026-10", "idem-1", 0.5, time.Now().Unix())
 	for i := 0; i < 2; i++ {
 		if _, err := s.SettleJournalRound(context.Background(), cal, 5*time.Second); err != nil {
 			t.Fatalf("round %d: %v", i, err)
 		}
-		appendJournalLine(t, path, "org", "12", "idem-1", 0.5, time.Now().Unix())
+		appendJournalLine(t, path, "org", "12", "2026-10", "idem-1", 0.5, time.Now().Unix())
 	}
-	v, _ := rdb.Get(context.Background(), "budgetset:org:12:"+PeriodKey("monthly")).Float64()
+	v, _ := rdb.Get(context.Background(), "budgetset:org:12:2026-10").Float64()
 	if v != 0.5 {
 		t.Fatalf("T22 settled=%v want 0.5 (exactly once)", v)
 	}
@@ -234,7 +234,7 @@ func countJournalLinesAll(t *testing.T, path string) int {
 func TestSettleJournal_T23_ConcurrentAppendDuringReplayNoLoss(t *testing.T) {
 	s, cal, rdb, _ := newJournalHarness(t)
 	for i := 0; i < 300; i++ {
-		if err := s.journal.append(settleRetryTask{scope: "key", targetID: "20", period: "monthly", pk: PeriodKey("monthly"), reqID: fmt.Sprintf("pre-%03d", i), cost: 0.001}); err != nil {
+		if err := s.journal.append(settleRetryTask{scope: "key", targetID: "20", period: "monthly", pk: "2026-10", reqID: fmt.Sprintf("pre-%03d", i), cost: 0.001}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -242,7 +242,7 @@ func TestSettleJournal_T23_ConcurrentAppendDuringReplayNoLoss(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < 500; i++ {
-			_ = s.journal.append(settleRetryTask{scope: "key", targetID: "20", period: "monthly", pk: PeriodKey("monthly"), reqID: fmt.Sprintf("live-%03d", i), cost: 0.001})
+			_ = s.journal.append(settleRetryTask{scope: "key", targetID: "20", period: "monthly", pk: "2026-10", reqID: fmt.Sprintf("live-%03d", i), cost: 0.001})
 			time.Sleep(200 * time.Microsecond)
 		}
 	}()
@@ -256,7 +256,7 @@ func TestSettleJournal_T23_ConcurrentAppendDuringReplayNoLoss(t *testing.T) {
 	if n := countJournalLinesAll(t, s.journal.path); n != 0 {
 		t.Fatalf("T23 journal still holds %d lines (lost or undrained)", n)
 	}
-	settled, _ := rdb.Get(context.Background(), "budgetset:key:20:"+PeriodKey("monthly")).Float64()
+	settled, _ := rdb.Get(context.Background(), "budgetset:key:20:2026-10").Float64()
 	if d := settled - 0.8; d < -1e-6 || d > 1e-6 {
 		t.Fatalf("T23 settled=%v want 0.8 (800 x 0.001, none lost none doubled)", settled)
 	}
@@ -289,7 +289,7 @@ func TestSettleJournal_T24_RaiseCertificationBlocksDoubleApply(t *testing.T) {
 	if rel24 == nil {
 		t.Fatal("T24 lock")
 	}
-	spent, cerr := cal.calibrateTarget(context.Background(), tok24, "team", 21, PeriodKey("monthly"), "monthly", start, end)
+	spent, cerr := cal.calibrateTarget(context.Background(), tok24, "team", 21, "2026-10", "monthly", start, end)
 	rel24() // release BEFORE the journal round needs the same lock
 	if cerr != nil {
 		t.Fatalf("T24 calibrateTarget: %v", cerr)
@@ -300,7 +300,7 @@ func TestSettleJournal_T24_RaiseCertificationBlocksDoubleApply(t *testing.T) {
 	if rdb.Exists(context.Background(), settledMarkKey("team", "21", "absorbed-1")).Val() != 1 {
 		t.Fatal("T24 atomic page did not certify the absorbed row")
 	}
-	budget, _ := rdb.Get(context.Background(), "budget:team:21:"+PeriodKey("monthly")).Float64()
+	budget, _ := rdb.Get(context.Background(), "budget:team:21:2026-10").Float64()
 	if budget != 2.0 {
 		t.Fatalf("T24 budget=%v want 2.0 (raise and mark in one invocation)", budget)
 	}
@@ -309,8 +309,8 @@ func TestSettleJournal_T24_RaiseCertificationBlocksDoubleApply(t *testing.T) {
 	if err := s.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.CloseSettleJournal)
-	appendJournalLine(t, s.journal.path, "team", "21", "absorbed-1", 2.0, time.Now().Unix())
+	t.Cleanup(func() { _ = s.journal.Close() })
+	appendJournalLine(t, s.journal.path, "team", "21", "2026-10", "absorbed-1", 2.0, time.Now().Unix())
 	st, rerr := s.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if rerr != nil {
 		t.Fatalf("T24 round: %v", rerr)
@@ -318,7 +318,7 @@ func TestSettleJournal_T24_RaiseCertificationBlocksDoubleApply(t *testing.T) {
 	if st.AlreadyMarked != 1 || st.Recovered != 0 {
 		t.Fatalf("T24 stats=%+v, want already=1 recovered=0 (certified row NOT re-applied)", st)
 	}
-	budget2, _ := rdb.Get(context.Background(), "budget:team:21:"+PeriodKey("monthly")).Float64()
+	budget2, _ := rdb.Get(context.Background(), "budget:team:21:2026-10").Float64()
 	if budget2 != 2.0 {
 		t.Fatalf("T24 budget after replay=%v want 2.0 (replay added nothing)", budget2)
 	}
@@ -330,7 +330,7 @@ func TestSettleJournal_T24_RaiseCertificationBlocksDoubleApply(t *testing.T) {
 func TestSettleJournal_T25_LeaseLostAbortsKept(t *testing.T) {
 	s, cal, rdb, _ := newJournalHarness(t)
 	for i := 0; i < 3; i++ {
-		appendJournalLine(t, s.journal.path, "key", "22", fmt.Sprintf("lease-%d", i), 1.0, time.Now().Unix())
+		appendJournalLine(t, s.journal.path, "key", "22", "2026-10", fmt.Sprintf("lease-%d", i), 1.0, time.Now().Unix())
 	}
 	corrupted := false
 	journalBatchProbe = func() {
@@ -353,7 +353,7 @@ func TestSettleJournal_T25_LeaseLostAbortsKept(t *testing.T) {
 	if _, err := s.SettleJournalRound(context.Background(), cal, 5*time.Second); err != nil {
 		t.Fatalf("T25 second round: %v", err)
 	}
-	settled, _ := rdb.Get(context.Background(), "budgetset:key:22:"+PeriodKey("monthly")).Float64()
+	settled, _ := rdb.Get(context.Background(), "budgetset:key:22:2026-10").Float64()
 	if settled != 3.0 {
 		t.Fatalf("T25 settled=%v want 3.0 after retry", settled)
 	}
@@ -363,7 +363,7 @@ func TestSettleJournal_T25_LeaseLostAbortsKept(t *testing.T) {
 // is unavailable and completes once it is.
 func TestSettleJournal_T26_BootGateWaitsForLock(t *testing.T) {
 	s, cal, _, _ := newJournalHarness(t)
-	appendJournalLine(t, s.journal.path, "key", "23", "gate-1", 1.0, time.Now().Unix())
+	appendJournalLine(t, s.journal.path, "key", "23", "2026-10", "gate-1", 1.0, time.Now().Unix())
 	_, release, err := cal.acquireCalibrationLock(context.Background())
 	if err != nil || release == nil {
 		t.Fatalf("take lock: %v", err)

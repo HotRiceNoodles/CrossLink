@@ -23,7 +23,8 @@ func (f codexAcceptanceCache) MaxBodySize() int { return 1 << 20 }
 func (f codexAcceptanceCache) GetModelCacheConfig(context.Context, string) (time.Duration, bool) {
 	return 0, false
 }
-func (f codexAcceptanceCache) GetTTLForEndpoint(string) time.Duration { return time.Minute }
+func (f codexAcceptanceCache) GetCacheHitMultiplier(context.Context, string) float64 { return 1 }
+func (f codexAcceptanceCache) GetTTLForEndpoint(string) time.Duration                { return time.Minute }
 func (f codexAcceptanceCache) Get(context.Context, string) (*service.CacheEntry, bool) {
 	// Priced: this test targets the guardrail re-check, not the unpriced
 	// legacy-entry bypass; a priced entry reaches the guardrail branch.
