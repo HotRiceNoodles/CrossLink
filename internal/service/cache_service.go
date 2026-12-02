@@ -257,22 +257,39 @@ func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, bod
 		OutputPrice: outputPrice,
 		Priced:      true,
 	}
-	// Extract token usage from response body for cache hit accounting
+	// Extract token usage from response body for cache hit accounting.
+	// OpenAI prompt_tokens already includes cached tokens; Anthropic
+	// input_tokens excludes cache reads/writes (and compaction iterations live
+	// in usage.iterations), so fold them into the gateway's unified total.
 	var usageProbe struct {
 		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-			InputTokens      int `json:"input_tokens"`
-			OutputTokens     int `json:"output_tokens"`
+			PromptTokens             int `json:"prompt_tokens"`
+			CompletionTokens         int `json:"completion_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			Iterations               []struct {
+				InputTokens              int `json:"input_tokens"`
+				OutputTokens             int `json:"output_tokens"`
+				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+			} `json:"iterations"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal(body, &usageProbe) == nil {
-		if usageProbe.Usage.PromptTokens > 0 || usageProbe.Usage.CompletionTokens > 0 {
-			entry.InputTokens = usageProbe.Usage.PromptTokens
-			entry.OutputTokens = usageProbe.Usage.CompletionTokens
-		} else if usageProbe.Usage.InputTokens > 0 || usageProbe.Usage.OutputTokens > 0 {
-			entry.InputTokens = usageProbe.Usage.InputTokens
-			entry.OutputTokens = usageProbe.Usage.OutputTokens
+		u := usageProbe.Usage
+		if u.PromptTokens > 0 || u.CompletionTokens > 0 {
+			entry.InputTokens = u.PromptTokens
+			entry.OutputTokens = u.CompletionTokens
+		} else if len(u.Iterations) > 0 {
+			for _, it := range u.Iterations {
+				entry.InputTokens += it.InputTokens + it.CacheReadInputTokens + it.CacheCreationInputTokens
+				entry.OutputTokens += it.OutputTokens
+			}
+		} else if u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+			entry.InputTokens = u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+			entry.OutputTokens = u.OutputTokens
 		}
 	}
 	data, err := json.Marshal(entry)

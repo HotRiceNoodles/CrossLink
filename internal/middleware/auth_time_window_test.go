@@ -222,10 +222,9 @@ func TestAuth_TimeWindowEnforcedOnReplayPath(t *testing.T) {
 
 func TestAuth_TimeWindowDeniedRendersKeyWallClock(t *testing.T) {
 	ks, rdb, _, plain := newTimeWindowTestEnv(t)
-	// The denial message must name the opening instant in the key holder's
-	// wall clock (Asia/Shanghai), not raw UTC. next is relative to now — a
-	// hardcoded date rots the test the day after it was written.
-	next := time.Now().UTC().Add(90 * time.Minute).Truncate(time.Second)
+	// 2026-11-24T01:00Z == 09:00 Asia/Shanghai: the denial message must name
+	// the opening instant in the key holder's wall clock, not raw UTC.
+	next := time.Date(2026, 11, 24, 1, 0, 0, 0, time.UTC)
 	r := setupRouter()
 	r.Use(Auth("", ks, rdb, service.NoopPolicy{}, &stubWindowPolicy{err: &service.TimeWindowError{NextOpen: next, TZ: "Asia/Shanghai"}}, nil))
 	r.GET("/test", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
@@ -234,8 +233,7 @@ func TestAuth_TimeWindowDeniedRendersKeyWallClock(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403, got %d body=%s", w.Code, w.Body.String())
 	}
-	wantWallClock := next.In(time.FixedZone("CST", 8*3600)).Format(time.RFC3339)
-	if !strings.Contains(w.Body.String(), wantWallClock) {
-		t.Fatalf("message must render the next open in the key's zone (%s): %s", wantWallClock, w.Body.String())
+	if !strings.Contains(w.Body.String(), "2026-11-24T09:00:00+08:00") {
+		t.Fatalf("message must render the next open in the key's zone (+08:00): %s", w.Body.String())
 	}
 }

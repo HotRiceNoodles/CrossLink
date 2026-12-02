@@ -83,12 +83,21 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 			inputPrice, _ := inPrice.(float64)
 			outputPrice, _ := outPrice.(float64)
 
-			var cost float64
+			var upstreamCost float64
 			if precomputedCost, exists := c.Get("cost"); exists {
-				cost = precomputedCost.(float64)
+				upstreamCost = precomputedCost.(float64)
 			} else {
-				cost = inputPrice*float64(inputTokens)/1000 + outputPrice*float64(outputTokens)/1000
+				upstreamCost = inputPrice*float64(inputTokens)/1000 + outputPrice*float64(outputTokens)/1000
 			}
+			// Budgets are controlled on the customer-billable basis
+			// (upstreamCost × api_key.price_multiplier, default 1.0), matching
+			// usage_logs.billable_cost, Portal remaining balance, and
+			// KeyUsageSummary.
+			priceMult := apiKey.PriceMultiplier
+			if priceMult <= 0 {
+				priceMult = 1.0
+			}
+			cost := upstreamCost * priceMult
 
 			// C5: if a pre-request reservation was made, reconcile each counter by
 			// (actual - reserved) instead of adding the full actual cost on top. This
@@ -189,18 +198,25 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 					orgPd, _ := c.Get("org_budget_period")
 					if orgPeriod, ok := orgPd.(string); ok && orgPeriod != "" {
 						applyBudgetDelta(budgetSvc, bgCtx, "org", fmt.Sprintf("%d", orgID), orgPeriod, cost, reservations, c.GetString("request_id"))
-						go func() {
-							defer func() { recover() }()
-							// Bounded ctx (matches the key/team alert branches):
-							// an un-timed Background goroutine piles up when the
-							// DB or alert path hangs.
-							orgCtx, orgCancel := context.WithTimeout(context.Background(), 30*time.Second)
-							defer orgCancel()
-							org := orgCache.Get(orgCtx, orgID)
-							if org != nil && org.BudgetLimit > 0 {
-								alertSvc.CheckAndAlert(orgCtx, "org", fmt.Sprintf("%d", orgID), orgPeriod, cost, org.BudgetLimit)
-							}
-						}()
+						if alertSvc != nil {
+							go func() {
+								defer func() { recover() }()
+								// Bounded ctx (matches the key/team alert branches):
+								// an un-timed Background goroutine piles up when the
+								// DB or alert path hangs.
+								orgCtx, orgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+								defer orgCancel()
+								org := orgCache.Get(orgCtx, orgID)
+								if org != nil && org.BudgetLimit > 0 {
+									// Thresholds compare the PERIOD's cumulative spend
+									// (same contract as the key/team alerts), never this
+									// request's own cost.
+									spent, limit, _ := budgetSvc.CheckBudget(orgCtx, "org",
+										fmt.Sprintf("%d", orgID), orgPeriod, org.BudgetLimit)
+									alertSvc.CheckAndAlert(orgCtx, "org", fmt.Sprintf("%d", orgID), orgPeriod, spent, limit)
+								}
+							}()
+						}
 					}
 				}
 			}
@@ -321,16 +337,22 @@ func AdminReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc s
 				orgPd, _ := c.Get("org_budget_period")
 				if orgPeriod, ok := orgPd.(string); ok && orgPeriod != "" {
 					budgetSvc.ReportUsage(bgCtx, "org", fmt.Sprintf("%d", orgID), orgPeriod, cost)
-					go func() {
-						defer func() { recover() }()
-						// Bounded ctx (matches the key/team alert branches).
-						orgCtx, orgCancel := context.WithTimeout(context.Background(), 30*time.Second)
-						defer orgCancel()
-						org := orgCache.Get(orgCtx, orgID)
-						if org != nil && org.BudgetLimit > 0 {
-							alertSvc.CheckAndAlert(orgCtx, "org", fmt.Sprintf("%d", orgID), orgPeriod, cost, org.BudgetLimit)
-						}
-					}()
+					if alertSvc != nil {
+						go func() {
+							defer func() { recover() }()
+							// Bounded ctx (matches the key/team alert branches).
+							orgCtx, orgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+							defer orgCancel()
+							org := orgCache.Get(orgCtx, orgID)
+							if org != nil && org.BudgetLimit > 0 {
+								// Thresholds compare the period's cumulative spend,
+								// not this request's own cost.
+								spent, limit, _ := budgetSvc.CheckBudget(orgCtx, "org",
+									fmt.Sprintf("%d", orgID), orgPeriod, org.BudgetLimit)
+								alertSvc.CheckAndAlert(orgCtx, "org", fmt.Sprintf("%d", orgID), orgPeriod, spent, limit)
+							}
+						}()
+					}
 				}
 			}
 		}

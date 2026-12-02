@@ -88,7 +88,8 @@ func TestUsageStats_CacheBreakdown(t *testing.T) {
 	var resp struct {
 		Data struct {
 			cacheAggregates
-			CacheDiscountRows int64 `json:"cache_discount_rows"`
+			PromptCacheInputTokens int64 `json:"prompt_cache_input_tokens"`
+			CacheDiscountRows      int64 `json:"cache_discount_rows"`
 			// response-cache share of the same window
 			CacheHitRequests     int64   `json:"cache_hit_requests"`
 			CacheHitDiscount     float64 `json:"cache_hit_discount"`
@@ -97,6 +98,7 @@ func TestUsageStats_CacheBreakdown(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	assert.Equal(t, int64(2324), resp.Data.InputTokens)
+	assert.Equal(t, int64(2300), resp.Data.PromptCacheInputTokens, "upstream-only input (A 1000 + B 800 + C 500), excluding response-cache HIT rows D/E")
 	assert.Equal(t, int64(1000), resp.Data.CacheReadTokens, "400 + 600")
 	assert.Equal(t, int64(100), resp.Data.CacheCreationTokens)
 	assert.Equal(t, int64(2), resp.Data.CacheRequests, "requests with a cache read")

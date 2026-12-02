@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/crosslink/internal/admission"
 	"github.com/crosslink/internal/debug/upstream"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/model"
@@ -359,6 +360,12 @@ func (p *AnthropicProvider) mergeOutputConfig(ctx context.Context, ext *domain.P
 	if !ok || len(raw) == 0 {
 		return body
 	}
+	// An openai-inbound request carries its response_format shape; rewrite it
+	// into Anthropic's flat format (and drop what Anthropic cannot express).
+	raw = admission.OutputConfigForAnthropic(ext.SourceProtocol, raw)
+	if len(raw) == 0 {
+		return body
+	}
 	if !anthropicVersionCaps[p.apiVersion].EffortSupport {
 		upstream.RecordParamStrip(ctx, upstream.ParamStrip{
 			Provider:   p.name,
@@ -481,13 +488,15 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.Reader
 			continue
 		}
 
-		if strings.HasPrefix(line, "event: ") {
-			eventType = strings.TrimPrefix(line, "event: ")
+		// SSE makes the space after the field colon optional ("data:{…}" is
+		// the same line as "data: {…}").
+		if strings.HasPrefix(line, "event:") {
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
 		}
 
-		if strings.HasPrefix(line, "data: ") {
-			data := []byte(strings.TrimPrefix(line, "data: "))
+		if strings.HasPrefix(line, "data:") {
+			data := []byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 
 			if eventType == "error" {
 				// Log only the mapped type and payload size — the frame is

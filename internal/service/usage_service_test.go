@@ -41,6 +41,7 @@ func TestUsageEntry_CostCalculation(t *testing.T) {
 
 func TestBuildUsageLog(t *testing.T) {
 	tplID := int64(7)
+	fullDisc := 0.2
 	tests := []struct {
 		name  string
 		entry UsageEntry
@@ -79,6 +80,28 @@ func TestBuildUsageLog(t *testing.T) {
 		}, func(t *testing.T, log *model.UsageLog) {
 			if log.BillableCost != 0.5 {
 				t.Errorf("BillableCost = %v, want 0.5", log.BillableCost)
+			}
+		}},
+		{"precomputed zero cost with CacheDiscount does not fall back to list price", UsageEntry{
+			InputTokens:     100,
+			InputPrice:      2.0,
+			PrecomputedCost: 0,
+			CacheDiscount:   &fullDisc,
+			PriceMultiplier: 1.5,
+		}, func(t *testing.T, log *model.UsageLog) {
+			if log.Cost != 0 {
+				t.Errorf("Cost = %v, want 0 (must honor zero PrecomputedCost when CacheDiscount is set)", log.Cost)
+			}
+			if log.BillableCost != 0 {
+				t.Errorf("BillableCost = %v, want 0", log.BillableCost)
+			}
+		}},
+		{"no precomputed cost and no CacheDiscount falls back to token price", UsageEntry{
+			InputTokens: 100,
+			InputPrice:  2.0,
+		}, func(t *testing.T, log *model.UsageLog) {
+			if log.Cost != 0.2 {
+				t.Errorf("Cost = %v, want 0.2", log.Cost)
 			}
 		}},
 		{"template id passthrough", UsageEntry{TemplateID: &tplID}, func(t *testing.T, log *model.UsageLog) {

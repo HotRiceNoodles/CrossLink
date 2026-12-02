@@ -75,7 +75,7 @@ func fullUsageLog() *model.UsageLog {
 		FallbackCount: 1, RetryCount: 2, GuardrailTriggered: true, GuardrailRule: "keyword",
 		GuardrailTruncated: true, CacheHit: false, AgentType: "codex",
 		SecurityEvents:  datatypes.JSON(`[{"rule":"keyword"}]`),
-		ReasoningTokens: 5, CacheReadTokens: 6, CacheCreationTokens: 7, SessionID: "sess-1", TemplateID: &tpl,
+		ReasoningTokens: 5, CacheReadTokens: 6, CacheCreationTokens: 7, CacheCreation1hTokens: 3, SessionID: "sess-1", TemplateID: &tpl,
 		CacheDiscount: &disc,
 		ImageCount:    &imgCount, ImageSize: &imgSize, ImageQuality: &imgQuality,
 		SystemTokens: &sys, HistoryTokens: &hist, QuestionTokens: &q, ToolTokens: &tool,
@@ -118,7 +118,7 @@ func assertFullUsageLog(t *testing.T, got *model.UsageLog) {
 	if got.AgentType != "codex" || got.SecurityEvents == nil {
 		t.Fatalf("agent/security columns lost: %+v", got)
 	}
-	if got.ReasoningTokens != 5 || got.CacheReadTokens != 6 || got.SessionID != "sess-1" {
+	if got.ReasoningTokens != 5 || got.CacheReadTokens != 6 || got.CacheCreationTokens != 7 || got.CacheCreation1hTokens != 3 || got.SessionID != "sess-1" {
 		t.Fatalf("token columns lost: %+v", got)
 	}
 	// decimal(16,8) rounds to 8 places; the signed value must survive the round trip
@@ -155,7 +155,7 @@ func insertAndReadBack(t *testing.T, db *gorm.DB, label string) {
 // the current model writes and reads back EVERY field.
 func TestFreshInstallFullChainModelWriteAllFields(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
 	// Parity columns must come from 000004 only — the duplicate-column guard
 	// for this migration class.
 	if !hasUsageColumn(t, db, "billable_cost") || !hasUsageColumn(t, db, "attempts") || !hasUsageColumn(t, db, "context_snapshot") {
@@ -177,7 +177,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 	} else {
 		t.Logf("pre-upgrade write fails as expected: %v", err)
 	}
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
 	insertAndReadBack(t, db, "deployed upgrade 000003+000004+000007")
 }
 
@@ -187,7 +187,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 // parity-column DATA (column-drop semantics), which is asserted explicitly.
 func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
 	insertAndReadBack(t, db, "before rollback")
 
 	applyChain(t, db, migEventIDDn)
@@ -212,7 +212,7 @@ func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 		t.Fatal("000003 down left guardrail_truncated behind")
 	}
 
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
 	if err := db.Exec("DELETE FROM usage_logs").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -399,3 +399,7 @@ const migResponsesObsUp = migDir + "000113_usage_responses_observation.up.sql"
 // Prompt-cache price adjustment column (sqlite chain 000118, same line):
 // usage_logs.cache_discount — nullable, NULL = not recorded.
 const migCacheDiscountUp = migDir + "000118_usage_cache_discount.up.sql"
+
+// 1-hour TTL cache-write subset column (sqlite chain 000119):
+// usage_logs.cache_creation_1h_tokens — subset of cache_creation_tokens.
+const migCacheCreation1hUp = migDir + "000119_usage_cache_creation_1h.up.sql"

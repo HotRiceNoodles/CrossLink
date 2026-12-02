@@ -48,13 +48,20 @@ func ParseResponsesPricing(raw json.RawMessage) ResponsesPricing {
 // cost, tier-scaled, tools excluded. A nil billing is a request with no tier
 // and no tools.
 func ResponsesSettlement(billing *ResponsesBilling, pricing ResponsesPricing, inTok, outTok, cacheRead, cacheCreation int, inPrice, outPrice float64, cache CachePricing) (ResponsesCost, float64) {
+	return ResponsesSettlementWithTTL(billing, pricing, inTok, outTok, cacheRead, cacheCreation, 0, inPrice, outPrice, cache)
+}
+
+// ResponsesSettlementWithTTL is ResponsesSettlement with an explicit 1-hour
+// cache-write subset (ephemeral_1h_input_tokens from an Anthropic upstream on
+// the 3B translated path).
+func ResponsesSettlementWithTTL(billing *ResponsesBilling, pricing ResponsesPricing, inTok, outTok, cacheRead, cacheCreation, cacheWrite1h int, inPrice, outPrice float64, cache CachePricing) (ResponsesCost, float64) {
 	mult := 1.0
 	if billing != nil && billing.ServiceTier != "" {
 		if m, ok := pricing.ServiceTierMultipliers[billing.ServiceTier]; ok && m > 0 {
 			mult = m
 		}
 	}
-	cc := cache.Cost(inTok, outTok, cacheRead, cacheCreation, inPrice, outPrice)
+	cc := cache.CostWithTTL(inTok, outTok, cacheRead, cacheCreation, cacheWrite1h, inPrice, outPrice)
 	toolCost := 0.0
 	if billing != nil {
 		for _, tool := range billing.Executed {
@@ -93,12 +100,14 @@ func ResponsesRequestBilling(rawBody []byte) (tier string, requested []string) {
 	return v.ServiceTier, requested
 }
 
-// ResponsesExecutedTools reads the EXECUTED output item types out of a
+// ResponsesExecutedTools reads the EXECUTED builtin tool types out of a
 // completed Responses object — the non-stream result body (output items at
 // the top level) or the response.completed SSE event (nested under
 // "response"). Builtin tool executions surface as typed output items
 // (web_search_call, file_search_call, computer_call, ...); message and
-// reasoning items are not tools. Types only, deduplicated, in order.
+// reasoning items are not tools, and a custom function call (function_call)
+// carries no per-call price — the same rule the request side applies to the
+// "function" tool type. Types only, deduplicated, in order.
 func ResponsesExecutedTools(payload []byte) []string {
 	if len(payload) == 0 {
 		return nil
@@ -123,7 +132,7 @@ func ResponsesExecutedTools(payload []byte) []string {
 	seen := map[string]bool{}
 	var executed []string
 	for _, o := range items {
-		if o.Type == "" || o.Type == "message" || o.Type == "reasoning" || seen[o.Type] {
+		if o.Type == "" || o.Type == "message" || o.Type == "reasoning" || o.Type == "function_call" || seen[o.Type] {
 			continue
 		}
 		seen[o.Type] = true

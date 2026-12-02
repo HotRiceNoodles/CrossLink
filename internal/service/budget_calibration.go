@@ -52,6 +52,14 @@ func (s *BudgetCalibrationService) SetJournalGuard(d time.Duration) {
 	}
 }
 
+// budgetCostExpr selects the customer-billable cost basis enforced by budgets
+// (cost × api_key.price_multiplier). Legacy pre-000070 rows and test fixtures
+// where billable_cost is 0 fall back to cost (implied multiplier 1.0).
+const (
+	budgetCostExpr    = "CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END"
+	budgetCostPosCond = "(billable_cost > 0 OR cost > 0)"
+)
+
 func NewBudgetCalibrationService(db *gorm.DB, rdb *redis.Client) *BudgetCalibrationService {
 	return &BudgetCalibrationService{db: db, rdb: rdb}
 }
@@ -522,8 +530,8 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 		qCtx, qCancel := context.WithTimeout(ctx, 30*time.Second)
 		var rows []row
 		err := s.db.WithContext(qCtx).Model(&model.UsageLog{}).
-			Select("id, request_id, cost").
-			Where(idCol+" = ? AND cost > 0 AND request_id <> '' AND created_at >= ? AND created_at < ? AND id > ? AND id > ?", id, start, end, lastID, guardID).
+			Select("id, request_id, "+budgetCostExpr+" AS cost").
+			Where(idCol+" = ? AND "+budgetCostPosCond+" AND request_id <> '' AND created_at >= ? AND created_at < ? AND id > ? AND id > ?", id, start, end, lastID, guardID).
 			Order("id").Limit(5000).Find(&rows).Error
 		qCancel()
 		if err != nil {
@@ -650,8 +658,8 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 			var spentF float64
 			var ceil int64
 			qerr := tx.QueryRowContext(snapCtx,
-				"SELECT COALESCE(SUM(cost),0), COALESCE(MAX(id),0) FROM usage_logs WHERE "+idCol+
-					" = $1 AND cost > 0 AND created_at >= $2 AND created_at < $3 AND id <= $4",
+				"SELECT COALESCE(SUM("+budgetCostExpr+"),0), COALESCE(MAX(id),0) FROM usage_logs WHERE "+idCol+
+					" = $1 AND "+budgetCostPosCond+" AND created_at >= $2 AND created_at < $3 AND id <= $4",
 				id, start, end, guardID).Scan(&spentF, &ceil)
 			if qerr != nil {
 				_ = tx.Rollback()
@@ -674,8 +682,8 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 				MaxID int64
 			}
 			if aerr := s.db.WithContext(asq).Model(&model.UsageLog{}).
-				Select("COALESCE(SUM(cost), 0) as spent, COALESCE(MAX(id), 0) as max_id").
-				Where(idCol+" = ? AND cost > 0 AND created_at >= ? AND created_at < ? AND id <= ?", id, start, end, guardID).
+				Select("COALESCE(SUM("+budgetCostExpr+"), 0) as spent, COALESCE(MAX(id), 0) as max_id").
+				Where(idCol+" = ? AND "+budgetCostPosCond+" AND created_at >= ? AND created_at < ? AND id <= ?", id, start, end, guardID).
 				Scan(&asr).Error; aerr != nil {
 				asqc()
 				return 0, fmt.Errorf("far abs sum: %w", aerr)
@@ -706,14 +714,14 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 			}
 			fq, fqc := context.WithTimeout(pageCtx, 30*time.Second)
 			var frows []frow
-			fetchWhere := idCol + " = ? AND cost > 0 AND (request_id = '' OR id <= ?) AND created_at >= ? AND created_at < ? AND id > ?"
+			fetchWhere := idCol + " = ? AND " + budgetCostPosCond + " AND (request_id = '' OR id <= ?) AND created_at >= ? AND created_at < ? AND id > ?"
 			fetchArgs := []interface{}{id, guardID, start, end, farCursor}
 			if farMode == "abs" {
 				// Ceiling-bounded: rows above the PAIRED SUM+MAX bound are
 				// NOT in the absolute target — never proof them here (a
 				// request_id='' row committed mid-round at a higher id
 				// would be marked without its cost, X7).
-				fetchWhere = idCol + " = ? AND cost > 0 AND id <= ? AND created_at >= ? AND created_at < ? AND id > ?"
+				fetchWhere = idCol + " = ? AND " + budgetCostPosCond + " AND id <= ? AND created_at >= ? AND created_at < ? AND id > ?"
 				fetchArgs = []interface{}{id, absCeil, start, end, farCursor}
 			}
 			if absSnap != "" {
@@ -738,7 +746,7 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 					return 0, fmt.Errorf("far page snapshot: %w", e)
 				}
 				rowsQ, qerr := ptx.QueryContext(fq,
-					"SELECT id, request_id, cost FROM usage_logs WHERE "+fetchSubstituteDollar(fetchWhere)+" ORDER BY id LIMIT 5000", id, absCeil, start, end, farCursor)
+					"SELECT id, request_id, "+budgetCostExpr+" AS cost FROM usage_logs WHERE "+fetchSubstituteDollar(fetchWhere)+" ORDER BY id LIMIT 5000", id, absCeil, start, end, farCursor)
 				if qerr != nil {
 					ptx.Rollback()
 					fqc()
@@ -759,7 +767,7 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 				fqc()
 			} else {
 				ferr := s.db.WithContext(fq).Model(&model.UsageLog{}).
-					Select("id, request_id, cost").
+					Select("id, request_id, "+budgetCostExpr+" AS cost").
 					Where(fetchWhere, fetchArgs...).
 					Order("id").Limit(5000).Find(&frows).Error
 				fqc()
@@ -837,20 +845,26 @@ func (s *BudgetCalibrationService) calibrateTargetSync(ctx context.Context, toke
 	if res == -1 {
 		return fmt.Errorf("%w: key=%s", ErrCalibrationLockLost, budgetKey)
 	}
-	s.finalizeTarget(ctx, scope, id, pk, period, spent, budget)
+	s.finalizeTarget(ctx, scope, id, pk, period, spent, budget, nil)
 	return nil
 }
 
-// prevents.
-func (s *BudgetCalibrationService) finalizeTarget(ctx context.Context, scope string, id int64, pk, period string, spent, budget float64) {
+// finalizeTarget writes the post-raise bookkeeping (F1' invariant check,
+// PG budget snapshot with org attribution). Called only after calibrateTarget
+// succeeded — never on failure.
+func (s *BudgetCalibrationService) finalizeTarget(ctx context.Context, scope string, id int64, pk, period string, spent, budget float64, orgID *int64) {
 	// The budgetaudit watermark (spent|id-cursor) is written by
 	// calibrateTarget's success tail — never here, never on failure.
 	_ = s.migrateOrCheckInvariant(ctx, scope, id, pk, period, spent)
+	updateCols := []string{"spent", "budget"}
+	if orgID != nil {
+		updateCols = append(updateCols, "org_id")
+	}
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "target_type"}, {Name: "target_id"}, {Name: "period_key"}},
-		DoUpdates: clause.AssignmentColumns([]string{"spent", "budget"}),
+		DoUpdates: clause.AssignmentColumns(updateCols),
 	}).Create(&model.BudgetSnapshot{
-		TargetType: scope, TargetID: id, PeriodKey: pk, Spent: spent, Budget: budget,
+		OrgID: orgID, TargetType: scope, TargetID: id, PeriodKey: pk, Spent: spent, Budget: budget,
 	}).Error; err != nil {
 		slog.Warn("budget calibration: failed to save snapshot", "scope", scope, "id", id, "error", err)
 	}
@@ -887,7 +901,7 @@ func (s *BudgetCalibrationService) calibrateTeams(ctx context.Context, token str
 		qCtx, qCancel := context.WithTimeout(ctx, 30*time.Second)
 		var periodRows []spendRow
 		err := s.db.WithContext(qCtx).Model(&model.UsageLog{}).
-			Select("team_id, COALESCE(SUM(cost), 0) as spent").
+			Select("team_id, COALESCE(SUM("+budgetCostExpr+"), 0) as spent").
 			Where("team_id IN ? AND created_at >= ? AND created_at < ?", ids, start, end).
 			Group("team_id").
 			Scan(&periodRows).Error
@@ -911,7 +925,7 @@ func (s *BudgetCalibrationService) calibrateTeams(ctx context.Context, token str
 					"scope", "team", "id", team.ID, "error", cerr)
 				continue
 			}
-			s.finalizeTarget(ctx, "team", team.ID, pk, period, spent, team.BudgetLimit)
+			s.finalizeTarget(ctx, "team", team.ID, pk, period, spent, team.BudgetLimit, team.OrgID)
 		}
 	}
 	return nil
@@ -946,7 +960,7 @@ func (s *BudgetCalibrationService) calibrateOrgs(ctx context.Context, token stri
 		qCtx, qCancel := context.WithTimeout(ctx, 30*time.Second)
 		var periodRows []spendRow
 		err := s.db.WithContext(qCtx).Model(&model.UsageLog{}).
-			Select("org_id, COALESCE(SUM(cost), 0) as spent").
+			Select("org_id, COALESCE(SUM("+budgetCostExpr+"), 0) as spent").
 			Where("org_id IN ? AND created_at >= ? AND created_at < ?", ids, start, end).
 			Group("org_id").
 			Scan(&periodRows).Error
@@ -965,7 +979,8 @@ func (s *BudgetCalibrationService) calibrateOrgs(ctx context.Context, token stri
 					"scope", "org", "id", org.ID, "error", cerr)
 				continue
 			}
-			s.finalizeTarget(ctx, "org", org.ID, pk, period, spent, org.BudgetLimit)
+			oid := org.ID
+			s.finalizeTarget(ctx, "org", org.ID, pk, period, spent, org.BudgetLimit, &oid)
 		}
 	}
 	return nil
@@ -1000,7 +1015,7 @@ func (s *BudgetCalibrationService) calibrateKeys(ctx context.Context, token stri
 		qCtx, qCancel := context.WithTimeout(ctx, 30*time.Second)
 		var periodRows []spendRow
 		err := s.db.WithContext(qCtx).Model(&model.UsageLog{}).
-			Select("api_key_id, COALESCE(SUM(cost), 0) as spent").
+			Select("api_key_id, COALESCE(SUM("+budgetCostExpr+"), 0) as spent").
 			Where("api_key_id IN ? AND created_at >= ? AND created_at < ?", ids, start, end).
 			Group("api_key_id").
 			Scan(&periodRows).Error
@@ -1019,7 +1034,7 @@ func (s *BudgetCalibrationService) calibrateKeys(ctx context.Context, token stri
 					"scope", "key", "id", k.ID, "error", cerr)
 				continue
 			}
-			s.finalizeTarget(ctx, "key", k.ID, pk, period, spent, k.MaxBudget)
+			s.finalizeTarget(ctx, "key", k.ID, pk, period, spent, k.MaxBudget, k.OrgID)
 		}
 	}
 	return nil

@@ -45,11 +45,30 @@ func TestCachePricingWriteOnlyIsNegativeDiscount(t *testing.T) {
 
 func TestCachePricingCostNeverNegative(t *testing.T) {
 	t.Parallel()
-	// Malformed upstream usage (more cached than prompt tokens) must not
-	// produce a negative charge
+	// Malformed upstream usage (more cached than prompt tokens) must clamp
+	// cacheRead into [0, inputTokens] — never producing a negative charge AND
+	// never eating into outputTokens' charge.
 	got := AnthropicCachePricing.Cost(100, 0, 200, 0, 2.0, 0)
-	if got.Cost != 0 {
-		t.Fatalf("cost must clamp at 0: %+v", got)
+	// Clamped to 100 read tokens @ 0.1× of 2.0/1K = 0.02 (full 0.2, discount 0.18).
+	if diff := got.Cost - 0.02; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("clamped cacheRead cost: got %+v want 0.02", got)
+	}
+	// With output tokens present, excess cacheRead must not discount output:
+	// 100 in @ 0.1× (= 0.02) + 500 out @ 8.0/1K (= 4.0) = 4.02.
+	withOut := AnthropicCachePricing.Cost(100, 500, 200, 0, 2.0, 8.0)
+	if diff := withOut.Cost - 4.02; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("excess cacheRead must not discount output: got %+v want 4.02", withOut)
+	}
+	// Disjoint clamp: cacheCreation cannot push cacheRead + cacheCreation past inputTokens.
+	overlap := AnthropicCachePricing.Cost(100, 0, 80, 50, 2.0, 0)
+	// 80 read @ 0.1× (= 0.016) + 20 write @ 1.25× (= 0.05) = 0.066.
+	if diff := overlap.Cost - 0.066; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("overlapping cacheRead+cacheCreation must clamp to inputTokens: got %+v want 0.066", overlap)
+	}
+	// Extreme discount (> 100%) still clamps final cost at 0.
+	extreme := CachePricing{ReadDiscount: 1.5}.Cost(100, 0, 100, 0, 2.0, 0)
+	if extreme.Cost != 0 {
+		t.Fatalf("extreme discount must clamp at 0: %+v", extreme)
 	}
 }
 

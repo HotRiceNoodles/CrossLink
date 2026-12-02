@@ -100,6 +100,9 @@ func TestResponsesExecutedTools(t *testing.T) {
 
 	assert.Nil(t, ResponsesExecutedTools([]byte(`{"type":"response.created","response":{"output":[]}}`)))
 	assert.Nil(t, ResponsesExecutedTools([]byte(`{"output":[{"type":"message"}]}`)))
+	// A custom function call carries no per-call price — the same rule the
+	// request side applies to the "function" tool type.
+	assert.Nil(t, ResponsesExecutedTools([]byte(`{"output":[{"type":"function_call","name":"f","arguments":"{}"}]}`)))
 	assert.Nil(t, ResponsesExecutedTools(nil))
 	assert.Nil(t, ResponsesExecutedTools([]byte(`{broken`)))
 }

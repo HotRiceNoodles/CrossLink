@@ -108,3 +108,21 @@ func TestAuditActionsProTier(t *testing.T) {
 		}
 	}
 }
+
+// TestTierActionsMatchValidActions guards against drift between tier_actions
+// and model.ValidActions: every action registered in any tier must exist in
+// model.ValidActions (otherwise RoleRepo rejects it on custom roles and
+// Bootstrap's admin permission sync diverges from migrations), and vice versa.
+func TestTierActionsMatchValidActions(t *testing.T) {
+	ent := TierActionSet[TierEnterprise]
+	for a := range ent {
+		if !model.ValidActions[a] {
+			t.Errorf("tier action %q is missing from model.ValidActions", a)
+		}
+	}
+	for a := range model.ValidActions {
+		if !ent[a] {
+			t.Errorf("model.ValidActions action %q is missing from TierActionSet[TierEnterprise]", a)
+		}
+	}
+}

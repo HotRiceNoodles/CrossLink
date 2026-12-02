@@ -75,6 +75,9 @@ func AnalyzeAnthropicBuckets(req *domain.AnthropicRequest) ContextBuckets {
 				b.QuestionTokens += token.EstimateZeroAlloc(blk.Text)
 			case blk.Type == "tool_use":
 				b.HistoryTokens += token.EstimateZeroAlloc(string(blk.Input)) + token.EstimateZeroAlloc(blk.Name)
+			case blk.Type == "thinking":
+				// Thinking blocks key their text as "thinking".
+				b.HistoryTokens += token.EstimateZeroAlloc(blk.Thinking)
 			default:
 				if blk.Text != "" {
 					b.HistoryTokens += token.EstimateZeroAlloc(blk.Text)
@@ -102,7 +105,8 @@ func AnalyzeOpenAIBuckets(req *domain.OpenAIRequest) ContextBuckets {
 	for i, msg := range req.Messages {
 		txt := domain.ContentText(msg.Content)
 		switch {
-		case msg.Role == "system":
+		case msg.Role == "system" || msg.Role == "developer":
+			// developer messages are OpenAI's system-level instructions.
 			b.SystemTokens += token.EstimateZeroAlloc(txt)
 		case msg.Role == "tool":
 			b.ToolOutputTokens += token.EstimateZeroAlloc(txt)
@@ -111,6 +115,9 @@ func AnalyzeOpenAIBuckets(req *domain.OpenAIRequest) ContextBuckets {
 		default:
 			b.HistoryTokens += token.EstimateZeroAlloc(txt)
 		}
+		// Replayed reasoning (OpenAI reasoning_content) is input history, the
+		// same as Anthropic thinking blocks.
+		b.HistoryTokens += token.EstimateZeroAlloc(msg.ReasoningContent)
 		for _, tc := range msg.ToolCalls {
 			b.HistoryTokens += token.EstimateZeroAlloc(tc.Function.Name) + token.EstimateZeroAlloc(tc.Function.Arguments)
 		}

@@ -32,13 +32,14 @@ func TestMiddleware_CapturesPromptCacheTokens(t *testing.T) {
 		c.Set("output_tokens", 80)
 		c.Set("cache_read_tokens", 1024)
 		c.Set("cache_creation_tokens", 64)
+		c.Set("cache_creation_1h_tokens", 24)
 		c.Status(http.StatusOK)
 	})
 	if withCache.InputTokens != 1200 || withCache.OutputTokens != 80 {
 		t.Fatalf("token counts = %d/%d, want 1200/80", withCache.InputTokens, withCache.OutputTokens)
 	}
-	if withCache.CacheReadTokens != 1024 || withCache.CacheCreationTokens != 64 {
-		t.Fatalf("cache tokens = %d/%d, want 1024/64", withCache.CacheReadTokens, withCache.CacheCreationTokens)
+	if withCache.CacheReadTokens != 1024 || withCache.CacheCreationTokens != 64 || withCache.CacheCreation1hTokens != 24 {
+		t.Fatalf("cache tokens = %d/%d (1h=%d), want 1024/64 (1h=24)", withCache.CacheReadTokens, withCache.CacheCreationTokens, withCache.CacheCreation1hTokens)
 	}
 
 	noCache := run(func(c *gin.Context) {

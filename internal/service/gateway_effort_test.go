@@ -102,8 +102,8 @@ func TestFilterEffortEligibleRoutes_OpenAINativeException(t *testing.T) {
 	routes := []*router.RouteResult{
 		effortRoute("openai_compatible", "v1"), // native, NOT opted in → still eligible
 		effortRoute("openai_compatible", "v1", "output_config"),
-		effortRoute("azure_openai", "v1"), // openai WIRE family (regression cover, 2026-11-28)
-		effortRoute("ollama", "v1"),       // ditto
+		effortRoute("azure_openai", "v1"),      // openai WIRE family (regression cover, 2026-11-28)
+		effortRoute("ollama", "v1"),            // ditto
 		effortRoute("anthropic", "2026-10-21"), // cross-protocol → still needs opt-in
 		effortRoute("anthropic", "2026-10-21", "output_config"),
 	}

@@ -119,7 +119,7 @@ func applyOrgScope(query *gorm.DB, c *gin.Context) *gorm.DB {
 var usageListColumns = []string{
 	"id", "request_id", "api_key_id", "provider_id", "route_type",
 	"model_requested", "model_used",
-	"input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_creation_tokens",
+	"input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_creation_tokens", "cache_creation_1h_tokens",
 	"cost", "billable_cost", "currency", "cache_discount",
 	"latency_ms", "first_token_ms", "status_code", "error_type",
 	"team_id", "org_id", "session_id", "template_id",
@@ -150,7 +150,23 @@ func (h *UsageHandler) Get(c *gin.Context) {
 		internalErr(c, err, "get usage log failed")
 		return
 	}
+	if !IsAdmin(c) {
+		maskUpstreamCost(&log)
+	}
 	c.JSON(http.StatusOK, gin.H{"data": log})
+}
+
+// maskUpstreamCost hides platform upstream procurement cost from non-admin
+// (team-scoped) callers by presenting the customer-billable basis consistently.
+func maskUpstreamCost(log *model.UsageLog) {
+	if log == nil {
+		return
+	}
+	if log.BillableCost > 0 {
+		log.Cost = log.BillableCost
+	} else {
+		log.BillableCost = log.Cost
+	}
 }
 
 func (h *UsageHandler) List(c *gin.Context) {
@@ -183,6 +199,11 @@ func (h *UsageHandler) List(c *gin.Context) {
 		internalErr(c, err, "list usage failed")
 		return
 	}
+	if !IsAdmin(c) {
+		for i := range logs {
+			maskUpstreamCost(&logs[i])
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"data": logs,
 		"pagination": gin.H{
@@ -207,6 +228,8 @@ const (
 	cacheHitRequestsSQL     = "COUNT(CASE WHEN cache_hit = TRUE THEN 1 END)"
 	cacheHitDiscountSumSQL  = "COALESCE(SUM(CASE WHEN cache_hit = TRUE THEN cache_discount END), 0)"
 	cacheHitDiscountRowsSQL = "COUNT(CASE WHEN cache_hit = TRUE THEN cache_discount END)"
+	usageBillableSQL        = "CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END"
+	usageBillableAliasSQL   = "CASE WHEN u.billable_cost > 0 THEN u.billable_cost ELSE u.cost END"
 )
 
 type usageStats struct {
@@ -218,6 +241,10 @@ type usageStats struct {
 	ReasoningTokens     int64 `json:"reasoning_tokens"`
 	CacheReadTokens     int64 `json:"cache_read_tokens"`
 	CacheCreationTokens int64 `json:"cache_creation_tokens"`
+	// PromptCacheInputTokens sums input_tokens of rows that actually reached an
+	// upstream (cache_hit = FALSE): the true denominator for prompt-cache hit
+	// rate so gateway response-cache HIT rows never dilute it.
+	PromptCacheInputTokens int64 `json:"prompt_cache_input_tokens"`
 	// CacheRequests counts requests with cache_read_tokens > 0 (prompt-cache
 	// hits). CacheDiscount sums usage_logs.cache_discount of those rows only
 	// (signed, cost basis — response-cache HITs are counted separately below);
@@ -231,21 +258,24 @@ type usageStats struct {
 	// (cache_hit = true); CacheHitDiscount / CacheHitDiscountRows are the
 	// discount the mapping's HIT multiplier gave them, same rows-vs-sum
 	// contract as above.
-	CacheHitRequests     int64   `json:"cache_hit_requests"`
-	CacheHitDiscount     float64 `json:"cache_hit_discount"`
-	CacheHitDiscountRows int64   `json:"cache_hit_discount_rows"`
-	TotalCost            float64 `json:"total_cost"`
-	CostPer1kTokens      float64 `json:"cost_per_1k_tokens"`
-	CostPerRequest       float64 `json:"cost_per_request"`
-	AvgLatencyMs         float64 `json:"avg_latency_ms"`
-	AvgFirstTokenMs      float64 `json:"avg_first_token_ms"`
-	ErrorRate            float64 `json:"error_rate"`
-	ActiveAPIKeys        int64   `json:"active_api_keys"`
-	TotalImages          int64   `json:"total_images"`
-	FallbackRate         float64 `json:"fallback_rate"`
-	RetryRate            float64 `json:"retry_rate"`
-	GuardrailRate        float64 `json:"guardrail_block_rate"`
-	Currency             string  `json:"currency"`
+	CacheHitRequests       int64   `json:"cache_hit_requests"`
+	CacheHitDiscount       float64 `json:"cache_hit_discount"`
+	CacheHitDiscountRows   int64   `json:"cache_hit_discount_rows"`
+	TotalCost              float64 `json:"total_cost"`
+	TotalBillableCost      float64 `json:"total_billable_cost"`
+	CostPer1kTokens        float64 `json:"cost_per_1k_tokens"`
+	CostPerRequest         float64 `json:"cost_per_request"`
+	BillableCostPer1k      float64 `json:"billable_cost_per_1k_tokens"`
+	BillableCostPerRequest float64 `json:"billable_cost_per_request"`
+	AvgLatencyMs           float64 `json:"avg_latency_ms"`
+	AvgFirstTokenMs        float64 `json:"avg_first_token_ms"`
+	ErrorRate              float64 `json:"error_rate"`
+	ActiveAPIKeys          int64   `json:"active_api_keys"`
+	TotalImages            int64   `json:"total_images"`
+	FallbackRate           float64 `json:"fallback_rate"`
+	RetryRate              float64 `json:"retry_rate"`
+	GuardrailRate          float64 `json:"guardrail_block_rate"`
+	Currency               string  `json:"currency"`
 }
 
 func (h *UsageHandler) Stats(c *gin.Context) {
@@ -282,6 +312,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 			"COALESCE(SUM(output_tokens), 0) as output_tokens, " +
 			"COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, " +
 			"COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, " +
+			"COALESCE(SUM(CASE WHEN cache_hit = FALSE THEN input_tokens END), 0) as prompt_cache_input_tokens, " +
 			"COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, " +
 			cacheDiscountSumSQL + " as cache_discount, " + cacheDiscountRowsSQL + " as cache_discount_rows, " +
 			cacheHitRequestsSQL + " as cache_hit_requests, " + cacheHitDiscountSumSQL + " as cache_hit_discount, " + cacheHitDiscountRowsSQL + " as cache_hit_discount_rows, " +
@@ -311,59 +342,83 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		return
 	}
 
-	// Cost (independent query) — single currency, no filtering needed
-	var costResult struct{ Total float64 }
+	// Cost (independent query) — single currency, no filtering needed.
+	// Admins receive both upstream procurement cost (total_cost) and customer-
+	// billable spend (total_billable_cost); non-admin team callers receive the
+	// billable basis on both fields so upstream pricing/markup is never leaked.
+	var costResult struct {
+		Total         float64
+		TotalBillable float64
+	}
 	if err := newQuery().
-		Select("COALESCE(SUM(cost), 0) as total").
+		Select("COALESCE(SUM(cost), 0) as total, COALESCE(SUM(" + usageBillableSQL + "), 0) as total_billable").
 		Scan(&costResult).Error; err != nil {
 		internalErr(c, err, "usage stats failed")
 		return
 	}
-	stats.TotalCost = costResult.Total
+	isAdmin := IsAdmin(c)
+	stats.TotalBillableCost = costResult.TotalBillable
+	if isAdmin {
+		stats.TotalCost = costResult.Total
+	} else {
+		stats.TotalCost = costResult.TotalBillable
+	}
 	stats.Currency = primaryCurrency
 
 	// Derived metrics with zero-division guards
 	if stats.TotalTokens > 0 {
 		stats.CostPer1kTokens = stats.TotalCost / float64(stats.TotalTokens) * 1000
+		stats.BillableCostPer1k = stats.TotalBillableCost / float64(stats.TotalTokens) * 1000
 	}
 	if stats.TotalRequests > 0 {
 		stats.CostPerRequest = stats.TotalCost / float64(stats.TotalRequests)
+		stats.BillableCostPerRequest = stats.TotalBillableCost / float64(stats.TotalRequests)
 		stats.ErrorRate = float64(rates.ErrorCount) / float64(stats.TotalRequests)
 		stats.FallbackRate = float64(rates.FallbackCount) / float64(stats.TotalRequests)
 		stats.RetryRate = float64(rates.RetryCount) / float64(stats.TotalRequests)
 		stats.GuardrailRate = float64(rates.GuardrailCount) / float64(stats.TotalRequests)
 	}
 
+	costBasis := "billable"
+	if isAdmin {
+		costBasis = "dual"
+	}
+
 	// Per-currency breakdown removed (single-currency design): every row is
 	// the deployment currency; "currency" above carries it for display.
 
 	data := gin.H{
-		"total_requests":          stats.TotalRequests,
-		"total_sessions":          stats.TotalSessions,
-		"total_tokens":            stats.TotalTokens,
-		"input_tokens":            stats.InputTokens,
-		"output_tokens":           stats.OutputTokens,
-		"reasoning_tokens":        stats.ReasoningTokens,
-		"cache_read_tokens":       stats.CacheReadTokens,
-		"cache_creation_tokens":   stats.CacheCreationTokens,
-		"cache_requests":          stats.CacheRequests,
-		"cache_discount":          stats.CacheDiscount,
-		"cache_discount_rows":     stats.CacheDiscountRows,
-		"cache_hit_requests":      stats.CacheHitRequests,
-		"cache_hit_discount":      stats.CacheHitDiscount,
-		"cache_hit_discount_rows": stats.CacheHitDiscountRows,
-		"total_cost":              stats.TotalCost,
-		"cost_per_1k_tokens":      stats.CostPer1kTokens,
-		"cost_per_request":        stats.CostPerRequest,
-		"avg_latency_ms":          stats.AvgLatencyMs,
-		"avg_first_token_ms":      stats.AvgFirstTokenMs,
-		"error_rate":              stats.ErrorRate,
-		"active_api_keys":         stats.ActiveAPIKeys,
-		"total_images":            stats.TotalImages,
-		"fallback_rate":           stats.FallbackRate,
-		"retry_rate":              stats.RetryRate,
-		"guardrail_block_rate":    stats.GuardrailRate,
-		"currency":                stats.Currency,
+		"total_requests":              stats.TotalRequests,
+		"total_sessions":              stats.TotalSessions,
+		"total_tokens":                stats.TotalTokens,
+		"input_tokens":                stats.InputTokens,
+		"output_tokens":               stats.OutputTokens,
+		"reasoning_tokens":            stats.ReasoningTokens,
+		"cache_read_tokens":           stats.CacheReadTokens,
+		"cache_creation_tokens":       stats.CacheCreationTokens,
+		"prompt_cache_input_tokens":   stats.PromptCacheInputTokens,
+		"cache_requests":              stats.CacheRequests,
+		"cache_discount":              stats.CacheDiscount,
+		"cache_discount_rows":         stats.CacheDiscountRows,
+		"cache_hit_requests":          stats.CacheHitRequests,
+		"cache_hit_discount":          stats.CacheHitDiscount,
+		"cache_hit_discount_rows":     stats.CacheHitDiscountRows,
+		"total_cost":                  stats.TotalCost,
+		"total_billable_cost":         stats.TotalBillableCost,
+		"cost_per_1k_tokens":          stats.CostPer1kTokens,
+		"cost_per_request":            stats.CostPerRequest,
+		"billable_cost_per_1k_tokens": stats.BillableCostPer1k,
+		"billable_cost_per_request":   stats.BillableCostPerRequest,
+		"cost_basis":                  costBasis,
+		"avg_latency_ms":              stats.AvgLatencyMs,
+		"avg_first_token_ms":          stats.AvgFirstTokenMs,
+		"error_rate":                  stats.ErrorRate,
+		"active_api_keys":             stats.ActiveAPIKeys,
+		"total_images":                stats.TotalImages,
+		"fallback_rate":               stats.FallbackRate,
+		"retry_rate":                  stats.RetryRate,
+		"guardrail_block_rate":        stats.GuardrailRate,
+		"currency":                    stats.Currency,
 	}
 
 	// Global-view-only resource totals. These are point-in-time counts of
@@ -399,6 +454,7 @@ type DailyStat struct {
 	GuardrailCountDaily int64   `json:"guardrail_count_daily"`
 	ErrorCountDaily     int64   `json:"error_count_daily"`
 	Cost                float64 `json:"cost"`
+	BillableCost        float64 `json:"billable_cost"`
 }
 
 func (h *UsageHandler) DailyTrend(c *gin.Context) {
@@ -416,11 +472,12 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 	// Single-currency design: every row is the deployment currency, so daily
 	// costs are directly comparable without detection or filtering.
 	primaryCurrency := settings.PlatformCurrency()
+	isAdmin := IsAdmin(c)
 
 	bucketExpr := dayBucketExpr(h.db.Dialector.Name(), "created_at")
 	dataQuery := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select(bucketExpr+" as date, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(output_tokens), 0) as output_tokens, COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount, COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count_daily, COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count_daily, COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count_daily, COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count_daily, COALESCE(SUM(cost), 0) as cost").
+		Select(bucketExpr+" as date, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(output_tokens), 0) as output_tokens, COALESCE(SUM(reasoning_tokens), 0) as reasoning_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount, COUNT(CASE WHEN fallback_count > 0 THEN 1 END) as fallback_count_daily, COUNT(CASE WHEN retry_count > 0 THEN 1 END) as retry_count_daily, COUNT(CASE WHEN guardrail_triggered THEN 1 END) as guardrail_count_daily, COUNT(CASE WHEN status_code >= 400 THEN 1 END) as error_count_daily, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM("+usageBillableSQL+"), 0) as billable_cost").
 		Where("created_at >= ?", localMidnight(time.Now().AddDate(0, 0, -days))).
 		Group(bucketExpr).
 		Order("date ASC")
@@ -433,8 +490,11 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 
 	for rows.Next() {
 		var s DailyStat
-		if err := rows.Scan(&s.Date, &s.Count, &s.Tokens, &s.InputTokens, &s.OutputTokens, &s.ReasoningTokens, &s.CacheReadTokens, &s.CacheCreationTokens, &s.CacheRequests, &s.CacheDiscount, &s.FallbackCountDaily, &s.RetryCountDaily, &s.GuardrailCountDaily, &s.ErrorCountDaily, &s.Cost); err != nil {
+		if err := rows.Scan(&s.Date, &s.Count, &s.Tokens, &s.InputTokens, &s.OutputTokens, &s.ReasoningTokens, &s.CacheReadTokens, &s.CacheCreationTokens, &s.CacheRequests, &s.CacheDiscount, &s.FallbackCountDaily, &s.RetryCountDaily, &s.GuardrailCountDaily, &s.ErrorCountDaily, &s.Cost, &s.BillableCost); err != nil {
 			continue
+		}
+		if !isAdmin {
+			s.Cost = s.BillableCost
 		}
 		results = append(results, s)
 	}
@@ -446,11 +506,12 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 }
 
 type ModelDist struct {
-	Model      string  `json:"model"`
-	Count      int64   `json:"count"`
-	Tokens     int64   `json:"tokens"`
-	Cost       float64 `json:"cost"`
-	ImageCount *int64  `json:"image_count"`
+	Model        string  `json:"model"`
+	Count        int64   `json:"count"`
+	Tokens       int64   `json:"tokens"`
+	Cost         float64 `json:"cost"`
+	BillableCost float64 `json:"billable_cost"`
+	ImageCount   *int64  `json:"image_count"`
 	// Prompt-cache breakdown (input is the denominator of the hit rate; the
 	// cache fields mirror usageStats). 0 on deployments without cache traffic.
 	InputTokens         int64   `json:"input_tokens"`
@@ -461,11 +522,12 @@ type ModelDist struct {
 }
 
 type TemplateStat struct {
-	TemplateID    int64   `json:"template_id"`
-	TemplateName  string  `json:"template_name"`
-	TotalRequests int64   `json:"total_requests"`
-	TotalTokens   int64   `json:"total_tokens"`
-	TotalCost     float64 `json:"total_cost"`
+	TemplateID        int64   `json:"template_id"`
+	TemplateName      string  `json:"template_name"`
+	TotalRequests     int64   `json:"total_requests"`
+	TotalTokens       int64   `json:"total_tokens"`
+	TotalCost         float64 `json:"total_cost"`
+	TotalBillableCost float64 `json:"total_billable_cost"`
 }
 
 // localMidnight truncates to midnight in the statistics timezone
@@ -496,14 +558,15 @@ func (h *UsageHandler) TemplateStats(c *gin.Context) {
 	// template had traffic (same failure as TeamStats).
 	windowed := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("template_id", "input_tokens", "output_tokens", "cost").
+		Select("template_id", "input_tokens", "output_tokens", "cost", "billable_cost").
 		Where("template_id IS NOT NULL AND created_at >= ?", time.Now().AddDate(0, 0, -days))
 
 	var results []TemplateStat
 	if err := h.db.WithContext(c.Request.Context()).
 		Table("(?) AS u", windowed).
 		Select("u.template_id AS template_id, COALESCE(prompt_templates.name, '') AS template_name, COUNT(*) AS total_requests, " +
-			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost").
+			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost, " +
+			"COALESCE(SUM(" + usageBillableAliasSQL + "), 0) AS total_billable_cost").
 		Joins("LEFT JOIN prompt_templates ON prompt_templates.id = u.template_id").
 		Group("u.template_id, prompt_templates.name").
 		Order("total_requests DESC").
@@ -513,6 +576,11 @@ func (h *UsageHandler) TemplateStats(c *gin.Context) {
 		return
 	}
 
+	if !IsAdmin(c) {
+		for i := range results {
+			results[i].TotalCost = results[i].TotalBillableCost
+		}
+	}
 	if results == nil {
 		results = []TemplateStat{}
 	}
@@ -528,7 +596,7 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 
 	if err := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, "+
+		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM("+usageBillableSQL+"), 0) as billable_cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, "+
 			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount").
 		Where("created_at >= ?", time.Now().AddDate(0, 0, -days)).
 		Group("model_requested").
@@ -539,6 +607,11 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 		return
 	}
 
+	if !IsAdmin(c) {
+		for i := range results {
+			results[i].Cost = results[i].BillableCost
+		}
+	}
 	if results == nil {
 		results = []ModelDist{}
 	}
@@ -546,11 +619,12 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 }
 
 type TeamStat struct {
-	TeamID        int     `json:"team_id"`
-	TeamName      string  `json:"team_name"`
-	TotalRequests int64   `json:"total_requests"`
-	TotalTokens   int64   `json:"total_tokens"`
-	TotalCost     float64 `json:"total_cost"`
+	TeamID            int     `json:"team_id"`
+	TeamName          string  `json:"team_name"`
+	TotalRequests     int64   `json:"total_requests"`
+	TotalTokens       int64   `json:"total_tokens"`
+	TotalCost         float64 `json:"total_cost"`
+	TotalBillableCost float64 `json:"total_billable_cost"`
 	// Prompt-cache breakdown, same shape as ModelDist
 	InputTokens         int64   `json:"input_tokens"`
 	CacheReadTokens     int64   `json:"cache_read_tokens"`
@@ -576,7 +650,7 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	// tab and team filter were fed by it).
 	windowed := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
-		Select("team_id", "input_tokens", "output_tokens", "cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount", "cache_hit")
+		Select("team_id", "input_tokens", "output_tokens", "cost", "billable_cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount", "cache_hit")
 	if days > 0 {
 		windowed = windowed.Where("created_at >= ?", time.Now().AddDate(0, 0, -days))
 	}
@@ -589,17 +663,23 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 		// bucket of users outside any team, not missing data ("Unknown").
 		Select("COALESCE(u.team_id, 0) AS team_id, COALESCE(teams.display_name, '') AS team_name, COUNT(*) AS total_requests, " +
 			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost, " +
+			"COALESCE(SUM(" + usageBillableAliasSQL + "), 0) AS total_billable_cost, " +
 			"COALESCE(SUM(u.input_tokens), 0) AS input_tokens, COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens, " +
 			"COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens, COUNT(CASE WHEN u.cache_read_tokens > 0 THEN 1 END) AS cache_requests, COALESCE(SUM(CASE WHEN u.cache_hit = FALSE THEN u.cache_discount END), 0) AS cache_discount").
 		Joins("LEFT JOIN teams ON teams.id = u.team_id").
 		Group("u.team_id, teams.display_name").
-		Order("total_cost DESC").
+		Order("total_billable_cost DESC").
 		Limit(10).
 		Scan(&results).Error; err != nil {
 		internalErr(c, err, "team stats failed")
 		return
 	}
 
+	if !IsAdmin(c) {
+		for i := range results {
+			results[i].TotalCost = results[i].TotalBillableCost
+		}
+	}
 	if results == nil {
 		results = []TeamStat{}
 	}
@@ -642,11 +722,11 @@ func (h *UsageHandler) KeyUsageSummary(c *gin.Context) {
 		Model(&model.UsageLog{}), c), c).
 		Select("api_key_id, "+
 			"COUNT(CASE WHEN created_at >= ? THEN 1 END) as day_requests, "+
-			"COALESCE(SUM(CASE WHEN created_at >= ? THEN billable_cost END), 0) as day_cost, "+
+			"COALESCE(SUM(CASE WHEN created_at >= ? THEN (CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END) END), 0) as day_cost, "+
 			"COUNT(CASE WHEN created_at >= ? THEN 1 END) as week_requests, "+
-			"COALESCE(SUM(CASE WHEN created_at >= ? THEN billable_cost END), 0) as week_cost, "+
+			"COALESCE(SUM(CASE WHEN created_at >= ? THEN (CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END) END), 0) as week_cost, "+
 			"COUNT(*) as month_requests, "+
-			"COALESCE(SUM(billable_cost), 0) as month_cost",
+			"COALESCE(SUM(CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END), 0) as month_cost",
 			dayStart, dayStart, weekStart, weekStart).
 		Where("created_at >= ? AND api_key_id IS NOT NULL", monthStart).
 		Group("api_key_id").

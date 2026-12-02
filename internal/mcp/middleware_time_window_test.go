@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -48,9 +49,7 @@ func newMCPWindowRouter(t *testing.T, pol service.KeyWindowPolicy) *gin.Engine {
 }
 
 func TestMCPAuth_TimeWindowDenied(t *testing.T) {
-	// Relative to now — a hardcoded date rots the test the day after it was
-	// written (wait <= 0 → no Retry-After header).
-	next := time.Now().UTC().Add(90 * time.Minute).Truncate(time.Second)
+	next := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
 	r := newMCPWindowRouter(t, &stubWindowPolicy{err: &service.TimeWindowError{NextOpen: next, TZ: "Asia/Shanghai"}})
 
 	w := mcpWindowServe(t, r, map[string]string{"x-api-key": "db-key"})
@@ -61,10 +60,9 @@ func TestMCPAuth_TimeWindowDenied(t *testing.T) {
 	if !strings.Contains(body, "time_window_denied") {
 		t.Fatalf("body must carry time_window_denied: %s", body)
 	}
-	// The message renders the next open in the KEY's wall clock (Asia/Shanghai).
-	wantWallClock := next.In(time.FixedZone("CST", 8*3600)).Format(time.RFC3339)
-	if !strings.Contains(body, wantWallClock) {
-		t.Fatalf("denial must name the next open in the key's wall clock (%s): %s", wantWallClock, body)
+	wantWall := middleware.FormatWallClock(next, "Asia/Shanghai")
+	if !strings.Contains(body, wantWall) {
+		t.Fatalf("denial must name the next open in the key's wall clock (%s): %s", wantWall, body)
 	}
 	if w.Header().Get("Retry-After") == "" {
 		t.Fatal("denial with a computable next open must carry Retry-After")

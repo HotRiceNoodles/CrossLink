@@ -257,7 +257,13 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	latencyMs := time.Since(start).Milliseconds()
 	pn := result.Route.ProviderRow.Name
 	cacheRead, cacheCreation := promptCacheTokens(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens, resp.Usage.CacheCreationTokens)
-	cc := playgroundCacheCost(result.Route, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation)
+	cc := playgroundCacheCostWithTTL(result.Route, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, resp.Usage.CacheCreation1hTokens())
+	// Reasoning is a subset of output tokens; it is recorded for observability
+	// only and never added on top of the output count.
+	chatExtra := &playgroundUsageExtra{
+		ReasoningTokens:       reasoningTokensOf(resp.Usage.CompletionTokensDetails),
+		CacheCreation1hTokens: resp.Usage.CacheCreation1hTokens(),
+	}
 
 	// Response-side guardrail check
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() {
@@ -288,8 +294,8 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 			if grErr == nil && grResult != nil {
 				if grResult.Blocked && (grResult.Action == "block" || grResult.Action == "review") {
 					// Upstream tokens were already consumed — record usage before returning.
-					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, openaiReq,
-						resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, nil,
+					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), openaiReq,
+						resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
 						result.Route, pn, latencyMs, result.FallbackCount, totalRetries,
 						true, grResult.RuleName, grResult.Truncated, "")
 					reason := "blocked by guardrail"
@@ -330,8 +336,9 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	}
 
 	sessionID := c.GetHeader("X-Session-ID")
+	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, nil,
+	go h.logUsage(sessionID, orgID, teamID, openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -341,8 +348,9 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 			"provider": pn,
 			"tokens": gin.H{
 				"input": resp.Usage.PromptTokens, "output": resp.Usage.CompletionTokens,
-				// prompt-cache counters the row is settled on (subsets of input)
+				// prompt-cache and reasoning counters the row is settled on (subsets of input / output)
 				"cache_read_tokens": cacheRead, "cache_creation_tokens": cacheCreation,
+				"reasoning_tokens": chatExtra.ReasoningTokens,
 			},
 			"latency_ms": latencyMs,
 			"fallback":   playgroundFallback(result),
@@ -447,11 +455,34 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 		defer result.CancelStream()
 	}
 
-	var inputTokens, outputTokens, cacheRead, cacheCreation int
+	var inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h, reasoningTokens int
 	var outputEstimate int
 	var modelRespBuf strings.Builder
 	var gotDone bool
 	ctxDone := c.Request.Context().Done()
+
+	// Usage frames are merged field-wise: a frame that reports only part of
+	// the counts (e.g. a trailing completion-only frame) must not erase what an
+	// earlier frame captured. Reasoning and tool arguments are output tokens
+	// too — they feed the estimate used when the upstream reported no usage.
+	var accUsage *domain.OpenAIChunkUsage
+	consume := func(u *domain.OpenAIChunkUsage, delta domain.OpenAIChunkDelta) {
+		if u != nil {
+			accUsage = domain.MergeChunkUsage(accUsage, u)
+			inputTokens = accUsage.PromptTokens
+			outputTokens = accUsage.CompletionTokens
+			cacheRead, cacheCreation = accUsage.CacheReadTokens(), accUsage.CacheCreationTokens
+			cacheCreation1h = accUsage.CacheCreation1hTokens()
+			if accUsage.CompletionTokensDetails != nil {
+				reasoningTokens = accUsage.CompletionTokensDetails.ReasoningTokens
+			}
+		}
+		outputEstimate += token.Estimate(delta.Content) + token.Estimate(delta.ReasoningContent)
+		modelRespBuf.WriteString(delta.Content)
+		for _, tc := range delta.ToolCalls {
+			outputEstimate += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
+		}
+	}
 
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() {
 		wrapper := guardrail.NewStreamGuardrailWrapper(result.StreamCh, h.guardrailSvc, req.Model, 0, c.GetInt64("team_id"), orgID, c.Request.Context())
@@ -498,7 +529,8 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				}
 				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
 				_, _, grTrunc := guardrailContext(c)
-				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc, nil,
+				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
+					&playgroundUsageExtra{ReasoningTokens: reasoningTokens},
 					result.Route, pn, time.Since(start).Milliseconds(), result.FallbackCount, totalRetries,
 					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String())
 				return
@@ -517,17 +549,12 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			}
 			fmt.Fprintf(c.Writer, "data: %s\n\n", data)
 			flusher.Flush()
-			if chunk.Chunk.Usage != nil {
-				inputTokens = chunk.Chunk.Usage.PromptTokens
-				outputTokens = chunk.Chunk.Usage.CompletionTokens
-				cacheRead, cacheCreation = promptCacheTokens(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens, chunk.Chunk.Usage.CacheCreationTokens)
-			}
-			if len(chunk.Chunk.Choices) > 0 {
-				content := chunk.Chunk.Choices[0].Delta.Content
-				if content != "" {
-					outputEstimate += token.Estimate(content)
-					modelRespBuf.WriteString(content)
+			if chunk.Chunk.Usage != nil || len(chunk.Chunk.Choices) > 0 {
+				var delta domain.OpenAIChunkDelta
+				if len(chunk.Chunk.Choices) > 0 {
+					delta = chunk.Chunk.Choices[0].Delta
 				}
+				consume(chunk.Chunk.Usage, delta)
 			}
 		}
 	} else {
@@ -553,26 +580,23 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			}
 			fmt.Fprintf(c.Writer, "data: %s\n\n", data)
 			flusher.Flush()
-			if chunk.Chunk.Usage != nil {
-				inputTokens = chunk.Chunk.Usage.PromptTokens
-				outputTokens = chunk.Chunk.Usage.CompletionTokens
-				cacheRead, cacheCreation = promptCacheTokens(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens, chunk.Chunk.Usage.CacheCreationTokens)
-			}
-			if len(chunk.Chunk.Choices) > 0 {
-				content := chunk.Chunk.Choices[0].Delta.Content
-				if content != "" {
-					outputEstimate += token.Estimate(content)
-					modelRespBuf.WriteString(content)
+			if chunk.Chunk.Usage != nil || len(chunk.Chunk.Choices) > 0 {
+				var delta domain.OpenAIChunkDelta
+				if len(chunk.Chunk.Choices) > 0 {
+					delta = chunk.Chunk.Choices[0].Delta
 				}
+				consume(chunk.Chunk.Usage, delta)
 			}
 		}
 	}
 
-	// Graceful degradation: if provider disconnected mid-stream, send [DONE]
+	// An upstream stream that ended without [DONE] is a truncation, not a
+	// completion: name it (same marker the gateway's /v1/chat/completions
+	// emits) instead of closing with a [DONE] that would precede the usage
+	// event and be repeated after it. The single [DONE] is sent last.
 	if !gotDone {
 		slog.Warn("playground: stream disconnected mid-stream", "model", req.Model)
-		fmt.Fprintln(c.Writer, "data: [DONE]")
-		fmt.Fprintln(c.Writer)
+		fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"type":"stream_interrupted","message":"upstream stream ended unexpectedly"}}`)
 		flusher.Flush()
 	}
 
@@ -590,9 +614,10 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			"latency_ms": latencyMs,
 			"provider":   pn,
 			"fallback":   playgroundFallback(result),
-			// prompt-cache counters the usage row is settled on (subsets of input)
+			// prompt-cache and reasoning counters the usage row is settled on (subsets of input / output)
 			"cache_read_tokens":     cacheRead,
 			"cache_creation_tokens": cacheCreation,
+			"reasoning_tokens":      reasoningTokens,
 		},
 	})
 	fmt.Fprintf(c.Writer, "data: %s\n\n", usageData)
@@ -604,15 +629,26 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 
 	c.Set("input_tokens", inputTokens)
 	c.Set("output_tokens", outputTokens)
-	cc := playgroundCacheCost(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation)
+	cc := playgroundCacheCostWithTTL(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h)
 	// The budget middleware charges this number, so the org budget and the
 	// usage row agree (it would otherwise price the tokens at list).
 	c.Set("cost", cc.Cost)
 
 	sessionID := c.GetHeader("X-Session-ID")
+	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc, nil,
+	go h.logUsage(sessionID, orgID, teamID, openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc,
+		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h},
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
+}
+
+// reasoningTokensOf reads the reasoning subset of an upstream completion
+// usage (0 when the upstream reports no detail).
+func reasoningTokensOf(d *domain.CompletionTokensDetails) int {
+	if d != nil {
+		return d.ReasoningTokens
+	}
+	return 0
 }
 
 // promptCacheTokens pairs the two prompt-cache counters of an OpenAI-shaped usage
@@ -629,12 +665,16 @@ func promptCacheTokens(details *domain.PromptTokensDetails, dialectHit, creation
 // playground row and an API row for the same mapping therefore carry the same cost
 // and the same cache discount.
 func playgroundCacheCost(route *router.RouteResult, in, out, cacheRead, cacheCreation int) service.CacheCost {
+	return playgroundCacheCostWithTTL(route, in, out, cacheRead, cacheCreation, 0)
+}
+
+func playgroundCacheCostWithTTL(route *router.RouteResult, in, out, cacheRead, cacheCreation, cacheWrite1h int) service.CacheCost {
 	return service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).
-		Cost(in, out, cacheRead, cacheCreation, route.InputPrice, route.OutputPrice)
+		CostWithTTL(in, out, cacheRead, cacheCreation, cacheWrite1h, route.InputPrice, route.OutputPrice)
 }
 
 func (h *PlaygroundHandler) logUsage(
-	sessionID string, orgID int64, req *domain.OpenAIRequest,
+	sessionID string, orgID, teamID int64, req *domain.OpenAIRequest,
 	inputTokens, outputTokens, cacheRead, cacheCreation int,
 	// cost is the request's priced cost. nil = this path captured no upstream
 	// usage: no cache fields, no precomputed cost and no recorded discount on
@@ -656,6 +696,7 @@ func (h *PlaygroundHandler) logUsage(
 		ModelRequested: req.Model,
 		ModelUsed:      route.ProviderModel,
 		ProviderID:     route.ProviderRow.ID,
+		TeamID:         teamID,
 		OrgID:          orgID,
 		InputTokens:    inputTokens,
 		OutputTokens:   outputTokens,
@@ -674,6 +715,7 @@ func (h *PlaygroundHandler) logUsage(
 	}
 	if extra != nil {
 		entry.ReasoningTokens = extra.ReasoningTokens
+		entry.CacheCreation1hTokens = extra.CacheCreation1hTokens
 		entry.ServiceTier = extra.ServiceTier
 		entry.ToolsUsed = extra.ToolsUsed
 	}
@@ -926,6 +968,7 @@ func (h *PlaygroundHandler) ImageGenerate(c *gin.Context) {
 	c.Set("output_price", 0)
 	c.Set("cost", cost)
 
+	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	go func() {
 		defer func() { recover() }()
@@ -936,6 +979,7 @@ func (h *PlaygroundHandler) ImageGenerate(c *gin.Context) {
 			ModelRequested:  req.Model,
 			ModelUsed:       route.ProviderModel,
 			ProviderID:      route.ProviderRow.ID,
+			TeamID:          teamID,
 			OrgID:           orgID,
 			StatusCode:      http.StatusOK,
 			LatencyMs:       latencyMs,
@@ -1090,6 +1134,7 @@ func (h *PlaygroundHandler) TextToSpeech(c *gin.Context) {
 
 	audioBase64 := "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(audioBuf.Bytes())
 
+	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	go func() {
 		defer func() { recover() }()
@@ -1100,6 +1145,7 @@ func (h *PlaygroundHandler) TextToSpeech(c *gin.Context) {
 			ModelRequested:  req.Model,
 			ModelUsed:       successRoute.ProviderModel,
 			ProviderID:      successRoute.ProviderRow.ID,
+			TeamID:          teamID,
 			OrgID:           orgID,
 			StatusCode:      http.StatusOK,
 			LatencyMs:       latencyMs,
@@ -1140,6 +1186,13 @@ func (h *PlaygroundHandler) VideoGenerate(c *gin.Context) {
 	if len(req.ReferenceImage) > 13_300_000 {
 		errorResp(c, http.StatusBadRequest, ErrVideoTooLarge, "reference image exceeds size limit (max 10 MB)")
 		return
+	}
+
+	if h.taskSvc != nil {
+		if err := h.taskSvc.CheckStorageReady(); err != nil {
+			errorResp(c, http.StatusServiceUnavailable, ErrEncryptionNotConfigured, err.Error())
+			return
+		}
 	}
 
 	c.Set("model", req.Model)
@@ -1245,6 +1298,10 @@ func (h *PlaygroundHandler) VideoGenerate(c *gin.Context) {
 		BudgetScopes:   budgetScopes,
 	})
 	if err != nil {
+		if errors.Is(err, service.ErrEncryptionNotConfigured) {
+			errorResp(c, http.StatusServiceUnavailable, ErrEncryptionNotConfigured, err.Error())
+			return
+		}
 		slog.Error("playground: failed to store video task", "error", err)
 		errorResp(c, http.StatusInternalServerError, ErrUnexpectedResponse, "failed to store task")
 		return
@@ -1276,6 +1333,10 @@ func (h *PlaygroundHandler) GetVideoStatus(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, service.ErrTaskNotFound) {
 			errorResp(c, http.StatusNotFound, ErrVideoTaskNotFound, "video task not found or expired")
+			return
+		}
+		if errors.Is(err, service.ErrEncryptionNotConfigured) {
+			errorResp(c, http.StatusServiceUnavailable, ErrEncryptionNotConfigured, err.Error())
 			return
 		}
 		slog.Error("playground: video status check failed", "taskId", taskID, "error", err)
@@ -1487,6 +1548,7 @@ func (h *PlaygroundHandler) handleTranscribeOrTranslate(c *gin.Context, isTransl
 		}
 	}
 
+	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	go func() {
 		defer func() { recover() }()
@@ -1497,6 +1559,7 @@ func (h *PlaygroundHandler) handleTranscribeOrTranslate(c *gin.Context, isTransl
 			ModelRequested:     req.Model,
 			ModelUsed:          route.ProviderModel,
 			ProviderID:         route.ProviderRow.ID,
+			TeamID:             teamID,
 			OrgID:              orgID,
 			StatusCode:         http.StatusOK,
 			LatencyMs:          latencyMs,

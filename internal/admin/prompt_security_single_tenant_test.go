@@ -54,11 +54,12 @@ func TestPromptSecurityTierGates(t *testing.T) {
 }
 
 // 单租户全链路（Pro 档 admin 上下文 org=0）：
-//   ① 供应商目录 OR-0 谓词命中 org=NULL 供应商（admin 所建、未经 boot 回填）
-//   ② 审核服务以 org=0 接入（ConnectReview 不再拒 OrgID=0）
-//   ③ 无组织作用域规则（org=0 → OrgID=nil）引用 org-0 服务通过校验
-//   ④ 运行时回填到 default org（org=1）的 Key 也能解析到 org-0 服务（providerCalls 佐证）
-//   ⑤ 应用场景侧仍按企业口径 403
+//
+//	① 供应商目录 OR-0 谓词命中 org=NULL 供应商（admin 所建、未经 boot 回填）
+//	② 审核服务以 org=0 接入（ConnectReview 不再拒 OrgID=0）
+//	③ 无组织作用域规则（org=0 → OrgID=nil）引用 org-0 服务通过校验
+//	④ 运行时回填到 default org（org=1）的 Key 也能解析到 org-0 服务（providerCalls 佐证）
+//	⑤ 应用场景侧仍按企业口径 403
 func TestPromptSecuritySingleTenant(t *testing.T) {
 	var ip net.IP
 	addrs, err := net.InterfaceAddrs()

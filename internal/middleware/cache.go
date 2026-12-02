@@ -399,9 +399,10 @@ func extractCachedResponseText(body []byte, path string) string {
 	if strings.HasSuffix(path, "/v1/messages") {
 		var resp struct {
 			Content []struct {
-				Type  string          `json:"type"`
-				Text  string          `json:"text"`
-				Input json.RawMessage `json:"input"`
+				Type     string          `json:"type"`
+				Text     string          `json:"text"`
+				Thinking string          `json:"thinking"`
+				Input    json.RawMessage `json:"input"`
 			} `json:"content"`
 		}
 		if json.Unmarshal(root["content"], &resp.Content) != nil && root["content"] == nil {
@@ -409,9 +410,13 @@ func extractCachedResponseText(body []byte, path string) string {
 		}
 		for _, b := range resp.Content {
 			switch b.Type {
-			case "text", "thinking":
+			case "text":
 				if b.Text != "" {
 					parts = append(parts, b.Text)
+				}
+			case "thinking":
+				if b.Thinking != "" {
+					parts = append(parts, b.Thinking)
 				}
 			case "tool_use":
 				if len(b.Input) > 0 {

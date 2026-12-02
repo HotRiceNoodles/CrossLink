@@ -251,7 +251,7 @@ func TestCalibrateTarget_R1_BaselinePlusLostSettles(t *testing.T) {
 	if _, err := cal.calibrateTarget(context.Background(), tok, "team", tid, pk, "monthly", start, end); err != nil {
 		t.Fatalf("R1 round1: %v", err)
 	}
-	cal.finalizeTarget(context.Background(), "team", tid, pk, "monthly", 100.0, 1000)
+	cal.finalizeTarget(context.Background(), "team", tid, pk, "monthly", 100.0, 1000, nil)
 	rel()
 	// Lost settles: 10 rows, cost 1.0 each, NO marks.
 	for i := 0; i < 10; i++ {
@@ -328,7 +328,7 @@ func TestCalibrateTarget_R3_LateRowOldCreatedAtNewID(t *testing.T) {
 	if spent1, err := cal.calibrateTarget(context.Background(), tok, "team", tid, pk, "monthly", start, end); err != nil {
 		t.Fatalf("R3 round1: %v", err)
 	} else {
-		cal.finalizeTarget(context.Background(), "team", tid, pk, "monthly", spent1, 1000)
+		cal.finalizeTarget(context.Background(), "team", tid, pk, "monthly", spent1, 1000, nil)
 	}
 	rel()
 	// WAL-replay shape: OLD created_at (round-1 window), NEW id.
@@ -399,8 +399,8 @@ func TestCalibrateTarget_R4_LateRowNotAbsorbedByFarSum(t *testing.T) {
 	if err := bs.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = bs.journal.Close() }) // Windows: release the journal handle for TempDir cleanup
-	appendJournalLine(t, bs.journal.path, "team", "44", PeriodKey("monthly"), "r4-late", 9.0, time.Now().Unix())
+	t.Cleanup(func() { _ = bs.journal.Close() })
+	appendJournalLine(t, bs.journal.path, "team", "44", pk, "r4-late", 9.0, time.Now().Unix())
 	if _, rerr := bs.SettleJournalRound(context.Background(), cal, 5*time.Second); rerr != nil {
 		t.Fatalf("R4 journal round: %v", rerr)
 	}
@@ -492,15 +492,15 @@ func TestCalibrateTarget_R7_FarSegmentExactlyOnce(t *testing.T) {
 	start, end := periodBoundaries("monthly")
 	pk := PeriodKey("monthly")
 	tm := tid
-	// FAR row: older than the settle guard (~71m), clamped INSIDE the current
-	// period — a fixed 72h offset falls out of the window on the month's first
-	// day(s) and the far SUM legitimately misses it (time-bomb, seen 2026-12-01).
-	farTS := time.Now().UTC().Add(-72 * time.Hour)
-	if farTS.Before(start) {
-		farTS = start.Add(time.Hour) // past the guard, inside the period
+	// FAR row: created 72h ago (outside any default guard). On days 1-3 of a
+	// month Now-72h falls in the previous month, so widen start to keep the
+	// row inside the calibrated window year-round.
+	farAt := time.Now().UTC().Add(-72 * time.Hour)
+	if farAt.Before(start) {
+		start = farAt.Add(-time.Hour)
 	}
 	db.Create(&model.UsageLog{RequestID: "far-1", TeamID: &tm, Cost: 6.0, Currency: "CNY",
-		RouteType: "openai", StatusCode: 200, CreatedAt: farTS})
+		RouteType: "openai", StatusCode: 200, CreatedAt: farAt})
 	tok, rel, _ := cal.acquireCalibrationLock(context.Background())
 	if rel == nil {
 		t.Fatal("lock")
@@ -526,8 +526,8 @@ func TestCalibrateTarget_R7_FarSegmentExactlyOnce(t *testing.T) {
 	if err := bs.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = bs.journal.Close() }) // Windows: release the journal handle for TempDir cleanup
-	appendJournalLine(t, bs.journal.path, "team", "47", PeriodKey("monthly"), "far-1", 6.0, time.Now().Add(-72*time.Hour).Unix())
+	t.Cleanup(func() { _ = bs.journal.Close() })
+	appendJournalLine(t, bs.journal.path, "team", "47", pk, "far-1", 6.0, time.Now().Add(-72*time.Hour).Unix())
 	st, rerr := bs.SettleJournalRound(context.Background(), cal, 5*time.Second)
 	if rerr != nil {
 		t.Fatalf("R7 journal: %v", rerr)
@@ -559,7 +559,7 @@ func TestCalibrateTarget_B1_UpgradeDefersFarWhenJournalLive(t *testing.T) {
 	if err := bs.OpenSettleJournal(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = bs.journal.Close() }) // Windows: release the journal handle for TempDir cleanup
+	t.Cleanup(func() { _ = bs.journal.Close() })
 	if err := bs.journal.append(settleRetryTask{scope: "team", targetID: "51", period: "monthly", pk: pk, reqID: "live-1", cost: 4.0}); err != nil {
 		t.Fatal(err)
 	}
@@ -663,4 +663,37 @@ func TestCalibrateTarget_B3_VanishedWatermarkIsUpgrade(t *testing.T) {
 	}
 	_ = spent
 	_ = tm
+}
+
+// 单币种回归（改造清单 3.5）：预算校准的 SUM 不按行币种过滤——历史上混币
+// 部署会把 CNY 和 USD 数值直接相加（隐性错误）；单币种设计下所有行都是平台
+// 币种，无过滤的 SUM 是唯一正确语义。本测试固化：无论行的 currency 标签是
+// 什么（含历史遗留的混合标签），校准抬升都按成本全额求和。
+func TestCalibrateTarget_SingleCurrencySumsAllRows(t *testing.T) {
+	cal, _, rdb, db := newCalTargetHarness(t)
+	tid := int64(77)
+	now := time.Now().UTC().Add(-time.Minute)
+	rows := []model.UsageLog{
+		{RequestID: "sc-cny-1", TeamID: &tid, Cost: 2.0, Currency: "CNY", RouteType: "openai", StatusCode: 200, CreatedAt: now},
+		{RequestID: "sc-cny-2", TeamID: &tid, Cost: 3.0, Currency: "CNY", RouteType: "openai", StatusCode: 200, CreatedAt: now},
+		// 历史遗留的异币标签行（合法存在）——校准不得按标签过滤或分组。
+		{RequestID: "sc-usd-1", TeamID: &tid, Cost: 5.0, Currency: "USD", RouteType: "openai", StatusCode: 200, CreatedAt: now},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	start, end := periodBoundaries("monthly")
+	pk := PeriodKey("monthly")
+	token, rel, _ := cal.acquireCalibrationLock(context.Background())
+	if rel == nil {
+		t.Fatal("lock")
+	}
+	defer rel()
+	if _, err := cal.calibrateTarget(context.Background(), token, "team", tid, pk, "monthly", start, end); err != nil {
+		t.Fatalf("calibrate: %v", err)
+	}
+	b, _ := rdb.Get(context.Background(), "budget:team:77:"+pk).Float64()
+	if b != 10.0 {
+		t.Fatalf("budget=%v want 10.0 (unfiltered SUM over all rows, single-currency semantics)", b)
+	}
 }

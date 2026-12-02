@@ -194,6 +194,7 @@ type pgClientUsage struct {
 	Output              int `json:"output"`
 	CacheReadTokens     int `json:"cache_read_tokens"`
 	CacheCreationTokens int `json:"cache_creation_tokens"`
+	ReasoningTokens     int `json:"reasoning_tokens"`
 }
 
 func playgroundUsageEvent(t *testing.T, sseBody string) pgClientUsage {

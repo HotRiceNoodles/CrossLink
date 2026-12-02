@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 
+	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -21,19 +22,20 @@ import (
 // (nothing came back, a stream was cut before its terminal event): the row is
 // then written without token counts, as this path always has.
 type pgResponsesUsage struct {
-	measured                  bool
-	inputTokens, outputTokens int
-	cacheRead, cacheCreation  int
-	reasoningTokens           int
-	billing                   service.ResponsesBilling
+	measured                                  bool
+	inputTokens, outputTokens                 int
+	cacheRead, cacheCreation, cacheCreation1h int
+	reasoningTokens                           int
+	billing                                   service.ResponsesBilling
 }
 
 // playgroundUsageExtra is the Responses observability the gateway's usage row
 // carries besides the cost; nil for the chat paths.
 type playgroundUsageExtra struct {
-	ReasoningTokens int
-	ServiceTier     string
-	ToolsUsed       datatypes.JSON
+	ReasoningTokens       int
+	CacheCreation1hTokens int
+	ServiceTier           string
+	ToolsUsed             datatypes.JSON
 }
 
 type pgResponsesUsageJSON struct {
@@ -82,6 +84,48 @@ func pgResponsesUsageFromPayload(payload []byte) (pgResponsesUsage, bool) {
 	return usage, true
 }
 
+// pgResponsesUsageFromTranslated reads the usage of a 3B-translated response
+// straight off the typed struct. Re-parsing the marshaled body would lose
+// cache_creation_tokens (an internal-only field, json:"-") and thereby bill
+// Anthropic-protocol cache writes as free on the translated path.
+func pgResponsesUsageFromTranslated(r *domain.ResponsesResponse, body []byte) pgResponsesUsage {
+	usage := pgResponsesUsage{measured: true,
+		inputTokens:     r.Usage.InputTokens,
+		outputTokens:    r.Usage.OutputTokens,
+		cacheCreation:   r.Usage.CacheCreationTokens,
+		cacheCreation1h: r.Usage.CacheCreation1hTokens,
+		reasoningTokens: 0,
+	}
+	if r.Usage.InputTokensDetails != nil {
+		usage.cacheRead = r.Usage.InputTokensDetails.CachedTokens
+	}
+	if r.Usage.OutputTokensDetails != nil {
+		usage.reasoningTokens = r.Usage.OutputTokensDetails.ReasoningTokens
+	}
+	usage.billing.Executed = service.ResponsesExecutedTools(body)
+	return usage
+}
+
+// pgResponsesUsageFromChunkUsage reads the usage a 3B-translated stream
+// captured from the chat upstream's OpenAI-shaped usage frames.
+func pgResponsesUsageFromChunkUsage(u *domain.OpenAIChunkUsage) pgResponsesUsage {
+	if u == nil {
+		return pgResponsesUsage{}
+	}
+	usage := pgResponsesUsage{measured: true,
+		inputTokens:     u.PromptTokens,
+		outputTokens:    u.CompletionTokens,
+		cacheRead:       u.CacheReadTokens(),
+		cacheCreation:   u.CacheCreationTokens,
+		cacheCreation1h: u.CacheCreation1hTokens(),
+		reasoningTokens: 0,
+	}
+	if u.CompletionTokensDetails != nil {
+		usage.reasoningTokens = u.CompletionTokensDetails.ReasoningTokens
+	}
+	return usage
+}
+
 // responsesCompletedKey holds the terminal response.completed payload a
 // passthrough stream (3A) relay saw: the relay copies bytes through without
 // deserializing, so this is the one place its usage can be read from.
@@ -102,8 +146,8 @@ func priceResponsesUsage(c *gin.Context, rawBody []byte, route *router.RouteResu
 	if pgRouteSupportsResponses(route) {
 		billing.ServiceTier, billing.Requested = service.ResponsesRequestBilling(rawBody)
 	}
-	cost, discount := service.ResponsesSettlement(&billing, service.ParseResponsesPricing(route.ExtraConfig),
-		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, route.InputPrice, route.OutputPrice,
+	cost, discount := service.ResponsesSettlementWithTTL(&billing, service.ParseResponsesPricing(route.ExtraConfig),
+		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice,
 		service.CachePricingOf(service.DefaultCachePricing("responses"), route.ExtraConfig))
 	// Same shape the gateway row's tools_used column carries.
 	tools, _ := json.Marshal(struct {
@@ -111,6 +155,6 @@ func priceResponsesUsage(c *gin.Context, rawBody []byte, route *router.RouteResu
 		Cost *service.ResponsesCost `json:"cost,omitempty"`
 	}{ResponsesBilling: billing, Cost: &cost})
 	c.Set("cost", cost.TotalCost)
-	return &service.CacheCost{Full: cost.TokenCost + discount, Cost: cost.TotalCost, Discount: discount},
-		&playgroundUsageExtra{ReasoningTokens: u.reasoningTokens, ServiceTier: billing.ServiceTier, ToolsUsed: tools}
+	return &service.CacheCost{Full: cost.TokenCost*cost.TierMult + discount, Cost: cost.TotalCost, Discount: discount},
+		&playgroundUsageExtra{ReasoningTokens: u.reasoningTokens, CacheCreation1hTokens: u.cacheCreation1h, ServiceTier: billing.ServiceTier, ToolsUsed: tools}
 }

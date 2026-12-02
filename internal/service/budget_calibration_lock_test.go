@@ -146,3 +146,71 @@ func TestCalibrationLock_LeaseExpiryAndStaleHolderWriteRejected(t *testing.T) {
 	newRelease()
 	release() // stale token: unlock script is a no-op (ownership mismatch)
 }
+
+func TestBudgetCalibration_UsesBillableCostWithLegacyFallback(t *testing.T) {
+	a, _, _, db := newCalibrationFixture(t)
+	ctx := context.Background()
+
+	token, release, err := a.acquireCalibrationLock(ctx)
+	require.NoError(t, err)
+	defer release()
+
+	tm := int64(2)
+	now := time.Now().UTC().Add(-time.Minute)
+	rows := []model.UsageLog{
+		// Markup row (1.5×): billable_cost=15 wins over cost=10.
+		{RequestID: "bc-markup", TeamID: &tm, Cost: 10.0, BillableCost: 15.0, Currency: "CNY", RouteType: "openai", StatusCode: 200, CreatedAt: now},
+		// Discount row (0.5×): billable_cost=5 wins over cost=10.
+		{RequestID: "bc-discount", TeamID: &tm, Cost: 10.0, BillableCost: 5.0, Currency: "CNY", RouteType: "openai", StatusCode: 200, CreatedAt: now},
+		// Pre-000070 legacy row (billable_cost=0): falls back to cost=10.
+		{RequestID: "bc-legacy", TeamID: &tm, Cost: 10.0, BillableCost: 0, Currency: "CNY", RouteType: "openai", StatusCode: 200, CreatedAt: now},
+	}
+	for i := range rows {
+		require.NoError(t, db.Create(&rows[i]).Error)
+	}
+
+	start, end := periodBoundaries("monthly")
+	spent, cerr := a.calibrateTarget(ctx, token, "team", tm, PeriodKey("monthly"), "monthly", start, end)
+	require.NoError(t, cerr)
+	require.InDelta(t, 30.0, spent, 1e-9, "15 (markup) + 5 (discount) + 10 (legacy fallback)")
+}
+
+// Regression: BudgetSnapshot rows created by calibration must populate OrgID so
+// org-scoped admins can read BudgetHistory (which filters WHERE org_id = ?).
+func TestBudgetCalibration_SnapshotsCarryOrgID(t *testing.T) {
+	t.Parallel()
+	a, _, _, db := newCalibrationFixture(t)
+	ctx := context.Background()
+
+	orgID := int64(42)
+	teamID := int64(77)
+	keyID := int64(88)
+	require.NoError(t, db.Create(&model.Organization{ID: orgID, Name: "acme", Status: 1, BudgetLimit: 500, BudgetPeriod: "monthly"}).Error)
+	require.NoError(t, db.Create(&model.Team{ID: teamID, OrgID: &orgID, Name: "eng", BudgetLimit: 200, BudgetPeriod: "monthly"}).Error)
+	require.NoError(t, db.Create(&model.APIKey{ID: keyID, OrgID: &orgID, TeamID: &teamID, Name: "k1", KeyPrefix: "cl-1", KeyHash: "h1", Status: 1, MaxBudget: 100, BudgetPeriod: "monthly", PriceMultiplier: 2.0}).Error)
+
+	now := time.Now().UTC().Add(-time.Minute)
+	require.NoError(t, db.Create(&model.UsageLog{
+		RequestID: "org-snap-1", APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID,
+		Cost: 5.0, BillableCost: 10.0, Currency: "CNY", RouteType: "openai", StatusCode: 200, CreatedAt: now,
+	}).Error)
+
+	require.NoError(t, a.CalibrateOnce(ctx))
+
+	pk := PeriodKey("monthly")
+	for _, tc := range []struct {
+		targetType string
+		targetID   int64
+	}{
+		{"org", orgID},
+		{"team", teamID},
+		{"key", keyID},
+	} {
+		var snap model.BudgetSnapshot
+		require.NoError(t, db.Where("target_type = ? AND target_id = ? AND period_key = ?", tc.targetType, tc.targetID, pk).First(&snap).Error,
+			"missing snapshot for %s:%d", tc.targetType, tc.targetID)
+		require.NotNil(t, snap.OrgID, "%s:%d snapshot must carry OrgID", tc.targetType, tc.targetID)
+		require.Equal(t, orgID, *snap.OrgID, "%s:%d snapshot OrgID mismatch", tc.targetType, tc.targetID)
+		require.InDelta(t, 10.0, snap.Spent, 1e-9, "%s:%d snapshot spent should reflect billable_cost", tc.targetType, tc.targetID)
+	}
+}

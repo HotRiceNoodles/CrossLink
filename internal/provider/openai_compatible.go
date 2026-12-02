@@ -100,7 +100,10 @@ func marshalChatBodyWithExtensions(req *domain.OpenAIRequest) []byte {
 					}
 				}
 				if len(oc.Format) > 0 {
-					top["response_format"] = oc.Format
+					// The envelope keeps format in the SOURCE protocol's
+					// shape; an anthropic-inbound one is flat and has to be
+					// nested for an openai-protocol upstream.
+					top["response_format"] = admission.FormatForOpenAI(req.Extensions.SourceProtocol, oc.Format)
 					merged = true
 				}
 			}
@@ -388,8 +391,11 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 			continue
 		}
 
-		if strings.HasPrefix(line, "data: ") {
-			data := strings.TrimPrefix(line, "data: ")
+		// SSE makes the space after the field colon optional ("data:{…}" is
+		// the same line as "data: {…}"); demanding it read such upstreams as
+		// an empty stream.
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 
 			if data == "[DONE]" {
 				if sawParseError || sawUpstreamError {
@@ -755,7 +761,7 @@ func (p *OpenAICompatibleProvider) transcribeOrTranslate(ctx context.Context, re
 }
 
 func (p *OpenAICompatibleProvider) CreateBatch(ctx context.Context, req *domain.BatchRequest, apiKey string) (*domain.BatchResponse, error) {
-	u := p.baseURL + "/batch"
+	u := p.baseURL + "/batches"
 	body, _ := json.Marshal(req)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
@@ -779,7 +785,7 @@ func (p *OpenAICompatibleProvider) CreateBatch(ctx context.Context, req *domain.
 }
 
 func (p *OpenAICompatibleProvider) GetBatch(ctx context.Context, batchID string, apiKey string) (*domain.BatchResponse, error) {
-	u := p.baseURL + "/batch/" + batchID
+	u := p.baseURL + "/batches/" + url.PathEscape(batchID)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -848,7 +854,7 @@ func (p *OpenAICompatibleProvider) GetFileContent(ctx context.Context, fileID, a
 }
 
 func (p *OpenAICompatibleProvider) CancelBatch(ctx context.Context, batchID string, apiKey string) (*domain.BatchResponse, error) {
-	u := p.baseURL + "/batch/" + batchID + "/cancel"
+	u := p.baseURL + "/batches/" + url.PathEscape(batchID) + "/cancel"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)

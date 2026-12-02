@@ -14,11 +14,22 @@ type CachePricing struct {
 	// WritePremium is the fraction of the input price ADDED on a cache-creation
 	// token (0.25 = write tokens bill at 125%).
 	WritePremium float64
+	// WritePremium1h is the premium on a cache write made with the 1-hour TTL
+	// (Anthropic usage.cache_creation.ephemeral_1h_input_tokens, priced at 2×
+	// the base input price on Anthropic's list). Zero with WritePremium1hSet
+	// false means those writes bill like every other write — keeping the
+	// zero-value pricing a no-op.
+	WritePremium1h float64
+	// WritePremium1hSet pins WritePremium1h when an operator explicitly sets
+	// cache_write_1h_multiplier=1.0 (0 premium) so CostWithTTL does not fall
+	// back to WritePremium.
+	WritePremium1hSet bool
 }
 
 // AnthropicCachePricing is Anthropic's prompt-cache price list: cache reads at
-// 0.1×, 5-minute cache writes at 1.25× the base input price.
-var AnthropicCachePricing = CachePricing{ReadDiscount: 0.9, WritePremium: 0.25}
+// 0.1×, 5-minute cache writes at 1.25× and 1-hour cache writes at 2× the base
+// input price.
+var AnthropicCachePricing = CachePricing{ReadDiscount: 0.9, WritePremium: 0.25, WritePremium1h: 1.0}
 
 // CacheCost is the outcome of pricing one request under a CachePricing.
 type CacheCost struct {
@@ -36,13 +47,53 @@ type CacheCost struct {
 // inputTokens (the usage pipeline folds both into input_tokens), so the
 // adjustment is applied on top of the plain token cost.
 func (p CachePricing) Cost(inputTokens, outputTokens, cacheRead, cacheCreation int, inputPrice, outputPrice float64) CacheCost {
+	return p.CostWithTTL(inputTokens, outputTokens, cacheRead, cacheCreation, 0, inputPrice, outputPrice)
+}
+
+// CostWithTTL is Cost for a usage whose cache writes are split by TTL:
+// cacheWrite1h is the subset of cacheCreation written with the 1-hour TTL and
+// takes WritePremium1h. cacheWrite1h can never add tokens: it is a part of
+// cacheCreation, which is itself a part of inputTokens.
+func (p CachePricing) CostWithTTL(inputTokens, outputTokens, cacheRead, cacheCreation, cacheWrite1h int, inputPrice, outputPrice float64) CacheCost {
 	full := inputPrice*float64(inputTokens)/1000 + outputPrice*float64(outputTokens)/1000
 	cost := full
+	// cacheRead and cacheCreation are disjoint subsets of inputTokens; clamp
+	// malformed upstream counts into [0, inputTokens] so an out-of-range
+	// cacheRead can never eat into outputTokens' charge or overlap writes.
+	inCap := inputTokens
+	if inCap < 0 {
+		inCap = 0
+	}
+	if cacheRead < 0 {
+		cacheRead = 0
+	}
+	if cacheRead > inCap {
+		cacheRead = inCap
+	}
+	if cacheCreation < 0 {
+		cacheCreation = 0
+	}
+	if rem := inCap - cacheRead; cacheCreation > rem {
+		cacheCreation = rem
+	}
+	if cacheWrite1h > cacheCreation {
+		cacheWrite1h = cacheCreation
+	}
+	if cacheWrite1h < 0 {
+		cacheWrite1h = 0
+	}
 	if cacheRead > 0 {
 		cost -= inputPrice * float64(cacheRead) * p.ReadDiscount / 1000
 	}
 	if cacheCreation > 0 {
-		cost += inputPrice * float64(cacheCreation) * p.WritePremium / 1000
+		cost += inputPrice * float64(cacheCreation-cacheWrite1h) * p.WritePremium / 1000
+	}
+	if cacheWrite1h > 0 {
+		premium1h := p.WritePremium1h
+		if premium1h == 0 && !p.WritePremium1hSet {
+			premium1h = p.WritePremium
+		}
+		cost += inputPrice * float64(cacheWrite1h) * premium1h / 1000
 	}
 	if cost < 0 {
 		cost = 0
@@ -62,13 +113,15 @@ func DefaultCachePricing(routeType string) CachePricing {
 }
 
 // CachePricingOf resolves the effective pricing of one route: the mapping's
-// extra_config multipliers (cache_read_multiplier / cache_write_multiplier,
-// both relative to the input price) override routeDefault when set. A config
-// that fails to parse falls back to the default — never to a guess.
+// extra_config multipliers (cache_read_multiplier / cache_write_multiplier /
+// cache_write_1h_multiplier, all relative to the input price) override
+// routeDefault when set. A config that fails to parse falls back to the
+// default — never to a guess.
 func CachePricingOf(routeDefault CachePricing, extraConfig json.RawMessage) CachePricing {
 	var cfg struct {
-		CacheReadMultiplier  *float64 `json:"cache_read_multiplier"`
-		CacheWriteMultiplier *float64 `json:"cache_write_multiplier"`
+		CacheReadMultiplier    *float64 `json:"cache_read_multiplier"`
+		CacheWriteMultiplier   *float64 `json:"cache_write_multiplier"`
+		CacheWrite1hMultiplier *float64 `json:"cache_write_1h_multiplier"`
 	}
 	if len(extraConfig) == 0 || json.Unmarshal(extraConfig, &cfg) != nil {
 		return routeDefault
@@ -78,7 +131,15 @@ func CachePricingOf(routeDefault CachePricing, extraConfig json.RawMessage) Cach
 		p.ReadDiscount = 1 - *cfg.CacheReadMultiplier
 	}
 	if cfg.CacheWriteMultiplier != nil && *cfg.CacheWriteMultiplier > 0 {
+		// When only the flat write multiplier is configured, it applies to
+		// writes of either TTL, dropping any 1-hour premium from routeDefault.
 		p.WritePremium = *cfg.CacheWriteMultiplier - 1
+		p.WritePremium1h = 0
+		p.WritePremium1hSet = false
+	}
+	if cfg.CacheWrite1hMultiplier != nil && *cfg.CacheWrite1hMultiplier > 0 {
+		p.WritePremium1h = *cfg.CacheWrite1hMultiplier - 1
+		p.WritePremium1hSet = p.WritePremium1h == 0
 	}
 	return p
 }

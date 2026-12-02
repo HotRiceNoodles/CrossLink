@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/config"
-	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/pkg/token"
 	"github.com/gin-gonic/gin"
@@ -183,6 +182,11 @@ func rateLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, org
 // Returns the sum of estimated input tokens (from messages/prompt content)
 // plus an output token estimate (from max_tokens or a default of 1024).
 // Returns 0 if the body cannot be parsed.
+//
+// It serves both wire protocols: message content may be a string or an array
+// (OpenAI text parts, Anthropic content blocks), and a decode that only
+// accepted strings used to yield 0 — the bare default reservation — for every
+// multimodal / Anthropic-protocol request.
 func estimateTokens(c *gin.Context) int {
 	bodyBytes := GetBodyBytes(c)
 	if bodyBytes == nil {
@@ -196,11 +200,19 @@ func estimateTokens(c *gin.Context) int {
 	}
 
 	var probe struct {
-		Prompt   string `json:"prompt"`
+		Prompt   string          `json:"prompt"`
+		System   json.RawMessage `json:"system"`
 		Messages []struct {
-			Content string `json:"content"`
+			Content          json.RawMessage `json:"content"`
+			ReasoningContent string          `json:"reasoning_content"`
+			ToolCalls        []struct {
+				Function struct {
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
 		} `json:"messages"`
-		MaxTokens int `json:"max_tokens"`
+		MaxTokens           int `json:"max_tokens"`
+		MaxCompletionTokens int `json:"max_completion_tokens"`
 	}
 	if json.Unmarshal(bodyBytes, &probe) != nil {
 		return 0
@@ -210,17 +222,60 @@ func estimateTokens(c *gin.Context) int {
 	if probe.Prompt != "" {
 		total += token.Estimate(probe.Prompt)
 	}
+	total += estimateContentTokens(probe.System)
 	for _, m := range probe.Messages {
-		if m.Content != "" {
-			total += token.Estimate(m.Content)
+		total += estimateContentTokens(m.Content)
+		total += token.Estimate(m.ReasoningContent)
+		for _, tc := range m.ToolCalls {
+			total += token.Estimate(tc.Function.Arguments)
 		}
 	}
 	if total == 0 {
 		return 0
 	}
 
-	total += outputTokenReservation(probe.MaxTokens)
+	// max_completion_tokens is OpenAI's newer name for max_tokens.
+	maxTokens := probe.MaxTokens
+	if probe.MaxCompletionTokens > maxTokens {
+		maxTokens = probe.MaxCompletionTokens
+	}
+	total += outputTokenReservation(maxTokens)
 	return total
+}
+
+// estimateContentTokens counts the text a content field carries: a string, or
+// an array of blocks — OpenAI text parts and Anthropic text / thinking /
+// tool_use input / tool_result content alike. Media parts contribute nothing.
+func estimateContentTokens(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return token.Estimate(s)
+	}
+	var blocks []struct {
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		Thinking string          `json:"thinking"`
+		Input    json.RawMessage `json:"input"`
+		Content  json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return 0
+	}
+	n := 0
+	for _, b := range blocks {
+		switch b.Type {
+		case "tool_use":
+			n += token.Estimate(string(b.Input))
+		case "tool_result":
+			n += estimateContentTokens(b.Content)
+		default:
+			n += token.Estimate(b.Text) + token.Estimate(b.Thinking)
+		}
+	}
+	return n
 }
 
 // outputTokenReservation estimates the output-token portion of a TPM reservation.
@@ -241,7 +296,8 @@ func outputTokenReservation(maxTokens int) int {
 }
 
 // estimateResponsesTokens estimates TPM reservation for a Responses API body.
-// input is polymorphic (string or array of message/function_call_output items).
+// input is polymorphic (string or array of message / function_call /
+// function_call_output items; a message item may omit "type").
 func estimateResponsesTokens(bodyBytes []byte) int {
 	var probe struct {
 		Input           json.RawMessage `json:"input"`
@@ -261,17 +317,22 @@ func estimateResponsesTokens(bodyBytes []byte) int {
 			total += token.Estimate(s)
 		} else {
 			var items []struct {
-				Type    string          `json:"type"`
-				Content json.RawMessage `json:"content"`
-				Output  string          `json:"output"`
+				Type      string          `json:"type"`
+				Content   json.RawMessage `json:"content"`
+				Output    string          `json:"output"`
+				Arguments string          `json:"arguments"`
 			}
 			if json.Unmarshal(probe.Input, &items) == nil {
 				for _, it := range items {
-					if it.Type == "message" && len(it.Content) > 0 {
-						total += token.Estimate(domain.ContentText(it.Content))
+					// {"role":…,"content":…} without "type" is a message too.
+					if it.Type == "message" || it.Type == "" {
+						total += estimateContentTokens(it.Content)
 					}
-					if it.Type == "function_call_output" && it.Output != "" {
+					if it.Type == "function_call_output" {
 						total += token.Estimate(it.Output)
+					}
+					if it.Type == "function_call" {
+						total += token.Estimate(it.Arguments)
 					}
 				}
 			}

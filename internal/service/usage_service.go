@@ -126,20 +126,21 @@ type UsageEntry struct {
 	ErrorStage         string
 	// Attempts is the serialized fallback timeline; nil on clean single-attempt
 	// successes (error observability L2).
-	Attempts            datatypes.JSON
-	UserMessage         string
-	ModelResponse       string
-	FallbackCount       int
-	RetryCount          int
-	GuardrailTriggered  bool
-	GuardrailRule       string
-	GuardrailTruncated  bool
-	AgentType           string
-	SecurityEvents      datatypes.JSON
-	CacheHit            bool
-	ReasoningTokens     int
-	CacheReadTokens     int
-	CacheCreationTokens int
+	Attempts              datatypes.JSON
+	UserMessage           string
+	ModelResponse         string
+	FallbackCount         int
+	RetryCount            int
+	GuardrailTriggered    bool
+	GuardrailRule         string
+	GuardrailTruncated    bool
+	AgentType             string
+	SecurityEvents        datatypes.JSON
+	CacheHit              bool
+	ReasoningTokens       int
+	CacheReadTokens       int
+	CacheCreationTokens   int
+	CacheCreation1hTokens int
 	// CacheDiscount records the cache price adjustment (see
 	// model.UsageLog.CacheDiscount); nil = not recorded.
 	CacheDiscount *float64
@@ -167,7 +168,13 @@ type UsageEntry struct {
 }
 
 func (e *UsageEntry) cost() float64 {
-	if e.PrecomputedCost > 0 {
+	// A caller that already ran cache pricing records CacheDiscount (even when
+	// the settled cost is 0, e.g. 100% cache-read discount with 0 output);
+	// honor PrecomputedCost rather than falling back to list price.
+	if e.PrecomputedCost > 0 || e.CacheDiscount != nil {
+		if e.PrecomputedCost < 0 {
+			return 0
+		}
 		return e.PrecomputedCost
 	}
 	return e.InputPrice*float64(e.InputTokens)/1000 + e.OutputPrice*float64(e.OutputTokens)/1000
@@ -199,25 +206,26 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		BillableCost:   upstreamCost * mult,
 		// Single-currency: the row currency is the deployment-wide fixed
 		// billing_currency (write-once), never a per-request choice.
-		Currency:            settings.PlatformCurrency(),
-		LatencyMs:           int(entry.LatencyMs),
-		StatusCode:          entry.StatusCode,
-		ErrorType:           entry.ErrorType,
-		FallbackCount:       entry.FallbackCount,
-		RetryCount:          entry.RetryCount,
-		GuardrailTriggered:  entry.GuardrailTriggered,
-		GuardrailRule:       entry.GuardrailRule,
-		GuardrailTruncated:  entry.GuardrailTruncated,
-		CacheHit:            entry.CacheHit,
-		AgentType:           entry.AgentType,
-		SecurityEvents:      entry.SecurityEvents,
-		ReasoningTokens:     entry.ReasoningTokens,
-		CacheReadTokens:     entry.CacheReadTokens,
-		CacheCreationTokens: entry.CacheCreationTokens,
-		CacheDiscount:       entry.CacheDiscount,
-		ServiceTier:         entry.ServiceTier,
-		ToolsUsed:           entry.ToolsUsed,
-		SessionID:           entry.SessionID,
+		Currency:              settings.PlatformCurrency(),
+		LatencyMs:             int(entry.LatencyMs),
+		StatusCode:            entry.StatusCode,
+		ErrorType:             entry.ErrorType,
+		FallbackCount:         entry.FallbackCount,
+		RetryCount:            entry.RetryCount,
+		GuardrailTriggered:    entry.GuardrailTriggered,
+		GuardrailRule:         entry.GuardrailRule,
+		GuardrailTruncated:    entry.GuardrailTruncated,
+		CacheHit:              entry.CacheHit,
+		AgentType:             entry.AgentType,
+		SecurityEvents:        entry.SecurityEvents,
+		ReasoningTokens:       entry.ReasoningTokens,
+		CacheReadTokens:       entry.CacheReadTokens,
+		CacheCreationTokens:   entry.CacheCreationTokens,
+		CacheCreation1hTokens: entry.CacheCreation1hTokens,
+		CacheDiscount:         entry.CacheDiscount,
+		ServiceTier:           entry.ServiceTier,
+		ToolsUsed:             entry.ToolsUsed,
+		SessionID:             entry.SessionID,
 	}
 	if entry.FirstTokenMs > 0 {
 		ms := int(entry.FirstTokenMs)

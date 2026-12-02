@@ -172,6 +172,28 @@ func TestVideoSettlement_BillsWithoutClientPoll(t *testing.T) {
 	assert.Len(t, e.budget.snapshot(), 1)
 }
 
+func TestVideoSettlement_ReportsBillableCostWithMultiplier(t *testing.T) {
+	t.Parallel()
+	e := newVideoEnv(t)
+	ctx := context.Background()
+
+	_, err := e.svc.SubmitTask(ctx, VideoSubmitParams{
+		UpstreamTaskID: "up-mult", ProviderName: "stub-video", APIKey: "vendor-key", Model: "vid",
+		OrgID: 9, TeamID: 7, InputPrice: 1.5, PriceMultiplier: 2.0,
+		BudgetScopes: []BudgetScope{{Scope: "team", ID: "7", Period: "monthly", Limit: 10}},
+	})
+	require.NoError(t, err)
+
+	e.stub.setStatus("completed", false)
+	e.svc.settlePending(ctx)
+
+	rows := e.usageRows(t)
+	require.Len(t, rows, 1)
+	assert.InDelta(t, 1.5, rows[0].Cost, 1e-9)
+	assert.InDelta(t, 3.0, rows[0].BillableCost, 1e-9)
+	assert.Equal(t, []budgetReport{{"team", "7", "monthly", 3.0}}, e.budget.snapshot(), "budget report must use billable_cost")
+}
+
 // A transient upstream failure keeps the task tracked; a record that has
 // expired is dropped instead of being polled forever.
 func TestVideoSettlement_KeepsRunningAndDropsHopeless(t *testing.T) {
@@ -216,4 +238,41 @@ func TestVideoSettlement_ARunningTaskIsAskedAboutOncePerRound(t *testing.T) {
 	e.svc.settlePending(ctx)
 	assert.Empty(t, e.tracked(ctx))
 	assert.Len(t, e.usageRows(t), 1)
+}
+
+func TestVideoTaskService_EncryptionNotConfigured(t *testing.T) {
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	// Redis enabled without an encryption master key must fail fast with
+	// ErrEncryptionNotConfigured on preflight, SubmitTask, and GetTask.
+	svc := NewVideoTaskService(rdb, nil, nil, nil)
+	t.Cleanup(svc.Close)
+
+	require.ErrorIs(t, svc.CheckStorageReady(), ErrEncryptionNotConfigured)
+
+	_, err := svc.SubmitTask(context.Background(), VideoSubmitParams{
+		UpstreamTaskID: "up-no-enc",
+		ProviderName:   "stub-video",
+		APIKey:         "sk-secret",
+		Model:          "vid",
+		OrgID:          1,
+	})
+	require.ErrorIs(t, err, ErrEncryptionNotConfigured)
+
+	require.NoError(t, rdb.HSet(context.Background(), videoTaskKeyPrefix+"video_1234", map[string]any{
+		"upstream_task_id": "up-1",
+		"provider_name":    "stub-video",
+		"api_key_enc":      "cipher",
+		"org_id":           "1",
+	}).Err())
+	_, _, err = svc.GetTask(context.Background(), "video_1234", 1)
+	require.ErrorIs(t, err, ErrEncryptionNotConfigured)
+
+	// In-memory fallback (rdb == nil) does not require an encryption store.
+	memSvc := NewVideoTaskService(nil, nil, nil, nil)
+	t.Cleanup(memSvc.Close)
+	require.NoError(t, memSvc.CheckStorageReady())
 }

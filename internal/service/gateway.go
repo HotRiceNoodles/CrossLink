@@ -63,6 +63,9 @@ type ChatResult struct {
 	// CacheCreationTokens: Anthropic prompt-cache write tokens; included in
 	// InputTokens. Priced by the handler under CachePricing.
 	CacheCreationTokens int
+	// CacheCreation1hTokens is the subset of CacheCreationTokens written with
+	// the 1-hour TTL (it takes the 1h write premium); 0 without a TTL split.
+	CacheCreation1hTokens int
 	// CachePricing is the executed mapping's prompt-cache pricing: the
 	// Anthropic-inbound default with the mapping's extra_config overrides
 	// applied, so the handler bills the route that actually served.
@@ -206,22 +209,23 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		s.latencySvc.RecordLatency(ctx, providerName, latency)
 	}
 	return &ChatResult{
-		Response:            anthropicResp,
-		InputTokens:         openaiResp.Usage.PromptTokens,
-		OutputTokens:        openaiResp.Usage.CompletionTokens,
-		LatencyMs:           latency,
-		ProviderName:        providerName,
-		ProviderID:          route.ProviderRow.ID,
-		ModelUsed:           route.ProviderModel,
-		InputPrice:          route.InputPrice,
-		OutputPrice:         route.OutputPrice,
-		Attempts:            result.Attempts,
-		FallbackCount:       result.FallbackCount,
-		RetryCount:          totalRetries,
-		ReasoningTokens:     extractReasoningTokens(openaiResp.Usage.CompletionTokensDetails),
-		CacheReadTokens:     domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
-		CacheCreationTokens: openaiResp.Usage.CacheCreationTokens,
-		CachePricing:        CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
+		Response:              anthropicResp,
+		InputTokens:           openaiResp.Usage.PromptTokens,
+		OutputTokens:          openaiResp.Usage.CompletionTokens,
+		LatencyMs:             latency,
+		ProviderName:          providerName,
+		ProviderID:            route.ProviderRow.ID,
+		ModelUsed:             route.ProviderModel,
+		InputPrice:            route.InputPrice,
+		OutputPrice:           route.OutputPrice,
+		Attempts:              result.Attempts,
+		FallbackCount:         result.FallbackCount,
+		RetryCount:            totalRetries,
+		ReasoningTokens:       extractReasoningTokens(openaiResp.Usage.CompletionTokensDetails),
+		CacheReadTokens:       domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
+		CacheCreationTokens:   openaiResp.Usage.CacheCreationTokens,
+		CacheCreation1hTokens: cacheCreation1hTokens(openaiResp.Usage.AnthropicCacheCreation),
+		CachePricing:          CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
 	}, nil
 }
 
@@ -407,22 +411,23 @@ loop:
 		s.latencySvc.RecordLatency(ctx, providerName, latency)
 	}
 	return &StreamResult{
-		InputTokens:         st.InputTokens(),
-		OutputTokens:        st.OutputTokens(),
-		UsageFromUpstr:      st.UsageSeen(),
-		LatencyMs:           latency,
-		ProviderName:        providerName,
-		ProviderID:          route.ProviderRow.ID,
-		ModelUsed:           route.ProviderModel,
-		InputPrice:          route.InputPrice,
-		OutputPrice:         route.OutputPrice,
-		Attempts:            result.Attempts,
-		FallbackCount:       result.FallbackCount,
-		RetryCount:          totalRetries,
-		ReasoningTokens:     st.ReasoningTokens(),
-		CacheReadTokens:     st.CacheReadTokens(),
-		CacheCreationTokens: st.CacheCreationTokens(),
-		CachePricing:        CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
+		InputTokens:           st.InputTokens(),
+		OutputTokens:          st.OutputTokens(),
+		UsageFromUpstr:        st.UsageSeen(),
+		LatencyMs:             latency,
+		ProviderName:          providerName,
+		ProviderID:            route.ProviderRow.ID,
+		ModelUsed:             route.ProviderModel,
+		InputPrice:            route.InputPrice,
+		OutputPrice:           route.OutputPrice,
+		Attempts:              result.Attempts,
+		FallbackCount:         result.FallbackCount,
+		RetryCount:            totalRetries,
+		ReasoningTokens:       st.ReasoningTokens(),
+		CacheReadTokens:       st.CacheReadTokens(),
+		CacheCreationTokens:   st.CacheCreationTokens(),
+		CacheCreation1hTokens: st.CacheCreation1hTokens(),
+		CachePricing:          CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
 	}, nil
 }
 
@@ -430,14 +435,13 @@ loop:
 func estimateInputTokens(req *domain.OpenAIRequest) int {
 	n := 0
 	for _, msg := range req.Messages {
+		// ContentText already covers tool results (a tool message's string
+		// content): counting that content again for role=tool double-counted it.
 		n += token.Estimate(domain.ContentText(msg.Content))
+		// Replayed reasoning is input the upstream reads as well.
+		n += token.Estimate(msg.ReasoningContent)
 		for _, tc := range msg.ToolCalls {
-			n += token.Estimate(tc.Function.Arguments)
-		}
-		if msg.Role == "tool" && msg.ToolCallID != "" {
-			if s, ok := msg.Content.(string); ok {
-				n += token.Estimate(s)
-			}
+			n += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
 		}
 	}
 	return n
@@ -460,6 +464,9 @@ type StreamResult struct {
 	// CacheCreationTokens: Anthropic prompt-cache write tokens; included in
 	// InputTokens. Priced by the handler under CachePricing.
 	CacheCreationTokens int
+	// CacheCreation1hTokens is the subset of CacheCreationTokens written with
+	// the 1-hour TTL (it takes the 1h write premium); 0 without a TTL split.
+	CacheCreation1hTokens int
 	// CachePricing is the executed mapping's prompt-cache pricing: the
 	// Anthropic-inbound default with the mapping's extra_config overrides
 	// applied, so the handler bills the route that actually served.
@@ -468,6 +475,14 @@ type StreamResult struct {
 	// records) on SUCCESS too — the default-value strip happens on clean
 	// requests, so the usage row needs the timeline beyond the error path.
 	Attempts []FallbackAttempt
+}
+
+// cacheCreation1hTokens reads the 1-hour share of an Anthropic TTL split.
+func cacheCreation1hTokens(split *domain.AnthropicCacheCreation) int {
+	if split == nil {
+		return 0
+	}
+	return split.Ephemeral1hInputTokens
 }
 
 type RouteError struct {

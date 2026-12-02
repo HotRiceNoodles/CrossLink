@@ -19,9 +19,10 @@ import (
 )
 
 var (
-	ErrTaskNotFound = errors.New("video task not found")
-	ErrTaskNotReady = errors.New("video task not completed")
-	ErrTaskExpired  = errors.New("video task expired")
+	ErrTaskNotFound            = errors.New("video task not found")
+	ErrTaskNotReady            = errors.New("video task not completed")
+	ErrTaskExpired             = errors.New("video task expired")
+	ErrEncryptionNotConfigured = errors.New("video task storage requires encryption master key (CL_ENCRYPTION_KEY)")
 )
 
 const (
@@ -117,6 +118,15 @@ func (s *VideoTaskService) Close() {
 	}
 }
 
+// CheckStorageReady verifies the task store can persist tasks before submitting
+// a billable job to an upstream video provider.
+func (s *VideoTaskService) CheckStorageReady() error {
+	if s.rdb != nil && s.encStore == nil {
+		return ErrEncryptionNotConfigured
+	}
+	return nil
+}
+
 // SubmitTask generates a gateway task ID, encrypts the API key, and stores the mapping.
 func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitParams) (string, error) {
 	gwTaskID := "video_" + uuid.New().String()[:8] + uuid.New().String()[:8]
@@ -125,7 +135,7 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 
 	if s.rdb != nil {
 		if s.encStore == nil {
-			return "", fmt.Errorf("encryption store not configured")
+			return "", ErrEncryptionNotConfigured
 		}
 		// Encrypt API key
 		encKey, err := s.encStore.Encrypt(params.APIKey)
@@ -366,7 +376,7 @@ func (s *VideoTaskService) getStoredState(ctx context.Context, gwTaskID string) 
 
 		// Decrypt API key
 		if s.encStore == nil {
-			return nil, fmt.Errorf("encryption store not configured")
+			return nil, ErrEncryptionNotConfigured
 		}
 		plainKey, err := s.encStore.Decrypt(m["api_key_enc"])
 		if err != nil {
@@ -471,15 +481,21 @@ func (s *VideoTaskService) ensureBilled(ctx context.Context, gwTaskID string, st
 		PrecomputedCost: cost,
 	})
 
-	// Report the cost to each limited scope so budgets reflect video spend at
-	// completion instead of waiting for the hourly calibration.
+	// Report the customer-billable cost (upstream cost × key multiplier) to
+	// each limited scope so budgets reflect video spend at completion on the
+	// same basis as usage_logs.billable_cost and hourly calibration.
 	if s.budgetSvc != nil {
+		mult := state.PriceMultiplier
+		if mult <= 0 {
+			mult = 1.0
+		}
+		billableCost := cost * mult
 		for _, sc := range state.BudgetScopes {
 			if sc.Limit <= 0 {
 				continue
 			}
 			reportCtx, reportCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			s.budgetSvc.ReportUsage(reportCtx, sc.Scope, sc.ID, sc.Period, cost)
+			s.budgetSvc.ReportUsage(reportCtx, sc.Scope, sc.ID, sc.Period, billableCost)
 			reportCancel()
 		}
 	}
