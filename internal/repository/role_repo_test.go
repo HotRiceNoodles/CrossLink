@@ -415,8 +415,7 @@ func TestSetPermissions_RejectsExclusiveForNonAdmin(t *testing.T) {
 
 	// Non-admin role + admin-exclusive action -> rejected. template:list is
 	// both Community-tier and AdminExclusiveActions, so it reaches our check
-	// (error_rule:* moved to Pro on 2026-11-09 and now fails the TIER check
-	// before the exclusive check).
+	// (error_rule:list moved to Pro in 2026-11-09).
 	err = repo.SetPermissions(ctx, custom.ID, []string{"template:list"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "reserved")

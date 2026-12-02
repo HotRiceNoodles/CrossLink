@@ -283,6 +283,11 @@ func TestAggregatorBillingObservationSQLite(t *testing.T) {
 		{RequestID: "bo2", APIKeyID: &key, RouteType: "chat", ModelRequested: "gpt-x", ModelUsed: "gpt-x",
 			InputTokens: 50, OutputTokens: 5, Cost: 0.01, LatencyMs: 40, StatusCode: 200,
 			Currency: "CNY", OrgID: &org, CreatedAt: yesterday.Add(time.Minute)},
+		// Gateway response-cache HIT: contributes to input_tokens but must be
+		// excluded from prompt_cache_input_tokens.
+		{RequestID: "bo3", APIKeyID: &key, RouteType: "chat", ModelRequested: "gpt-x", ModelUsed: "gpt-x",
+			InputTokens: 500, OutputTokens: 20, Cost: 0.01, LatencyMs: 5, StatusCode: 200,
+			CacheHit: true, Currency: "CNY", OrgID: &org, CreatedAt: yesterday.Add(2 * time.Minute)},
 	}
 	for i := range usage {
 		require.NoError(t, db.Create(&usage[i]).Error, "usage %d", i)
@@ -296,17 +301,19 @@ func TestAggregatorBillingObservationSQLite(t *testing.T) {
 	require.NoError(t, svc.AggregateOnce(context.Background()))
 
 	for _, table := range []string{"datalens_hourly_metrics", "datalens_daily_metrics"} {
-		var cc int64
+		var cc, totalIn, promptIn int64
 		var tiered, toolReq int
 		bucket := "hour_bucket"
 		if table == "datalens_daily_metrics" {
 			bucket = "day_bucket"
 		}
 		row := db.Raw(fmt.Sprintf(
-			`SELECT COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(tiered_requests),0), COALESCE(SUM(tool_requests),0)
+			`SELECT COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(prompt_cache_input_tokens),0), COALESCE(SUM(tiered_requests),0), COALESCE(SUM(tool_requests),0)
 			FROM %s WHERE agg_level='global' AND org_id=1 AND date(%s)=date(?)`, table, bucket), yesterday).Row()
-		require.NoError(t, row.Scan(&cc, &tiered, &toolReq))
+		require.NoError(t, row.Scan(&cc, &totalIn, &promptIn, &tiered, &toolReq))
 		assert.Equal(t, int64(96), cc, "%s cache_creation_tokens", table)
+		assert.Equal(t, int64(650), totalIn, "%s input_tokens (all rows)", table)
+		assert.Equal(t, int64(150), promptIn, "%s prompt_cache_input_tokens (upstream-only, HIT excluded)", table)
 		assert.Equal(t, 1, tiered, "%s tiered_requests (priority row only)", table)
 		assert.Equal(t, 1, toolReq, "%s tool_requests (tools_used row only)", table)
 	}

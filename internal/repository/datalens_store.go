@@ -209,7 +209,13 @@ func initMetricDefs() {
 		"cost": {
 			Expr:   "SUM(total_cost)",
 			IsCost: true,
-			Label:  "Cost",
+			Label:  "Upstream Cost",
+			Format: "currency",
+		},
+		"billable_cost": {
+			Expr:   "CASE WHEN SUM(total_billable_cost) > 0 THEN SUM(total_billable_cost) ELSE SUM(total_cost) END",
+			IsCost: true,
+			Label:  "Billable Cost",
 			Format: "currency",
 		},
 		"input_tokens": {
@@ -263,15 +269,27 @@ func initMetricDefs() {
 			Format: "ms",
 		},
 		"cost_per_1k": {
-			Expr:   "CASE WHEN SUM(input_tokens + output_tokens) > 0 THEN SUM(total_cost) / SUM(input_tokens + output_tokens) * 1000 ELSE 0 END",
+			Expr:   "CASE WHEN SUM(input_tokens + output_tokens) > 0 THEN SUM(total_cost) * 1.0 / SUM(input_tokens + output_tokens) * 1000 ELSE 0 END",
 			IsCost: true,
-			Label:  "Cost per 1K Tokens",
+			Label:  "Upstream Cost per 1K Tokens",
 			Format: "currency",
 		},
 		"cost_per_request": {
-			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(total_cost) / SUM(request_count) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN SUM(total_cost) * 1.0 / SUM(request_count) ELSE 0 END",
 			IsCost: true,
-			Label:  "Cost per Request",
+			Label:  "Upstream Cost per Request",
+			Format: "currency",
+		},
+		"billable_cost_per_1k": {
+			Expr:   "CASE WHEN SUM(input_tokens + output_tokens) > 0 THEN (CASE WHEN SUM(total_billable_cost) > 0 THEN SUM(total_billable_cost) ELSE SUM(total_cost) END) * 1.0 / SUM(input_tokens + output_tokens) * 1000 ELSE 0 END",
+			IsCost: true,
+			Label:  "Billable Cost per 1K Tokens",
+			Format: "currency",
+		},
+		"billable_cost_per_request": {
+			Expr:   "CASE WHEN SUM(request_count) > 0 THEN (CASE WHEN SUM(total_billable_cost) > 0 THEN SUM(total_billable_cost) ELSE SUM(total_cost) END) * 1.0 / SUM(request_count) ELSE 0 END",
+			IsCost: true,
+			Label:  "Billable Cost per Request",
 			Format: "currency",
 		},
 		// The rates divide with "* 1.0" (see avg_latency): a CAST(... AS DECIMAL)
@@ -302,12 +320,12 @@ func initMetricDefs() {
 			Label:  "Cache Hit Rate",
 			Format: "percent",
 		},
-		// Prompt-cache hit rate: the share of input tokens the upstream served
-		// from its KV cache (cache_read_tokens / input_tokens; cache tokens are
-		// part of the input). Same denominator as the usage page's card. Not the
-		// gateway response cache — that is cache_hit_rate above.
+		// Prompt-cache hit rate: the share of upstream input tokens served from
+		// the provider's KV cache. Uses prompt_cache_input_tokens (cache_hit =
+		// FALSE) when populated so gateway response-cache HIT rows never dilute
+		// the denominator, falling back to input_tokens for pre-migration rows.
 		"prompt_cache_hit_rate": {
-			Expr:   "CASE WHEN SUM(input_tokens) > 0 THEN SUM(cache_read_tokens) * 1.0 / SUM(input_tokens) ELSE 0 END",
+			Expr:   "CASE WHEN SUM(prompt_cache_input_tokens) > 0 THEN SUM(cache_read_tokens) * 1.0 / SUM(prompt_cache_input_tokens) WHEN SUM(input_tokens) > 0 THEN SUM(cache_read_tokens) * 1.0 / SUM(input_tokens) ELSE 0 END",
 			Label:  "Prompt Cache Hit Rate",
 			Format: "percent",
 		},

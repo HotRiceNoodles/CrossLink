@@ -141,6 +141,12 @@ var ValidActions = map[string]bool{
 	"compliance:check":  true,
 	"compliance:logs":   true,
 	"compliance:review": true,
+	// Agent 工具集画像与变化告警（Pro 及以上；路由与 tier_actions 已注册）
+	"toolset:list":         true,
+	"toolset_alert:list":   true,
+	"toolset_alert:create": true,
+	"toolset_alert:update": true,
+	"toolset_alert:delete": true,
 }
 
 // AdminRequiredActions are actions that must always remain on the admin role.

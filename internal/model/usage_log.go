@@ -71,6 +71,11 @@ type UsageLog struct {
 	// 1.25× input price; folded into InputTokens for cost, split out here for
 	// observability).
 	CacheCreationTokens int `gorm:"default:0" json:"cache_creation_tokens"`
+	// CacheCreation1hTokens is the subset of CacheCreationTokens written with
+	// Anthropic's 1-hour TTL (ephemeral_1h_input_tokens, billed at 2× input
+	// price by default); stored separately so post-hoc billing audits can
+	// distinguish 5m vs 1h writes.
+	CacheCreation1hTokens int `gorm:"column:cache_creation_1h_tokens;default:0" json:"cache_creation_1h_tokens"`
 	// CacheDiscount is the cache price adjustment of this request on the cost
 	// basis: list-price cost − Cost. Positive = the cache saved money, negative =
 	// cache writes cost more than the reads saved. Two producers, told apart by

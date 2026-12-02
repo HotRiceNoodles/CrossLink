@@ -1,0 +1,1 @@
+ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0;

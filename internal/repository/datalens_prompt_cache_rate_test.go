@@ -102,6 +102,34 @@ func TestQuery_PromptCacheHitRate_IsDistinctFromResponseCacheHitRate(t *testing.
 	assert.InDelta(t, 1.0, metricFloat(t, res.Rows[0]["cache_hit_rate"]), 1e-9)
 }
 
+func TestQuery_PromptCacheHitRate_ExcludesResponseCacheHitTokens(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
+	s := NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+
+	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	// Total input_tokens = 5000 (2000 reached upstream + 3000 from response-cache HITs).
+	// Upstream served 1000 tokens from prompt cache => true prompt_cache_hit_rate is 1000/2000 = 0.5,
+	// NOT diluted to 1000/5000 = 0.2 by gateway HITs.
+	require.NoError(t, db.Create(&model.DataLensDailyMetric{
+		OrgID: 1, AggLevel: "global", DayBucket: day, RequestCount: 5, CacheHits: 3,
+		InputTokens: 5000, PromptCacheInputTokens: 2000, CacheReadTokens: 1000,
+	}).Error)
+
+	res, err := s.Query(context.Background(), QueryParams{
+		OrgID:       1,
+		Dimensions:  []string{"time"},
+		Metrics:     []string{"prompt_cache_hit_rate", "cache_hit_rate"},
+		TimeRange:   TimeRange{Type: "absolute", Start: ptrTime(day), End: ptrTime(day.AddDate(0, 0, 1))},
+		Granularity: "day",
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Rows, 1)
+	assert.InDelta(t, 0.5, metricFloat(t, res.Rows[0]["prompt_cache_hit_rate"]), 1e-9)
+	assert.InDelta(t, 0.6, metricFloat(t, res.Rows[0]["cache_hit_rate"]), 1e-9)
+}
+
 func metricFloat(t *testing.T, v any) float64 {
 	t.Helper()
 	switch x := v.(type) {
