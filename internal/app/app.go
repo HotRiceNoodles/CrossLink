@@ -367,6 +367,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		CacheSvc:       svcs.CacheSvc,
 		UsageSvc:       svcs.UsageSvc,
 		BudgetSvc:      svcs.BudgetSvc,
+		BudgetAlertSvc: svcs.BudgetAlertSvc,
 		Resolver:       infra.Resolver,
 		Health:         infra.Health,
 		RetryBudget:    infra.RetryBudget,

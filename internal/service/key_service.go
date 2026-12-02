@@ -30,6 +30,8 @@ var ErrAuthUnavailable = errors.New("auth backend unavailable")
 
 const authCachePrefix = "auth:key:"
 const authCacheTTL = 60 * time.Second
+const authNegativeTTL = 30 * time.Second
+const authNegativeMarker = "none"
 
 // keyHashRepo narrows the hash-repository surface KeyService touches so the
 // cold-key lookup bound is unit-testable with a hanging fake (r78e follow-up,
@@ -179,6 +181,10 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 		return nil, err
 	}
 
+	// Clear any negative cache entry left by a probe before this key existed
+	// (e.g., an imported equal-value key tried prior to registration).
+	s.invalidateCache(ctx, keyHash)
+
 	return &CreateKeyResult{
 		APIKey:    rawKey,
 		KeyPrefix: prefix,
@@ -194,6 +200,9 @@ func (s *KeyService) Validate(ctx context.Context, rawKey string) (*model.APIKey
 	if s.rdb != nil {
 		cached, err := s.rdb.Get(ctx, authCachePrefix+keyHash).Bytes()
 		if err == nil {
+			if string(cached) == authNegativeMarker {
+				return nil, repository.ErrKeyNotFound
+			}
 			var key model.APIKey
 			if json.Unmarshal(cached, &key) == nil {
 				if key.ExpiresAt != nil && key.ExpiresAt.Before(time.Now()) {
@@ -240,11 +249,13 @@ func (s *KeyService) Validate(ctx context.Context, rawKey string) (*model.APIKey
 			cancel2()
 			if err != nil {
 				if ctxErr2 == nil && errors.Is(err, repository.ErrHashNotFound) {
+					s.cacheNegative(ctx, keyHash)
 					return nil, repository.ErrKeyNotFound
 				}
 				return nil, fmt.Errorf("%w: lookup key by hash (legacy): %v", ErrAuthUnavailable, err)
 			}
 		} else {
+			s.cacheNegative(ctx, keyHash)
 			return nil, repository.ErrKeyNotFound
 		}
 	}
@@ -413,6 +424,12 @@ func (s *KeyService) Rotate(ctx context.Context, apiKeyID int64, gracePeriod tim
 	s.invalidateCache(ctx, keyHash)
 
 	return &RotateResult{NewKey: rawKey, KeyPrefix: prefix}, nil
+}
+
+func (s *KeyService) cacheNegative(ctx context.Context, keyHash string) {
+	if s.rdb != nil && keyHash != "" {
+		s.rdb.Set(ctx, authCachePrefix+keyHash, authNegativeMarker, authNegativeTTL)
+	}
 }
 
 func (s *KeyService) invalidateCache(ctx context.Context, keyHash string) {

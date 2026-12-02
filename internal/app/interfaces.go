@@ -52,6 +52,7 @@ type AppDeps struct {
 	LatencySvc     *service.LatencyService
 	UsageSvc       *service.UsageService
 	BudgetSvc      *service.BudgetService // M5 ceiling reservation; consumed by overlay handlers (G-R3)
+	BudgetAlertSvc service.BudgetAlertServiceInterface
 	GuardrailSvc   *guardrail.GuardrailService
 	Config         *config.Config
 	Settings       *settings.Provider // runtime DB-backed operational config (P2)

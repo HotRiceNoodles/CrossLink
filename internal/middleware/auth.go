@@ -3,14 +3,9 @@ package middleware
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,79 +21,53 @@ type OrgStatusChecker interface {
 	Get(ctx context.Context, orgID int64) *model.Organization
 }
 
+func writeGatewayAdmissionDenial(c *gin.Context, denial *KeyAdmissionDenial) {
+	if denial.RetryAfter != "" {
+		c.Header("Retry-After", denial.RetryAfter)
+	}
+	errType := "permission_error"
+	switch denial.Code {
+	case KeyDenyTimeWindowInvalid:
+		errType = "time_window_invalid"
+	case KeyDenyTimeWindow:
+		errType = "time_window_denied"
+	}
+	c.JSON(http.StatusForbidden, gin.H{
+		"type":  "error",
+		"error": gin.H{"type": errType, "message": denial.Message},
+	})
+	c.Abort()
+}
+
 // NOTE: This middleware enforces IP-based rate limiting on failed authentication attempts.
 // If an IP exceeds the failure threshold, it is blocked before any key validation attempt.
 func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy service.IPPolicy, windowPolicy service.KeyWindowPolicy, orgStatus OrgStatusChecker) gin.HandlerFunc {
-	// 租户停用强制点：key 所属 org status != 1 → 403（org 查不到时按限流中间件同策略跳过——
-	// 查询失败不等于停用，fail-open 只放宽到「与未配置检查一致」）
-	orgDisabled := func(c *gin.Context, key *model.APIKey) bool {
-		if orgStatus == nil || key == nil || key.OrgID == nil || *key.OrgID == 0 {
-			return false
-		}
-		org := orgStatus.Get(c.Request.Context(), *key.OrgID)
-		return org != nil && org.Status != 1
+	var validator KeyValidator
+	if keySvc != nil {
+		validator = keySvc
 	}
-	denyDisabledOrg := func(c *gin.Context) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "permission_error", "message": "organization is disabled"},
-		})
-		c.Abort()
+	replayPolicies := KeyAdmissionPolicies{
+		OrgStatus: orgStatus,
+		IP:        policy,
+		Window:    windowPolicy,
+		Surface:   "replay",
 	}
-	// Time-window admission (docs/design/api-key-time-window-control.md): one
-	// seam inside Auth covers every authenticated surface (gateway, usage,
-	// RAG, replay). Runs AFTER the IP binding so both admission checks share
-	// this position ahead of rate-limit/budget/TPM reservations. nil policy =
-	// no restriction (Community default is NoopWindowPolicy).
-	denyWindow := func(c *gin.Context, key *model.APIKey, err error) {
-		var twe *service.TimeWindowError
-		if !errors.As(err, &twe) {
-			// Non-conforming policy verdict: fail closed as invalid — an
-			// unknown error must never widen admission.
-			twe = &service.TimeWindowError{Invalid: true}
-		}
-		if twe.Invalid {
-			RecordTimeWindowDenial("invalid")
-			slog.Error("time window policy invalid (fail-closed)",
-				"key_id", key.ID, "key_prefix", key.KeyPrefix, "err", err)
-			c.JSON(http.StatusForbidden, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "time_window_invalid", "message": "api key time-window policy is invalid; contact an administrator"},
-			})
-			c.Abort()
-			return
-		}
-		RecordTimeWindowDenial("denied")
-		msg := "API key is outside its allowed time windows."
-		if !twe.NextOpen.IsZero() {
-			msg = fmt.Sprintf("API key is outside its allowed time windows. Next open at %s.", FormatWallClock(twe.NextOpen, twe.TZ))
-			if wait := time.Until(twe.NextOpen); wait > 0 {
-				if wait > 24*time.Hour {
-					wait = 24 * time.Hour // cap: extremely long closures must not pin clients
-				}
-				c.Header("Retry-After", strconv.Itoa(int(wait.Seconds()+0.5)))
-			}
-		}
-		c.JSON(http.StatusForbidden, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "time_window_denied", "message": msg},
-		})
-		c.Abort()
+	authCfg := KeyAuthConfig{
+		ConfigAuthKey: authKey,
+		Validator:     validator,
+		RDB:           rdb,
+		Policies: KeyAdmissionPolicies{
+			OrgStatus: orgStatus,
+			IP:        policy,
+			Window:    windowPolicy,
+			Surface:   "gateway",
+		},
 	}
-	checkWindow := func(c *gin.Context, key *model.APIKey) bool {
-		if windowPolicy == nil {
-			return true
-		}
-		if err := windowPolicy.Check(key, time.Now()); err != nil {
-			denyWindow(c, key, err)
-			return false
-		}
-		return true
-	}
+
 	return func(c *gin.Context) {
 		// IP-based auth-failure blocking is enforced by the AuthFailureLimit
 		// middleware (mounted on the gateway group). Failure counting is done
-		// solely by RecordAuthFailure below on the failure path.
+		// solely by AuthenticateAPIKey on the failure path.
 
 		// Admin debug replay: the replay handler (internal/admin/debug.go)
 		// loopback-calls this same process with a single-use X-Replay-Token
@@ -109,36 +78,15 @@ func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy 
 		// (the documented nginx setup) every external client arrives with a
 		// loopback RemoteAddr while server.trusted_proxies is unset, so
 		// isLocalhost is kept as defense-in-depth only. Key ownership is
-		// org-checked at mint time; expiry and status are enforced here so the
-		// replay path matches Validate's semantics.
+		// org-checked at mint time; expiry, status, and all key admission
+		// policies are enforced via the shared CheckKeyAdmission path.
 		if token := c.GetHeader("X-Replay-Token"); token != "" && isLocalhost(c.ClientIP()) && keySvc != nil {
 			if keyID, ok := redeemReplayToken(token); ok {
 				key, err := keySvc.GetByID(c.Request.Context(), 0, keyID)
 				if err == nil && key != nil && key.Status == 1 &&
 					(key.ExpiresAt == nil || key.ExpiresAt.After(time.Now())) {
-					if orgDisabled(c, key) {
-						denyDisabledOrg(c)
-						return
-					}
-					// IP binding applies here exactly as on the normal path
-					// (audit #14): the replay runs from the gateway host, an
-					// address an IP-bound key was never allowed from, so such a
-					// key is refused instead of being usable through the debug
-					// surface. nil policy (Noop in Community) changes nothing.
-					if policy != nil {
-						if err := policy.Check(key, c.ClientIP(), ParseAcceptLang(c.GetHeader("Accept-Language"))); err != nil {
-							c.JSON(http.StatusForbidden, gin.H{
-								"type":  "error",
-								"error": gin.H{"type": "permission_error", "message": "forbidden"},
-							})
-							c.Abort()
-							return
-						}
-					}
-					// Replay is a re-run as the original key: the window
-					// verdict must match the normal path (deny is deny, even
-					// for the debug replay surface).
-					if !checkWindow(c, key) {
+					if denial := CheckKeyAdmission(c, key, replayPolicies); denial != nil {
+						writeGatewayAdmissionDenial(c, denial)
 						return
 					}
 					c.Set("api_key", key)
@@ -150,95 +98,47 @@ func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy 
 			}
 		}
 
-		apiKey := extractAPIKey(c)
-		if apiKey == "" {
+		outcome := AuthenticateAPIKey(c, authCfg)
+		switch outcome.Status {
+		case KeyAuthOKDatabase:
+			c.Set("api_key", outcome.Key)
+			c.Set("api_key_id", outcome.Key.ID)
+			c.Next()
+		case KeyAuthOKConfig:
+			c.Next()
+		case KeyAuthMissing:
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"type":  "error",
 				"error": gin.H{"type": "authentication_error", "message": "x-api-key header is required"},
 			})
 			c.Abort()
-			return
-		}
-
-		// Try database key validation
-		if keySvc != nil {
-			key, err := keySvc.Validate(c.Request.Context(), apiKey)
-			if err == nil && key != nil {
-				if orgDisabled(c, key) {
-					denyDisabledOrg(c)
-					return
-				}
-				c.Set("api_key", key)
-				c.Set("api_key_id", key.ID)
-				// IP binding (Pro/Enterprise). NoopPolicy in Community is a no-op.
-				if policy != nil {
-					if err := policy.Check(key, c.ClientIP(), ParseAcceptLang(c.GetHeader("Accept-Language"))); err != nil {
-						allowedCount := 0
-						if len(key.AllowedIPs) > 0 {
-							var ips []string
-							if json.Unmarshal(key.AllowedIPs, &ips) == nil {
-								allowedCount = len(ips)
-							}
-						}
-						slog.Warn("ip binding denied",
-							"key_id", key.ID, "key_prefix", key.KeyPrefix,
-							"client_ip", c.ClientIP(), "allowed_count", allowedCount)
-						c.JSON(http.StatusForbidden, gin.H{
-							"type":  "error",
-							"error": gin.H{"type": "permission_error", "message": "forbidden"},
-						})
-						c.Abort()
-						return
-					}
-				}
-				if !checkWindow(c, key) {
-					return
-				}
-				ClearAuthFailures(rdb, c.ClientIP(), "")
-				c.Next()
-				return
+		case KeyAuthDenied:
+			// Preserve key attribution for downstream usage logging on IP/window denials.
+			if outcome.Key != nil && outcome.Denial.Code != KeyDenyOrgDisabled {
+				c.Set("api_key", outcome.Key)
+				c.Set("api_key_id", outcome.Key.ID)
 			}
-			if errors.Is(err, service.ErrAuthUnavailable) {
-				// Authentication BACKEND failure (DB unreachable / query error)
-				// — NOT a credential verdict. Answer temporary-unavailable so
-				// clients retry, and never record an auth failure: a valid key
-				// must recover automatically once the backend returns instead
-				// of being IP-locked for the failure window.
-				c.Header("Retry-After", "2")
-				c.JSON(http.StatusServiceUnavailable, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "api_error", "message": "authentication temporarily unavailable, retry"},
-				})
-				c.Abort()
-				return
-			}
-			if errors.Is(err, service.ErrKeyExpired) {
-				c.JSON(http.StatusForbidden, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "permission_error", "message": "api key has expired"},
-				})
-				c.Abort()
-				return
-			}
+			writeGatewayAdmissionDenial(c, outcome.Denial)
+		case KeyAuthBackendUnavailable:
+			c.Header("Retry-After", "2")
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"type":  "error",
+				"error": gin.H{"type": "api_error", "message": "authentication temporarily unavailable, retry"},
+			})
+			c.Abort()
+		case KeyAuthExpired:
+			c.JSON(http.StatusForbidden, gin.H{
+				"type":  "error",
+				"error": gin.H{"type": "permission_error", "message": "api key has expired"},
+			})
+			c.Abort()
+		default:
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"type":  "error",
+				"error": gin.H{"type": "authentication_error", "message": "invalid api key"},
+			})
+			c.Abort()
 		}
-
-		// Fallback to config auth key
-		// NOTE: The config auth key has no expiration or disable mechanism.
-		// If compromised, restart the server with a new config.
-		// Warning: this key bypasses all API key-level restrictions.
-		if authKey != "" && subtle.ConstantTimeCompare([]byte(apiKey), []byte(authKey)) == 1 {
-			slog.Warn("gateway request authenticated via config auth key (not a database key); consider migrating to database-managed API keys", "ip", c.ClientIP())
-			ClearAuthFailures(rdb, c.ClientIP(), "")
-			c.Next()
-			return
-		}
-
-		RecordAuthFailure(rdb, c.ClientIP(), 15*time.Minute, "")
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "authentication_error", "message": "invalid api key"},
-		})
-		c.Abort()
 	}
 }
 
