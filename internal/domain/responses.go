@@ -22,29 +22,66 @@ type ResponsesRequest struct {
 	Metadata           json.RawMessage `json:"metadata,omitempty"`
 }
 
-// ResponsesTool is a tool definition in the Responses API (type is always "function").
+// ResponsesTool is a function tool definition in the Responses API. Unlike
+// Chat Completions the definition is FLAT on the wire —
+// {"type":"function","name":…,"description":…,"parameters":{…},"strict":true}:
+// there is no nested "function" object. Decoding it through the chat shape
+// left every name and schema empty. The nested chat shape is still accepted on
+// decode (clients that copy chat tool payloads), so a definition is never
+// silently reduced to an empty name.
 type ResponsesTool struct {
-	Type     string            `json:"type"`
-	Function ResponsesToolFunc `json:"function"`
-}
-
-type ResponsesToolFunc struct {
+	Type        string          `json:"type"`
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 	Strict      *bool           `json:"strict,omitempty"`
 }
 
+func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Type        string          `json:"type"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+		Strict      *bool           `json:"strict"`
+		Function    *struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
+			Strict      *bool           `json:"strict"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	t.Type, t.Name, t.Description, t.Parameters, t.Strict = wire.Type, wire.Name, wire.Description, wire.Parameters, wire.Strict
+	if fn := wire.Function; fn != nil {
+		if t.Name == "" {
+			t.Name = fn.Name
+		}
+		if t.Description == "" {
+			t.Description = fn.Description
+		}
+		if len(t.Parameters) == 0 {
+			t.Parameters = fn.Parameters
+		}
+		if t.Strict == nil {
+			t.Strict = fn.Strict
+		}
+	}
+	return nil
+}
+
 // ResponsesInputItem covers the item types that may appear when Input is an array.
 // Only the fields relevant to 3B translation are modeled.
 type ResponsesInputItem struct {
-	Type      string          `json:"type"`                // message | function_call | function_call_output | reasoning
+	Type      string          `json:"type"`                // message | function_call | function_call_output | reasoning; empty = easy input message
 	Role      string          `json:"role,omitempty"`      // message
 	Content   json.RawMessage `json:"content,omitempty"`   // message: string or []part
 	CallID    string          `json:"call_id,omitempty"`   // function_call / function_call_output
 	Name      string          `json:"name,omitempty"`      // function_call
 	Arguments string          `json:"arguments,omitempty"` // function_call
-	Output    string          `json:"output,omitempty"`    // function_call_output
+	Output    json.RawMessage `json:"output,omitempty"`    // function_call_output: string or []part
 	ID        string          `json:"id,omitempty"`        // function_call (carried id)
 }
 
@@ -86,9 +123,12 @@ type ResponsesUsage struct {
 	// only, never serialized to the client (the Responses wire format has no
 	// such field). Mirrors the domain.OpenAIUsage.CacheCreationTokens
 	// precedent (json:"-").
-	CacheCreationTokens int                           `json:"-"`
-	InputTokensDetails  *ResponsesInputTokensDetails  `json:"input_tokens_details,omitempty"`
-	OutputTokensDetails *ResponsesOutputTokensDetails `json:"output_tokens_details,omitempty"`
+	CacheCreationTokens int `json:"-"`
+	// CacheCreation1hTokens carries the 1-hour TTL subset of CacheCreationTokens
+	// on the 3B translated path so cache pricing applies the 1h write premium.
+	CacheCreation1hTokens int                           `json:"-"`
+	InputTokensDetails    *ResponsesInputTokensDetails  `json:"input_tokens_details,omitempty"`
+	OutputTokensDetails   *ResponsesOutputTokensDetails `json:"output_tokens_details,omitempty"`
 }
 
 type ResponsesInputTokensDetails struct {

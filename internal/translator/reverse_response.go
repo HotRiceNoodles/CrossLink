@@ -47,6 +47,8 @@ func AnthropicToOpenAIResponse(resp *domain.AnthropicResponse) (*domain.OpenAIRe
 
 	finishReason := stopReasonToFinishReason(resp.StopReason)
 
+	usage := translateAnthropicUsageToOpenAI(resp.Usage)
+
 	return &domain.OpenAIResponse{
 		ID:     resp.ID,
 		Object: "chat.completion",
@@ -71,24 +73,65 @@ func AnthropicToOpenAIResponse(resp *domain.AnthropicResponse) (*domain.OpenAIRe
 		// Phase-2 block fidelity: unrecognized-typed blocks ride with their
 		// Raw bytes for verbatim re-emission.
 		AnthropicExtraBlocks: extraBlocks,
-		Usage: domain.OpenAIUsage{
-			// OpenAI semantics: prompt_tokens includes cached tokens. Anthropic's
-			// input_tokens excludes cache reads/writes, so fold them in here —
-			// billing (and the client-facing forward translation) then sees one
-			// consistent total.
-			PromptTokens:     resp.Usage.InputTokens + resp.Usage.CacheReadInputTokens + resp.Usage.CacheCreationInputTokens,
-			CompletionTokens: resp.Usage.OutputTokens,
-			TotalTokens:      resp.Usage.InputTokens + resp.Usage.CacheReadInputTokens + resp.Usage.CacheCreationInputTokens + resp.Usage.OutputTokens,
-			PromptTokensDetails: func() *domain.PromptTokensDetails {
-				if resp.Usage.CacheReadInputTokens > 0 {
-					return &domain.PromptTokensDetails{CachedTokens: resp.Usage.CacheReadInputTokens}
-				}
-				return nil
-			}(),
-			CacheCreationTokens: resp.Usage.CacheCreationInputTokens,
-			AnthropicIterations: resp.Usage.Iterations,
-		},
+		Usage:                usage,
 	}, nil
+}
+
+// translateAnthropicUsageToOpenAI folds Anthropic's split usage into the
+// internal OpenAI/billing convention (PromptTokens includes cache read + write).
+// When compaction iterations are present, Anthropic excludes compaction tokens
+// from top-level counts, so billing sums across all iterations while preserving
+// the original top-level usage for faithful Anthropic-facing round trips.
+func translateAnthropicUsageToOpenAI(u domain.AnthropicUsage) domain.OpenAIUsage {
+	uncachedIn := u.InputTokens
+	cacheRead := u.CacheReadInputTokens
+	cacheCreation := u.CacheCreationInputTokens
+	outTokens := u.OutputTokens
+	cacheCreationSplit := u.CacheCreation
+
+	var topLevel *domain.AnthropicUsage
+	if len(u.Iterations) > 0 {
+		snap := u
+		snap.Iterations = append([]domain.AnthropicUsageIteration(nil), u.Iterations...)
+		topLevel = &snap
+
+		uncachedIn, cacheRead, cacheCreation, outTokens = 0, 0, 0, 0
+		var sum5m, sum1h int
+		var iterHasSplit bool
+		for _, it := range u.Iterations {
+			uncachedIn += it.InputTokens
+			cacheRead += it.CacheReadInputTokens
+			cacheCreation += it.CacheCreationInputTokens
+			outTokens += it.OutputTokens
+			if it.CacheCreation != nil {
+				iterHasSplit = true
+				sum5m += it.CacheCreation.Ephemeral5mInputTokens
+				sum1h += it.CacheCreation.Ephemeral1hInputTokens
+			}
+		}
+		if iterHasSplit {
+			cacheCreationSplit = &domain.AnthropicCacheCreation{
+				Ephemeral5mInputTokens: sum5m,
+				Ephemeral1hInputTokens: sum1h,
+			}
+		}
+	}
+
+	promptTotal := uncachedIn + cacheRead + cacheCreation
+	var details *domain.PromptTokensDetails
+	if cacheRead > 0 {
+		details = &domain.PromptTokensDetails{CachedTokens: cacheRead}
+	}
+	return domain.OpenAIUsage{
+		PromptTokens:           promptTotal,
+		CompletionTokens:       outTokens,
+		TotalTokens:            promptTotal + outTokens,
+		PromptTokensDetails:    details,
+		CacheCreationTokens:    cacheCreation,
+		AnthropicCacheCreation: cacheCreationSplit,
+		AnthropicIterations:    append([]domain.AnthropicUsageIteration(nil), u.Iterations...),
+		AnthropicTopLevelUsage: topLevel,
+	}
 }
 
 var stopReasonToFinishReasonMap = map[string]string{

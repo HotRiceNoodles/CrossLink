@@ -121,9 +121,11 @@ func TestCacheCreationSurfacesToAnthropicClient(t *testing.T) {
 	t.Parallel()
 	// Internal → anthropic response: cache_creation_input_tokens must surface
 	// (Anthropic bills cache writes at 1.25×; clients need the split).
+	// input_tokens must EXCLUDE cache read/write (Anthropic semantics): the
+	// client recomputes the total as 40 + 60 + 40 = 140 = internal prompt_tokens.
 	resp := &domain.OpenAIResponse{
 		Usage: domain.OpenAIUsage{
-			PromptTokens:        100,
+			PromptTokens:        140,
 			CompletionTokens:    10,
 			CacheCreationTokens: 40,
 			PromptTokensDetails: &domain.PromptTokensDetails{CachedTokens: 60},
@@ -133,4 +135,7 @@ func TestCacheCreationSurfacesToAnthropicClient(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 60, out.Usage.CacheReadInputTokens)
 	assert.Equal(t, 40, out.Usage.CacheCreationInputTokens)
+	assert.Equal(t, 40, out.Usage.InputTokens)
+	// A client summing per the Anthropic spec sees the same total the gateway billed.
+	assert.Equal(t, resp.Usage.PromptTokens, out.Usage.InputTokens+out.Usage.CacheReadInputTokens+out.Usage.CacheCreationInputTokens)
 }

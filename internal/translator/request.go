@@ -90,6 +90,12 @@ func AnthropicToOpenAI(req *domain.AnthropicRequest, modelName string) (*domain.
 	}
 	if req.ToolChoice != nil {
 		oaiReq.ToolChoice = translateToolChoice(req.ToolChoice)
+		// Anthropic's per-choice switch against parallel calls is OpenAI's
+		// parallel_tool_calls=false; valid with any / tool (a forced call).
+		var tc domain.AnthropicToolChoice
+		if json.Unmarshal(req.ToolChoice, &tc) == nil && tc.DisableParallelToolUse {
+			oaiReq.ParallelToolCalls = boolPtr(false)
+		}
 	}
 	if len(req.Thinking) > 0 {
 		oaiReq.Thinking = req.Thinking
@@ -97,6 +103,8 @@ func AnthropicToOpenAI(req *domain.AnthropicRequest, modelName string) (*domain.
 
 	return oaiReq, nil
 }
+
+func boolPtr(b bool) *bool { return &b }
 
 func translateMessage(msg domain.AnthropicMessage) []domain.OpenAIMessage {
 	if msg.Content == nil {
@@ -149,7 +157,10 @@ func translateContentBlocks(role string, blocks []domain.ContentBlock) []domain.
 	var textParts []string
 	var toolCalls []domain.OpenAIToolCall
 	var results []domain.OpenAIMessage
-	var imageParts []any
+	var imageParts, fileParts []any
+	// Document blocks ride along verbatim (DocumentBlocks) for a same-protocol
+	// upstream; an OpenAI upstream gets them as file / text parts (fileParts).
+	var documents []json.RawMessage
 
 	// Prompt-cache marker capture (per-message half of the carry): the marker
 	// of the last marked block contributing to each emitted message rides on
@@ -179,12 +190,14 @@ func translateContentBlocks(role string, blocks []domain.ContentBlock) []domain.
 				assistantMarker = b.CacheControl
 			}
 		case "tool_result":
-			content := extractToolResultContent(b.Content)
+			content, docs := extractToolResultContent(b.Content)
 			m := domain.OpenAIMessage{
-				Role:        "tool",
-				Content:     content,
-				ToolCallID:  b.ToolUseID,
-				CacheMarker: b.CacheControl,
+				Role:              "tool",
+				Content:           content,
+				ToolCallID:        b.ToolUseID,
+				CacheMarker:       b.CacheControl,
+				DocumentBlocks:    docs,
+				ToolResultIsError: b.IsError,
 			}
 			results = append(results, m)
 		case "image":
@@ -194,20 +207,27 @@ func translateContentBlocks(role string, blocks []domain.ContentBlock) []domain.
 					imageMarker = b.CacheControl
 				}
 			}
+		case "document":
+			if len(b.Raw) == 0 {
+				continue
+			}
+			documents = append(documents, b.Raw)
+			fileParts = append(fileParts, documentBlockToParts(b.Raw)...)
 		}
 	}
 
 	// If only text blocks, return a simple message
 	if len(toolCalls) == 0 && len(results) == 0 {
-		if len(imageParts) == 0 {
-			return []domain.OpenAIMessage{{Role: role, Content: strings.Join(textParts, "\n"), CacheMarker: textMarker}}
+		media := append(append([]any{}, imageParts...), fileParts...)
+		if len(media) == 0 {
+			return []domain.OpenAIMessage{{Role: role, Content: strings.Join(textParts, "\n"), CacheMarker: textMarker, DocumentBlocks: documents}}
 		}
-		content := make([]any, 0, len(textParts)+len(imageParts))
+		content := make([]any, 0, len(textParts)+len(media))
 		if len(textParts) > 0 {
 			content = append(content, map[string]any{"type": "text", "text": strings.Join(textParts, "\n")})
 		}
-		content = append(content, imageParts...)
-		return []domain.OpenAIMessage{{Role: role, Content: content, CacheMarker: lastMarker(textMarker, imageMarker)}}
+		content = append(content, media...)
+		return []domain.OpenAIMessage{{Role: role, Content: content, CacheMarker: lastMarker(textMarker, imageMarker), DocumentBlocks: documents}}
 	}
 
 	var msgs []domain.OpenAIMessage
@@ -226,10 +246,11 @@ func translateContentBlocks(role string, blocks []domain.ContentBlock) []domain.
 	// tool_result messages
 	msgs = append(msgs, results...)
 
-	// Images cannot ride along a tool-role message in OpenAI shape; emit them
-	// as a trailing message so they are not silently dropped.
-	if len(imageParts) > 0 {
-		msgs = append(msgs, domain.OpenAIMessage{Role: role, Content: imageParts, CacheMarker: imageMarker})
+	// Images and documents cannot ride along a tool-role message in OpenAI
+	// shape; emit them as a trailing message so they are not silently dropped.
+	if len(imageParts) > 0 || len(fileParts) > 0 {
+		msgs = append(msgs, domain.OpenAIMessage{Role: role, Content: append(append([]any{}, imageParts...), fileParts...),
+			CacheMarker: imageMarker, DocumentBlocks: documents})
 	}
 
 	return msgs
@@ -314,40 +335,103 @@ func imageBlockToPart(b domain.ContentBlock) (map[string]any, bool) {
 // extractToolResultContent converts Anthropic tool_result content into an
 // OpenAI tool-message content: a plain string when text-only (the common
 // case, byte-identical to what an OpenAI client sends), or a parts array
-// when the result carries image blocks.
-func extractToolResultContent(raw json.RawMessage) any {
+// when the result carries image or document blocks. Document blocks are also
+// returned verbatim for the same-protocol carry (DocumentBlocks).
+func extractToolResultContent(raw json.RawMessage) (any, []json.RawMessage) {
 	if raw == nil {
-		return ""
+		return "", nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+		return s, nil
 	}
 	var blocks []domain.ContentBlock
 	if err := json.Unmarshal(raw, &blocks); err != nil {
-		return string(raw)
+		return string(raw), nil
 	}
 	var texts []string
-	var imageParts []any
+	var media []any
+	var documents []json.RawMessage
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
 			texts = append(texts, b.Text)
 		case "image":
 			if part, ok := imageBlockToPart(b); ok {
-				imageParts = append(imageParts, part)
+				media = append(media, part)
+			}
+		case "document":
+			if len(b.Raw) > 0 {
+				documents = append(documents, b.Raw)
+				media = append(media, documentBlockToParts(b.Raw)...)
 			}
 		}
 	}
-	if len(imageParts) == 0 {
-		return strings.Join(texts, "\n")
+	if len(media) == 0 {
+		return strings.Join(texts, "\n"), documents
 	}
-	content := make([]any, 0, len(texts)+len(imageParts))
+	content := make([]any, 0, len(texts)+len(media))
 	if len(texts) > 0 {
 		content = append(content, map[string]any{"type": "text", "text": strings.Join(texts, "\n")})
 	}
-	content = append(content, imageParts...)
-	return content
+	content = append(content, media...)
+	return content, documents
+}
+
+// documentBlockToParts converts an Anthropic document block into OpenAI content
+// parts: a base64 source becomes a file part (file_data data URL), a plain-text
+// source a text part. Sources with no OpenAI equivalent (Files API ids, remote
+// urls) add nothing here — the block still rides DocumentBlocks to a
+// same-protocol upstream, so it is never lost.
+func documentBlockToParts(raw json.RawMessage) []any {
+	var doc struct {
+		Title  string `json:"title"`
+		Source struct {
+			Type      string `json:"type"`
+			MediaType string `json:"media_type"`
+			Data      string `json:"data"`
+			Content   any    `json:"content"`
+		} `json:"source"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	switch doc.Source.Type {
+	case "base64":
+		if doc.Source.MediaType == "" || doc.Source.Data == "" {
+			slog.Warn("translator: document block with incomplete base64 source is not forwarded as a file part")
+			return nil
+		}
+		name := doc.Title
+		if name == "" {
+			name = "document" + mediaTypeExtension(doc.Source.MediaType)
+		}
+		return []any{map[string]any{
+			"type": "file",
+			"file": map[string]any{"filename": name, "file_data": "data:" + doc.Source.MediaType + ";base64," + doc.Source.Data},
+		}}
+	case "text", "content":
+		text, ok := doc.Source.Content.(string)
+		if !ok {
+			b, _ := json.Marshal(doc.Source.Content)
+			text = string(b)
+		}
+		return []any{map[string]any{"type": "text", "text": text}}
+	}
+	slog.Warn("translator: document block source has no OpenAI equivalent; kept for same-protocol upstreams only",
+		"source_type", doc.Source.Type)
+	return nil
+}
+
+// mediaTypeExtension maps a document media type onto the file extension the
+// OpenAI file part's filename has to carry.
+func mediaTypeExtension(mediaType string) string {
+	switch strings.ToLower(mediaType) {
+	case "application/pdf":
+		return ".pdf"
+	default:
+		return ""
+	}
 }
 
 func translateTools(raw json.RawMessage) ([]domain.OpenAITool, error) {
@@ -378,6 +462,10 @@ func translateToolChoice(raw json.RawMessage) any {
 	switch tc.Type {
 	case "auto":
 		return "auto"
+	case "none":
+		// OpenAI's tool_choice has the same value with the same meaning: the
+		// model must not call a tool. (It used to fall through to "auto".)
+		return "none"
 	case "any":
 		return "required"
 	case "tool":

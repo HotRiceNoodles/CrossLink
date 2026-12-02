@@ -168,21 +168,37 @@ func TestUnknownBlockRequestRoundTrip(t *testing.T) {
 	}
 }
 
-// usage.iterations (Phase-2 compact 前置) survives the response round trip.
+// usage.iterations (compact-2026-01-12) is an ARRAY of per-iteration usage
+// objects on the Anthropic wire. It must decode, ride the internal pipeline
+// (billing sums across iterations) and round-trip to the anthropic client
+// without leaking onto the openai wire.
 func TestUsageIterationsRoundTrip(t *testing.T) {
 	t.Parallel()
-	anthropicResp := &domain.AnthropicResponse{
-		ID: "m1", Type: "message", Role: "assistant", Model: "m",
-		Content:    []domain.ContentBlock{{Type: "text", Text: "ok"}},
-		StopReason: "end_turn",
-		Usage:      domain.AnthropicUsage{InputTokens: 1, OutputTokens: 2, Iterations: 3},
+	raw := `{"id":"m1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],` +
+		`"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2,` +
+		`"cache_read_input_tokens":0,"cache_creation_input_tokens":0,` +
+		`"iterations":[{"type":"compaction","input_tokens":30,"output_tokens":4},` +
+		`{"type":"message","input_tokens":1,"output_tokens":2,"cache_read_input_tokens":5,"cache_creation_input_tokens":6}]}}`
+	var anthropicResp domain.AnthropicResponse
+	if err := json.Unmarshal([]byte(raw), &anthropicResp); err != nil {
+		t.Fatalf("anthropic usage.iterations array must decode: %v", err)
 	}
-	internal, err := AnthropicToOpenAIResponse(anthropicResp)
+	if len(anthropicResp.Usage.Iterations) != 2 {
+		t.Fatalf("iterations decoded = %d, want 2", len(anthropicResp.Usage.Iterations))
+	}
+	internal, err := AnthropicToOpenAIResponse(&anthropicResp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if internal.Usage.AnthropicIterations != 3 {
-		t.Fatalf("iterations carry = %d, want 3", internal.Usage.AnthropicIterations)
+	// Billing sums across iterations: in = 30 + (1+5+6), out = 4 + 2.
+	if internal.Usage.PromptTokens != 42 || internal.Usage.CompletionTokens != 6 {
+		t.Fatalf("folded billing usage = %d/%d, want 42/6", internal.Usage.PromptTokens, internal.Usage.CompletionTokens)
+	}
+	if domain.CacheReadTokensOf(internal.Usage.PromptTokensDetails, internal.Usage.PromptCacheHitTokens) != 5 || internal.Usage.CacheCreationTokens != 6 {
+		t.Fatalf("folded cache usage = %d/%d, want 5/6", domain.CacheReadTokensOf(internal.Usage.PromptTokensDetails, internal.Usage.PromptCacheHitTokens), internal.Usage.CacheCreationTokens)
+	}
+	if len(internal.Usage.AnthropicIterations) != 2 {
+		t.Fatalf("iterations carry = %d, want 2", len(internal.Usage.AnthropicIterations))
 	}
 	wire, _ := json.Marshal(internal)
 	if bytesContains(string(wire), "iterations") {
@@ -192,8 +208,61 @@ func TestUsageIterationsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if back.Usage.Iterations != 3 {
-		t.Fatalf("iterations round trip = %d, want 3", back.Usage.Iterations)
+	// The anthropic client gets the ORIGINAL top-level usage plus iterations.
+	if back.Usage.InputTokens != 1 || back.Usage.OutputTokens != 2 || len(back.Usage.Iterations) != 2 {
+		t.Fatalf("round trip = %+v, want top-level 1/2 with 2 iterations", back.Usage)
+	}
+	out, _ := json.Marshal(back.Usage)
+	if !bytesContains(string(out), `"iterations":[{"type":"compaction"`) {
+		t.Fatalf("iterations array not re-emitted: %s", out)
+	}
+}
+
+// Non-compaction Anthropic usage round-trips without inventing an iterations
+// field, and input_tokens goes back to EXCLUDING cache read/write tokens.
+func TestUsageNoIterationsRoundTrip(t *testing.T) {
+	t.Parallel()
+	anthropicResp := &domain.AnthropicResponse{
+		ID: "m1", Type: "message", Role: "assistant", Model: "m",
+		Content:    []domain.ContentBlock{{Type: "text", Text: "ok"}},
+		StopReason: "end_turn",
+		Usage: domain.AnthropicUsage{InputTokens: 100, OutputTokens: 20,
+			CacheReadInputTokens: 45, CacheCreationInputTokens: 10},
+	}
+	internal, err := AnthropicToOpenAIResponse(anthropicResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if internal.Usage.AnthropicTopLevelUsage != nil || len(internal.Usage.AnthropicIterations) != 0 {
+		t.Fatal("plain usage must not carry iterations state")
+	}
+	back, err := OpenAIToAnthropic(internal, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.Usage.InputTokens != 100 || back.Usage.CacheReadInputTokens != 45 || back.Usage.CacheCreationInputTokens != 10 {
+		t.Fatalf("round trip = %+v, want 100/45/10", back.Usage)
+	}
+	out, _ := json.Marshal(back.Usage)
+	if bytesContains(string(out), "iterations") {
+		t.Fatalf("iterations must stay absent without compaction: %s", out)
+	}
+}
+
+// DeepSeek dialect (top-level prompt_cache_hit_tokens) must reach the
+// anthropic client as cache_read_input_tokens, and the uncached input must be
+// derived from the normalized cache-read count.
+func TestOpenAIToAnthropicDeepSeekDialectCacheRead(t *testing.T) {
+	t.Parallel()
+	resp := &domain.OpenAIResponse{Usage: domain.OpenAIUsage{
+		PromptTokens: 1000, CompletionTokens: 50, PromptCacheHitTokens: 600,
+	}}
+	out, err := OpenAIToAnthropic(resp, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Usage.InputTokens != 400 || out.Usage.CacheReadInputTokens != 600 || out.Usage.CacheCreationInputTokens != 0 {
+		t.Fatalf("dialect cache read = %+v, want 400/600/0", out.Usage)
 	}
 }
 

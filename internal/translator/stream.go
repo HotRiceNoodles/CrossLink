@@ -14,20 +14,27 @@ const (
 	stateInit streamState = iota
 	stateStarted
 	stateBlockActive
+	stateFinishing
 	stateDone
 )
 
 type StreamTranslator struct {
-	state               streamState
-	messageID           string
-	requestedModel      string
-	inputTokens         int
-	outputTokens        int
-	usageSeen           bool // upstream sent a real input usage number (not the seed estimate)
-	reasoningTokens     int
-	cacheReadTokens     int
-	cacheCreationTokens int
-	blockIndex          int
+	state                  streamState
+	messageID              string
+	requestedModel         string
+	inputTokens            int
+	outputTokens           int
+	outputEstimate         int
+	usageSeen              bool // upstream sent a real input usage number (not the seed estimate)
+	finalOutputUsageSeen   bool // upstream sent a terminal/usage-only completion_tokens count
+	reasoningTokens        int
+	cacheReadTokens        int
+	cacheCreationTokens    int
+	anthropicCacheCreation *domain.AnthropicCacheCreation
+	anthropicIterations    []domain.AnthropicUsageIteration
+	anthropicTopLevelUsage *domain.AnthropicUsage
+	pendingStopReason      string
+	blockIndex             int
 
 	// Block type tracking: "text", "thinking", or "" (no active block)
 	activeBlockType string
@@ -64,17 +71,128 @@ func NewStreamTranslator(messageID, requestedModel string, inputTokens int) *Str
 	}
 }
 
-func (t *StreamTranslator) InputTokens() int         { return t.inputTokens }
-func (t *StreamTranslator) UsageSeen() bool          { return t.usageSeen }
-func (t *StreamTranslator) OutputTokens() int        { return t.outputTokens }
+func (t *StreamTranslator) InputTokens() int { return t.inputTokens }
+func (t *StreamTranslator) UsageSeen() bool  { return t.usageSeen }
+func (t *StreamTranslator) OutputTokens() int {
+	if t.finalOutputUsageSeen {
+		return t.outputTokens
+	}
+	if t.outputEstimate > t.outputTokens {
+		return t.outputEstimate
+	}
+	return t.outputTokens
+}
 func (t *StreamTranslator) ReasoningTokens() int     { return t.reasoningTokens }
 func (t *StreamTranslator) CacheReadTokens() int     { return t.cacheReadTokens }
 func (t *StreamTranslator) CacheCreationTokens() int { return t.cacheCreationTokens }
 
+// CacheCreation1hTokens is the subset of the cache-write tokens that was
+// written with Anthropic's 1-hour TTL (usage.cache_creation.
+// ephemeral_1h_input_tokens); 0 when the upstream reports no TTL split.
+func (t *StreamTranslator) CacheCreation1hTokens() int {
+	if t.anthropicCacheCreation == nil {
+		return 0
+	}
+	return t.anthropicCacheCreation.Ephemeral1hInputTokens
+}
+
 func GenerateMessageID() string { return generateMessageID() }
+
+// applyUsage merges an upstream OpenAIChunkUsage into the translator state
+// without allowing partial/zero fields in one frame to clobber non-zero counts
+// captured from an earlier frame.
+func (t *StreamTranslator) applyUsage(u *domain.OpenAIChunkUsage, isFinal bool) {
+	if u == nil {
+		return
+	}
+	if u.PromptTokens > 0 {
+		t.inputTokens = u.PromptTokens
+		t.usageSeen = true
+	}
+	if u.CompletionTokens > 0 {
+		t.outputTokens = u.CompletionTokens
+		if isFinal {
+			t.finalOutputUsageSeen = true
+		}
+	}
+	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens > 0 {
+		t.reasoningTokens = u.CompletionTokensDetails.ReasoningTokens
+	}
+	// 断点 E:方言归一(DeepSeek prompt_cache_hit_tokens fallback)。
+	if cr := u.CacheReadTokens(); cr > 0 {
+		t.cacheReadTokens = cr
+	}
+	if u.CacheCreationTokens > 0 {
+		t.cacheCreationTokens = u.CacheCreationTokens
+	}
+	if u.AnthropicCacheCreation != nil {
+		t.anthropicCacheCreation = u.AnthropicCacheCreation
+	}
+	if len(u.AnthropicIterations) > 0 {
+		t.anthropicIterations = append([]domain.AnthropicUsageIteration(nil), u.AnthropicIterations...)
+	}
+	if u.AnthropicTopLevelUsage != nil {
+		snap := *u.AnthropicTopLevelUsage
+		snap.Iterations = append([]domain.AnthropicUsageIteration(nil), u.AnthropicTopLevelUsage.Iterations...)
+		t.anthropicTopLevelUsage = &snap
+	}
+}
+
+func (t *StreamTranslator) anthropicUncachedInput() int {
+	if t.anthropicTopLevelUsage != nil {
+		return t.anthropicTopLevelUsage.InputTokens
+	}
+	u := t.inputTokens - t.cacheReadTokens - t.cacheCreationTokens
+	if u < 0 {
+		return 0
+	}
+	return u
+}
+
+func (t *StreamTranslator) startUsage() domain.AnthropicUsage {
+	return domain.AnthropicUsage{
+		InputTokens:              t.anthropicUncachedInput(),
+		OutputTokens:             t.outputTokens,
+		CacheReadInputTokens:     t.cacheReadTokens,
+		CacheCreationInputTokens: t.cacheCreationTokens,
+		CacheCreation:            t.anthropicCacheCreation,
+	}
+}
+
+func (t *StreamTranslator) deltaUsage() domain.AnthropicUsage {
+	if t.anthropicTopLevelUsage != nil {
+		out := *t.anthropicTopLevelUsage
+		if len(t.anthropicIterations) > 0 {
+			out.Iterations = append([]domain.AnthropicUsageIteration(nil), t.anthropicIterations...)
+		}
+		return out
+	}
+	return domain.AnthropicUsage{
+		InputTokens:              t.anthropicUncachedInput(),
+		OutputTokens:             t.OutputTokens(),
+		CacheReadInputTokens:     t.cacheReadTokens,
+		CacheCreationInputTokens: t.cacheCreationTokens,
+		CacheCreation:            t.anthropicCacheCreation,
+		Iterations:               append([]domain.AnthropicUsageIteration(nil), t.anthropicIterations...),
+	}
+}
+
+func (t *StreamTranslator) finishStream(stopReason string) []domain.SSEEvent {
+	if stopReason == "" {
+		stopReason = "end_turn"
+	}
+	t.state = stateDone
+	return []domain.SSEEvent{
+		messageDelta(stopReason, t.deltaUsage(), t.usageSeen),
+		messageStop(),
+	}
+}
 
 func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSEEvent {
 	if sseChunk.Done {
+		if t.state == stateFinishing {
+			return t.finishStream(t.pendingStopReason)
+		}
 		return nil
 	}
 
@@ -86,25 +204,19 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 	var events []domain.SSEEvent
 
 	if t.state == stateInit {
-		if chunk.Usage != nil && chunk.Usage.PromptTokens > 0 {
-			t.inputTokens = chunk.Usage.PromptTokens
-			t.usageSeen = true
+		if chunk.Usage != nil {
+			t.applyUsage(chunk.Usage, false)
 		}
-		events = append(events, buildMessageStart(t.messageID, t.requestedModel, t.inputTokens))
+		events = append(events, buildMessageStart(t.messageID, t.requestedModel, t.startUsage()))
 		t.state = stateStarted
 	}
 
 	if len(chunk.Choices) == 0 {
 		if chunk.Usage != nil {
-			t.inputTokens = chunk.Usage.PromptTokens
-			t.usageSeen = true
-			t.outputTokens = chunk.Usage.CompletionTokens
-			if chunk.Usage.CompletionTokensDetails != nil {
-				t.reasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
-			}
-			// 断点 E:方言归一(DeepSeek prompt_cache_hit_tokens fallback)。
-			t.cacheReadTokens = domain.CacheReadTokensOf(chunk.Usage.PromptTokensDetails, chunk.Usage.PromptCacheHitTokens)
-			t.cacheCreationTokens = chunk.Usage.CacheCreationTokens
+			t.applyUsage(chunk.Usage, true)
+		}
+		if t.state == stateFinishing {
+			events = append(events, t.finishStream(t.pendingStopReason)...)
 		}
 		return events
 	}
@@ -150,7 +262,7 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 		}
 		if t.state == stateBlockActive && t.activeBlockType == "thinking" {
 			events = append(events, thinkingBlockDelta(t.blockIndex, delta.Delta.ReasoningContent))
-			t.outputTokens += token.Estimate(delta.Delta.ReasoningContent)
+			t.outputEstimate += token.Estimate(delta.Delta.ReasoningContent)
 		}
 	}
 
@@ -195,7 +307,7 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 		}
 		if t.state == stateBlockActive && t.activeBlockType == "text" {
 			events = append(events, contentBlockDelta(t.blockIndex, delta.Delta.Content))
-			t.outputTokens += token.Estimate(delta.Delta.Content)
+			t.outputEstimate += token.Estimate(delta.Delta.Content)
 		}
 	}
 
@@ -209,26 +321,18 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 			t.activeBlockType = ""
 		}
 
-		if chunk.Usage != nil {
-			if chunk.Usage.PromptTokens > 0 {
-				t.inputTokens = chunk.Usage.PromptTokens
-				t.usageSeen = true
-			}
-			if chunk.Usage.CompletionTokens > 0 {
-				t.outputTokens = chunk.Usage.CompletionTokens
-			}
-			if chunk.Usage.CompletionTokensDetails != nil {
-				t.reasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
-			}
-			// 断点 E:方言归一(DeepSeek prompt_cache_hit_tokens fallback)。
-			t.cacheReadTokens = domain.CacheReadTokensOf(chunk.Usage.PromptTokensDetails, chunk.Usage.PromptCacheHitTokens)
-			t.cacheCreationTokens = chunk.Usage.CacheCreationTokens
-		}
-
 		stopReason := finishReasonToStopReason(*delta.FinishReason)
-		events = append(events, messageDelta(stopReason, t.outputTokens))
-		events = append(events, messageStop())
-		t.state = stateDone
+		if chunk.Usage != nil {
+			t.applyUsage(chunk.Usage, true)
+			events = append(events, t.finishStream(stopReason)...)
+		} else {
+			// Standard OpenAI stream_options.include_usage sends the real usage
+			// in a trailing choices:[] chunk AFTER finish_reason. Defer
+			// message_delta + message_stop until that chunk or [DONE] arrives so
+			// Anthropic clients receive authoritative usage instead of estimates.
+			t.pendingStopReason = stopReason
+			t.state = stateFinishing
+		}
 	}
 
 	return events
@@ -280,6 +384,7 @@ func (t *StreamTranslator) translateToolCallDelta(toolCalls []domain.OpenAIChunk
 			if tool.args.Len() <= 1<<20 { // 1MB max per tool
 				tool.args.WriteString(tc.Function.Arguments)
 			}
+			t.outputEstimate += token.Estimate(tc.Function.Arguments)
 		}
 	}
 
@@ -348,8 +453,8 @@ func (t *StreamTranslator) OnProviderDisconnect(cleanTerminal bool) []domain.SSE
 				t.activeBlockType = ""
 			}
 		case stateInit:
-			events = append(events, buildMessageStart(t.messageID, t.requestedModel, 0))
-		case stateStarted:
+			events = append(events, buildMessageStart(t.messageID, t.requestedModel, domain.AnthropicUsage{}))
+		case stateStarted, stateFinishing:
 		}
 		events = append(events, streamInterruptedError())
 		events = append(events, messageStop())
@@ -367,12 +472,14 @@ func (t *StreamTranslator) OnProviderDisconnect(cleanTerminal bool) []domain.SSE
 		}
 		fallthrough
 	case stateStarted:
-		events = append(events, messageDelta("end_turn", t.outputTokens))
-		events = append(events, messageStop())
+		events = append(events, t.finishStream("end_turn")...)
+	case stateFinishing:
+		events = append(events, t.finishStream(t.pendingStopReason)...)
 	case stateInit:
-		events = append(events, buildMessageStart(t.messageID, t.requestedModel, 0))
-		events = append(events, messageDelta("end_turn", 0))
+		events = append(events, buildMessageStart(t.messageID, t.requestedModel, domain.AnthropicUsage{}))
+		events = append(events, messageDelta("end_turn", domain.AnthropicUsage{}, false))
 		events = append(events, messageStop())
+		t.state = stateDone
 	}
 
 	t.state = stateDone

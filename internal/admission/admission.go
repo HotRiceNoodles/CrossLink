@@ -278,8 +278,9 @@ func checkExtensionShape(param string, v json.RawMessage, want string) error {
 
 // validateOutputConfig enforces the carry surface: effort (official enum,
 // Phase-1) and format (structured outputs, Phase-2 — object shape only, the
-// upstream owns schema validation; its wire shape matches openai's
-// response_format so the openai-side translation is a key rename).
+// upstream owns schema validation; its wire shape is Anthropic's flat
+// {"type":"json_schema","schema"}, which the outbound adapters rewrite for
+// the upstream's own protocol — see OutputConfigForAnthropic / FormatForOpenAI).
 // task_budget stays rejected until its own verification round (server-side
 // pacing state). Unknown subfields are named in the rejection so the client
 // knows exactly what to remove.
@@ -305,6 +306,124 @@ func validateOutputConfig(param string, v json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// OutputConfigForAnthropic rewrites an envelope-carried output_config object
+// into Anthropic's wire shape for a native anthropic upstream. The envelope
+// keeps format in the SOURCE protocol's shape, and the two differ:
+//
+//	openai    response_format        {"type":"json_schema","json_schema":{"name","strict","schema"}}
+//	anthropic output_config.format   {"type":"json_schema","schema"}
+//
+// so an openai-inbound schema is flattened (name / strict have no Anthropic
+// field), and a format Anthropic cannot express (json_object, text) is dropped
+// — the rule for every untranslatable param — instead of being forwarded to a
+// certain 400. Objects from anthropic-inbound requests come back unchanged.
+// The result is empty when nothing is left to forward.
+func OutputConfigForAnthropic(sourceProtocol string, raw json.RawMessage) json.RawMessage {
+	if sourceProtocol != "openai" || len(raw) == 0 {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return raw
+	}
+	format, hasFormat := fields["format"]
+	if !hasFormat {
+		return raw
+	}
+	flat := flatJSONSchemaFormat(format)
+	if len(flat) == 0 {
+		delete(fields, "format")
+	} else {
+		fields["format"] = flat
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// flatJSONSchemaFormat reduces either protocol's json_schema format to
+// Anthropic's flat {"type":"json_schema","schema"}; nil when it is not a
+// json_schema format or carries no schema.
+func flatJSONSchemaFormat(format json.RawMessage) json.RawMessage {
+	var f map[string]json.RawMessage
+	if json.Unmarshal(format, &f) != nil {
+		return nil
+	}
+	var typ string
+	if raw, ok := f["type"]; ok {
+		_ = json.Unmarshal(raw, &typ)
+	}
+	if typ != "json_schema" {
+		return nil
+	}
+	schema, hasSchema := f["schema"]
+	if !hasSchema {
+		var nested map[string]json.RawMessage
+		if raw, ok := f["json_schema"]; ok && json.Unmarshal(raw, &nested) == nil {
+			schema = nested["schema"]
+		}
+	}
+	if len(schema) == 0 {
+		return nil
+	}
+	out, err := json.Marshal(map[string]json.RawMessage{"type": json.RawMessage(`"json_schema"`), "schema": schema})
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
+// FormatForOpenAI is the mirror for an openai-protocol upstream: an
+// anthropic-inbound flat format becomes openai's nested json_schema (openai
+// requires a name; "response" stands in when the client sent none). Any other
+// shape — an openai-inbound format, or a type openai already owns — comes
+// back unchanged.
+func FormatForOpenAI(sourceProtocol string, format json.RawMessage) json.RawMessage {
+	if sourceProtocol != "anthropic" || len(format) == 0 {
+		return format
+	}
+	var f map[string]json.RawMessage
+	if json.Unmarshal(format, &f) != nil {
+		return format
+	}
+	if _, nested := f["json_schema"]; nested {
+		return format
+	}
+	var typ string
+	if raw, ok := f["type"]; ok {
+		_ = json.Unmarshal(raw, &typ)
+	}
+	// Anthropic's format type defaults to json_schema when omitted.
+	if typ != "" && typ != "json_schema" {
+		return format
+	}
+	schema, hasSchema := f["schema"]
+	if !hasSchema || len(schema) == 0 {
+		return format
+	}
+	inner := map[string]json.RawMessage{"name": json.RawMessage(`"response"`), "schema": schema}
+	if name, ok := f["name"]; ok && len(name) > 0 {
+		inner["name"] = name
+	}
+	if strict, ok := f["strict"]; ok {
+		inner["strict"] = strict
+	}
+	innerJSON, err := json.Marshal(inner)
+	if err != nil {
+		return format
+	}
+	out, err := json.Marshal(map[string]json.RawMessage{"type": json.RawMessage(`"json_schema"`), "json_schema": innerJSON})
+	if err != nil {
+		return format
+	}
+	return out
 }
 
 // carryOutputConfigField merges one field into the envelope's

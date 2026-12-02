@@ -67,13 +67,16 @@ type ContentBlock struct {
 	// tool_result fields
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   json.RawMessage `json:"content,omitempty"`
+	IsError   bool            `json:"is_error,omitempty"`
 }
 
 // knownBlockTypes lists content-block types the typed struct above represents
 // losslessly; anything else switches to verbatim Raw carry (Phase-2 fidelity).
+// "document" is NOT listed: the struct has no title / context / citations
+// fields, so a typed round trip would silently shrink a document block.
 var knownBlockTypes = map[string]bool{
 	"text": true, "thinking": true, "redacted_thinking": true,
-	"tool_use": true, "tool_result": true, "image": true, "document": true,
+	"tool_use": true, "tool_result": true, "image": true,
 }
 
 // UnmarshalJSON parses the typed fields; for a type the struct cannot
@@ -135,15 +138,34 @@ type AnthropicResponse struct {
 	Usage        AnthropicUsage `json:"usage"`
 }
 
+type AnthropicCacheCreation struct {
+	Ephemeral5mInputTokens int `json:"ephemeral_5m_input_tokens,omitempty"`
+	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens,omitempty"`
+}
+
+// AnthropicUsageIteration represents a single sampling/compaction iteration
+// entry in Anthropic Messages API usage.iterations (compact-2026-01-12).
+type AnthropicUsageIteration struct {
+	Type                     string                  `json:"type"`
+	InputTokens              int                     `json:"input_tokens"`
+	OutputTokens             int                     `json:"output_tokens"`
+	CacheReadInputTokens     int                     `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens,omitempty"`
+	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
+}
+
 type AnthropicUsage struct {
-	InputTokens              int `json:"input_tokens"`
-	OutputTokens             int `json:"output_tokens"`
-	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-	// Iterations: on-demand compaction reports per-iteration usage here
-	// (Phase-2 compact 前置) — settle-by-iteration accounting must not fold
-	// it into the top-level totals.
-	Iterations int `json:"iterations,omitempty"`
+	InputTokens              int                     `json:"input_tokens"`
+	OutputTokens             int                     `json:"output_tokens"`
+	CacheReadInputTokens     int                     `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
+	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
+	ServiceTier              string                  `json:"service_tier,omitempty"`
+	// Iterations: on-demand compaction reports per-iteration usage entries here
+	// (e.g. [{"type":"compaction",...},{"type":"message",...}]). Top-level
+	// input_tokens/output_tokens exclude compaction iterations; billing sums
+	// across iterations while the anthropic-facing response preserves them.
+	Iterations []AnthropicUsageIteration `json:"iterations,omitempty"`
 }
 
 // SSEEvent represents an Anthropic SSE output event.

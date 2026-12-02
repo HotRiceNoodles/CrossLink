@@ -41,10 +41,10 @@ func TestStreamTranslator_BasicStream(t *testing.T) {
 	assert.Equal(t, []string{"content_block_delta"}, eventTypes(events))
 
 	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`))
-	assert.Equal(t, []string{"content_block_stop", "message_delta", "message_stop"}, eventTypes(events))
+	assert.Equal(t, []string{"content_block_stop"}, eventTypes(events))
 
 	events = st.TranslateChunk(doneChunk())
-	assert.Nil(t, events)
+	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(events))
 }
 
 func TestStreamTranslator_EmptyResponse(t *testing.T) {
@@ -54,6 +54,9 @@ func TestStreamTranslator_EmptyResponse(t *testing.T) {
 	assert.Equal(t, []string{"message_start"}, eventTypes(events))
 
 	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`))
+	assert.Empty(t, events)
+
+	events = st.TranslateChunk(doneChunk())
 	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(events))
 }
 
@@ -65,14 +68,17 @@ func TestStreamTranslator_ContentFilter(t *testing.T) {
 	assert.Equal(t, []string{"content_block_start", "content_block_delta"}, eventTypes(events))
 
 	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`))
-	assert.Equal(t, []string{"content_block_stop", "message_delta", "message_stop"}, eventTypes(events))
+	assert.Equal(t, []string{"content_block_stop"}, eventTypes(events))
+
+	events = st.TranslateChunk(doneChunk())
+	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(events))
 
 	var msgDelta struct {
 		Delta struct {
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 	}
-	_ = json.Unmarshal(events[1].Data, &msgDelta)
+	_ = json.Unmarshal(events[0].Data, &msgDelta)
 	// Phase-2 refusal fidelity: content_filter maps to refusal (was end_turn).
 	assert.Equal(t, "refusal", msgDelta.Delta.StopReason)
 }
@@ -131,15 +137,17 @@ func TestStreamTranslator_FinishReasonLength(t *testing.T) {
 
 	st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`))
 	events := st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"cut"},"finish_reason":"length"}]}`))
+	assert.Equal(t, []string{"content_block_start", "content_block_delta", "content_block_stop"}, eventTypes(events))
 
-	assert.Equal(t, []string{"content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"}, eventTypes(events))
+	events = st.TranslateChunk(doneChunk())
+	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(events))
 
 	var msgDelta struct {
 		Delta struct {
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 	}
-	_ = json.Unmarshal(events[3].Data, &msgDelta)
+	_ = json.Unmarshal(events[0].Data, &msgDelta)
 	assert.Equal(t, "max_tokens", msgDelta.Delta.StopReason)
 }
 
@@ -192,14 +200,17 @@ func TestStreamTranslator_ToolCallStreaming(t *testing.T) {
 
 	// Finish with tool_calls
 	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
-	assert.Equal(t, []string{"content_block_stop", "message_delta", "message_stop"}, eventTypes(events))
+	assert.Equal(t, []string{"content_block_stop"}, eventTypes(events))
+
+	events = st.TranslateChunk(doneChunk())
+	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(events))
 
 	var msgDelta struct {
 		Delta struct {
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 	}
-	_ = json.Unmarshal(events[1].Data, &msgDelta)
+	_ = json.Unmarshal(events[0].Data, &msgDelta)
 	assert.Equal(t, "tool_use", msgDelta.Delta.StopReason)
 }
 
@@ -230,7 +241,7 @@ func TestStreamTranslator_MultipleToolCallsStreaming(t *testing.T) {
 	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
 	assert.Equal(t, []string{
 		"content_block_stop", "content_block_start", "content_block_delta",
-		"content_block_stop", "message_delta", "message_stop",
+		"content_block_stop",
 	}, eventTypes(events))
 
 	// Tool 1's flushed arguments must be complete
@@ -243,6 +254,9 @@ func TestStreamTranslator_MultipleToolCallsStreaming(t *testing.T) {
 	_ = json.Unmarshal(events[2].Data, &flushedDelta)
 	assert.Equal(t, 1, flushedDelta.Index)
 	assert.Equal(t, `{"path":"b.go"}`, flushedDelta.Delta.PartialJSON)
+
+	doneEvents := st.TranslateChunk(doneChunk())
+	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(doneEvents))
 }
 
 // TestStreamTranslator_InterleavedParallelToolArgs locks in the fix for
@@ -275,7 +289,7 @@ func TestStreamTranslator_InterleavedParallelToolArgs(t *testing.T) {
 	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
 	assert.Equal(t, []string{
 		"content_block_stop", "content_block_start", "content_block_delta",
-		"content_block_stop", "message_delta", "message_stop",
+		"content_block_stop",
 	}, eventTypes(events))
 
 	var delta0 struct {
@@ -287,6 +301,9 @@ func TestStreamTranslator_InterleavedParallelToolArgs(t *testing.T) {
 	_ = json.Unmarshal(events[2].Data, &delta0)
 	assert.Equal(t, 1, delta0.Index)
 	assert.Equal(t, `{"tz":"UTC"}`, delta0.Delta.PartialJSON)
+
+	doneEvents := st.TranslateChunk(doneChunk())
+	assert.Equal(t, []string{"message_delta", "message_stop"}, eventTypes(doneEvents))
 }
 
 func TestStreamTranslator_TextThenToolCalls(t *testing.T) {

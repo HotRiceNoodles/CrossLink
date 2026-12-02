@@ -105,6 +105,14 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 		return
 	}
 
+	// Preflight storage check before spending upstream video credits.
+	if h.taskSvc != nil {
+		if err := h.taskSvc.CheckStorageReady(); err != nil {
+			handleVideoError(c, err)
+			return
+		}
+	}
+
 	c.Set("model", req.Model)
 
 	// Extract auth context
@@ -285,6 +293,10 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 		BudgetScopes:    budgetScopes,
 	})
 	if err != nil {
+		if errors.Is(err, service.ErrEncryptionNotConfigured) {
+			handleVideoError(c, err)
+			return
+		}
 		slog.Error("failed to store video task", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to store task", "type": "server_error"}})
 		return
@@ -418,6 +430,8 @@ func handleVideoError(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "video not ready", "type": "invalid_request_error", "code": "video_not_ready"}})
 	case errors.Is(err, service.ErrTaskExpired):
 		c.JSON(http.StatusGone, gin.H{"error": gin.H{"message": "video download link expired", "type": "invalid_request_error", "code": "video_expired"}})
+	case errors.Is(err, service.ErrEncryptionNotConfigured):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": err.Error(), "type": "server_error", "code": "encryption_not_configured"}})
 	default:
 		slog.Error("video task error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "internal error", "type": "server_error"}})

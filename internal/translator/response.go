@@ -17,52 +17,22 @@ func OpenAIToAnthropic(resp *domain.OpenAIResponse, requestedModel string) (*dom
 		toolCalls = resp.Choices[0].Message.ToolCalls
 	}
 
-	// 类二 M-B: carried thinking blocks (from the anthropic upstream response)
-	// replay VERBATIM — signature intact — ahead of the rebuilt text/tool
-	// blocks; the reasoningContent-derived synthesis (which has no signature)
-	// is skipped in that case. No carry → existing behavior.
-	var thinkingBlocks []domain.ContentBlock
+	var contentBlocks []domain.ContentBlock
 	if len(resp.ThinkingBlocks) > 0 {
-		thinkingBlocks = resp.ThinkingBlocks
-	} else if reasoningContent != "" {
-		thinkingBlocks = nil // synthesized inside buildContentBlocks (legacy path)
-	}
-	if len(thinkingBlocks) > 0 {
-		rest := buildContentBlocks(content, "", toolCalls) // text/tool only, no synthesized thinking
-		contentBlocks := make([]domain.ContentBlock, 0, len(thinkingBlocks)+len(rest)+len(resp.AnthropicExtraBlocks))
-		contentBlocks = append(contentBlocks, thinkingBlocks...)
+		// 类二 M-B: carried thinking blocks (from the anthropic upstream response)
+		// replay VERBATIM — signature intact — ahead of the rebuilt text/tool
+		// blocks; the reasoningContent-derived synthesis (which has no signature)
+		// is skipped in that case.
+		rest := buildContentBlocks(content, "", toolCalls)
+		contentBlocks = make([]domain.ContentBlock, 0, len(resp.ThinkingBlocks)+len(rest)+len(resp.AnthropicExtraBlocks))
+		contentBlocks = append(contentBlocks, resp.ThinkingBlocks...)
 		contentBlocks = append(contentBlocks, rest...)
-		// Phase-2 block fidelity: verbatim replay of unrecognized-typed blocks.
 		contentBlocks = append(contentBlocks, resp.AnthropicExtraBlocks...)
-		return &domain.AnthropicResponse{
-			ID:           generateMessageID(),
-			Type:         "message",
-			Role:         "assistant",
-			Content:      contentBlocks,
-			Model:        requestedModel,
-			StopReason:   finishReasonToStopReason(finishReason),
-			StopSequence: nil,
-			Usage: domain.AnthropicUsage{
-				InputTokens:  resp.Usage.PromptTokens,
-				OutputTokens: resp.Usage.CompletionTokens,
-				CacheReadInputTokens: func() int {
-					if resp.Usage.PromptTokensDetails != nil {
-						return resp.Usage.PromptTokensDetails.CachedTokens
-					}
-					return 0
-				}(),
-				CacheCreationInputTokens: resp.Usage.CacheCreationTokens,
-				Iterations:               resp.Usage.AnthropicIterations,
-			},
-		}, nil
-	}
-
-	contentBlocks := buildContentBlocks(content, reasoningContent, toolCalls)
-	// Phase-2 block fidelity: unrecognized-typed blocks captured from an
-	// anthropic upstream replay verbatim (Raw bytes) after the rebuilt
-	// text/thinking/tool blocks.
-	if len(resp.AnthropicExtraBlocks) > 0 {
-		contentBlocks = append(contentBlocks, resp.AnthropicExtraBlocks...)
+	} else {
+		contentBlocks = buildContentBlocks(content, reasoningContent, toolCalls)
+		if len(resp.AnthropicExtraBlocks) > 0 {
+			contentBlocks = append(contentBlocks, resp.AnthropicExtraBlocks...)
+		}
 	}
 
 	return &domain.AnthropicResponse{
@@ -73,22 +43,37 @@ func OpenAIToAnthropic(resp *domain.OpenAIResponse, requestedModel string) (*dom
 		Model:        requestedModel,
 		StopReason:   finishReasonToStopReason(finishReason),
 		StopSequence: nil,
-		Usage: domain.AnthropicUsage{
-			InputTokens:  resp.Usage.PromptTokens,
-			OutputTokens: resp.Usage.CompletionTokens,
-			CacheReadInputTokens: func() int {
-				if resp.Usage.PromptTokensDetails != nil {
-					return resp.Usage.PromptTokensDetails.CachedTokens
-				}
-				return 0
-			}(),
-			// Cache-creation visibility: the internal carry (private on the
-			// OpenAI wire) surfaces here so anthropic-inbound clients see the
-			// full cache accounting (writes bill at 1.25× on Anthropic).
-			CacheCreationInputTokens: resp.Usage.CacheCreationTokens,
-			Iterations:               resp.Usage.AnthropicIterations,
-		},
+		Usage:        buildAnthropicUsage(resp.Usage),
 	}, nil
+}
+
+// buildAnthropicUsage converts internal OpenAI-shaped usage (where PromptTokens
+// includes cache reads and writes) back into Anthropic Messages API semantics
+// (where input_tokens excludes cache_read_input_tokens and
+// cache_creation_input_tokens). When an Anthropic upstream returned compaction
+// iterations, the original top-level usage is restored verbatim alongside them.
+func buildAnthropicUsage(u domain.OpenAIUsage) domain.AnthropicUsage {
+	if u.AnthropicTopLevelUsage != nil {
+		out := *u.AnthropicTopLevelUsage
+		if len(u.AnthropicIterations) > 0 {
+			out.Iterations = append([]domain.AnthropicUsageIteration(nil), u.AnthropicIterations...)
+		}
+		return out
+	}
+	cacheRead := u.CacheReadTokens()
+	cacheCreation := u.CacheCreationTokens
+	uncachedInput := u.PromptTokens - cacheRead - cacheCreation
+	if uncachedInput < 0 {
+		uncachedInput = 0
+	}
+	return domain.AnthropicUsage{
+		InputTokens:              uncachedInput,
+		OutputTokens:             u.CompletionTokens,
+		CacheReadInputTokens:     cacheRead,
+		CacheCreationInputTokens: cacheCreation,
+		CacheCreation:            u.AnthropicCacheCreation,
+		Iterations:               append([]domain.AnthropicUsageIteration(nil), u.AnthropicIterations...),
+	}
 }
 
 func buildContentBlocks(text, reasoningContent string, toolCalls []domain.OpenAIToolCall) []domain.ContentBlock {

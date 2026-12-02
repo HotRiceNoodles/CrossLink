@@ -14,7 +14,14 @@ type ReverseStreamTranslator struct {
 	outputTokens        int
 	cacheReadTokens     int
 	cacheCreationTokens int
-	activeToolID        string
+	cacheCreation       *domain.AnthropicCacheCreation
+	iterations          []domain.AnthropicUsageIteration
+	serviceTier         string
+	// OpenAI tool_calls[].index must be 0-based across tool calls rather than
+	// using Anthropic's content-block index (which may be preceded by thinking
+	// or text blocks).
+	blockToToolIdx map[int]int
+	nextToolIdx    int
 	// passthroughIdx marks block indexes whose type was unrecognized — their
 	// start/delta/stop events ride verbatim (Phase-2 compact 前置).
 	passthroughIdx map[int]bool
@@ -57,9 +64,13 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 			ID    string `json:"id"`
 			Model string `json:"model"`
 			Usage struct {
-				InputTokens              int `json:"input_tokens"`
-				CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-				CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+				InputTokens              int                              `json:"input_tokens"`
+				OutputTokens             int                              `json:"output_tokens"`
+				CacheReadInputTokens     int                              `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int                              `json:"cache_creation_input_tokens"`
+				CacheCreation            *domain.AnthropicCacheCreation   `json:"cache_creation,omitempty"`
+				ServiceTier              string                           `json:"service_tier,omitempty"`
+				Iterations               []domain.AnthropicUsageIteration `json:"iterations,omitempty"`
 			} `json:"usage"`
 		} `json:"message"`
 	}
@@ -70,13 +81,27 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 	t.messageID = evt.Message.ID
 	t.model = evt.Message.Model
 	t.inputTokens = evt.Message.Usage.InputTokens
+	t.outputTokens = evt.Message.Usage.OutputTokens
 	t.cacheReadTokens = evt.Message.Usage.CacheReadInputTokens
 	t.cacheCreationTokens = evt.Message.Usage.CacheCreationInputTokens
+	t.cacheCreation = evt.Message.Usage.CacheCreation
+	t.serviceTier = evt.Message.Usage.ServiceTier
+	if len(evt.Message.Usage.Iterations) > 0 {
+		t.iterations = append([]domain.AnthropicUsageIteration(nil), evt.Message.Usage.Iterations...)
+	}
 
 	// OpenAI semantics: prompt_tokens includes cached tokens (Anthropic's
-	// input_tokens excludes them) — fold cache reads/writes into the total so
-	// billing sees one consistent number.
-	promptTotal := t.inputTokens + t.cacheReadTokens + t.cacheCreationTokens
+	// input_tokens excludes them) — fold cache reads/writes (and any compaction
+	// iterations reported on message_start) into the unified total immediately.
+	oaiUsage := translateAnthropicUsageToOpenAI(domain.AnthropicUsage{
+		InputTokens:              t.inputTokens,
+		OutputTokens:             t.outputTokens,
+		CacheReadInputTokens:     t.cacheReadTokens,
+		CacheCreationInputTokens: t.cacheCreationTokens,
+		CacheCreation:            t.cacheCreation,
+		ServiceTier:              t.serviceTier,
+		Iterations:               t.iterations,
+	})
 	chunk := &domain.OpenAIChunk{
 		ID:     t.messageID,
 		Object: "chat.completion.chunk",
@@ -85,8 +110,14 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 			{Index: 0, Delta: domain.OpenAIChunkDelta{Role: "assistant"}},
 		},
 		Usage: &domain.OpenAIChunkUsage{
-			PromptTokens: promptTotal,
-			TotalTokens:  promptTotal,
+			PromptTokens:           oaiUsage.PromptTokens,
+			CompletionTokens:       oaiUsage.CompletionTokens,
+			TotalTokens:            oaiUsage.TotalTokens,
+			PromptTokensDetails:    oaiUsage.PromptTokensDetails,
+			CacheCreationTokens:    oaiUsage.CacheCreationTokens,
+			AnthropicCacheCreation: oaiUsage.AnthropicCacheCreation,
+			AnthropicIterations:    oaiUsage.AnthropicIterations,
+			AnthropicTopLevelUsage: oaiUsage.AnthropicTopLevelUsage,
 		},
 	}
 	return []domain.SSEChunk{{Chunk: chunk}}
@@ -127,7 +158,12 @@ func (t *ReverseStreamTranslator) handleContentBlockStart(data []byte) []domain.
 	}
 
 	if evt.ContentBlock.Type == "tool_use" {
-		t.activeToolID = evt.ContentBlock.ID
+		if t.blockToToolIdx == nil {
+			t.blockToToolIdx = make(map[int]int)
+		}
+		toolIdx := t.nextToolIdx
+		t.nextToolIdx++
+		t.blockToToolIdx[evt.Index] = toolIdx
 		chunk := &domain.OpenAIChunk{
 			ID:     t.messageID,
 			Object: "chat.completion.chunk",
@@ -138,7 +174,7 @@ func (t *ReverseStreamTranslator) handleContentBlockStart(data []byte) []domain.
 					Delta: domain.OpenAIChunkDelta{
 						ToolCalls: []domain.OpenAIChunkToolCall{
 							{
-								Index: evt.Index,
+								Index: toolIdx,
 								ID:    evt.ContentBlock.ID,
 								Type:  "function",
 								Function: domain.OpenAIChunkFunctionCall{
@@ -246,7 +282,7 @@ func (t *ReverseStreamTranslator) handleContentBlockDelta(data []byte) []domain.
 		return []domain.SSEChunk{{Chunk: chunk}}
 
 	case "input_json_delta":
-		if t.activeToolID != "" {
+		if toolIdx, ok := t.blockToToolIdx[evt.Index]; ok {
 			chunk := &domain.OpenAIChunk{
 				ID:     t.messageID,
 				Object: "chat.completion.chunk",
@@ -257,7 +293,7 @@ func (t *ReverseStreamTranslator) handleContentBlockDelta(data []byte) []domain.
 						Delta: domain.OpenAIChunkDelta{
 							ToolCalls: []domain.OpenAIChunkToolCall{
 								{
-									Index:    evt.Index,
+									Index:    toolIdx,
 									Function: domain.OpenAIChunkFunctionCall{Arguments: evt.Delta.PartialJSON},
 								},
 							},
@@ -278,18 +314,52 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage struct {
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              *int                             `json:"input_tokens,omitempty"`
+			OutputTokens             *int                             `json:"output_tokens,omitempty"`
+			CacheReadInputTokens     *int                             `json:"cache_read_input_tokens,omitempty"`
+			CacheCreationInputTokens *int                             `json:"cache_creation_input_tokens,omitempty"`
+			CacheCreation            *domain.AnthropicCacheCreation   `json:"cache_creation,omitempty"`
+			Iterations               []domain.AnthropicUsageIteration `json:"iterations,omitempty"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &evt); err != nil {
 		return nil
 	}
 
-	t.outputTokens = evt.Usage.OutputTokens
+	// Anthropic message_delta.usage carries cumulative counts. Update only the
+	// fields explicitly present in this event so values from message_start are
+	// preserved when omitted.
+	if evt.Usage.InputTokens != nil {
+		t.inputTokens = *evt.Usage.InputTokens
+	}
+	if evt.Usage.OutputTokens != nil {
+		t.outputTokens = *evt.Usage.OutputTokens
+	}
+	if evt.Usage.CacheReadInputTokens != nil {
+		t.cacheReadTokens = *evt.Usage.CacheReadInputTokens
+	}
+	if evt.Usage.CacheCreationInputTokens != nil {
+		t.cacheCreationTokens = *evt.Usage.CacheCreationInputTokens
+	}
+	if evt.Usage.CacheCreation != nil {
+		t.cacheCreation = evt.Usage.CacheCreation
+	}
+	if len(evt.Usage.Iterations) > 0 {
+		t.iterations = append([]domain.AnthropicUsageIteration(nil), evt.Usage.Iterations...)
+	}
+
 	finishReason := stopReasonToFinishReason(evt.Delta.StopReason)
 
-	// OpenAI semantics: prompt_tokens includes cached tokens (see handleMessageStart).
-	promptTotal := t.inputTokens + t.cacheReadTokens + t.cacheCreationTokens
+	oaiUsage := translateAnthropicUsageToOpenAI(domain.AnthropicUsage{
+		InputTokens:              t.inputTokens,
+		OutputTokens:             t.outputTokens,
+		CacheReadInputTokens:     t.cacheReadTokens,
+		CacheCreationInputTokens: t.cacheCreationTokens,
+		CacheCreation:            t.cacheCreation,
+		ServiceTier:              t.serviceTier,
+		Iterations:               t.iterations,
+	})
+
 	chunk := &domain.OpenAIChunk{
 		ID:     t.messageID,
 		Object: "chat.completion.chunk",
@@ -298,16 +368,14 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 			{Index: 0, FinishReason: &finishReason},
 		},
 		Usage: &domain.OpenAIChunkUsage{
-			PromptTokens:     promptTotal,
-			CompletionTokens: t.outputTokens,
-			TotalTokens:      promptTotal + t.outputTokens,
-			PromptTokensDetails: func() *domain.PromptTokensDetails {
-				if t.cacheReadTokens > 0 {
-					return &domain.PromptTokensDetails{CachedTokens: t.cacheReadTokens}
-				}
-				return nil
-			}(),
-			CacheCreationTokens: t.cacheCreationTokens,
+			PromptTokens:           oaiUsage.PromptTokens,
+			CompletionTokens:       oaiUsage.CompletionTokens,
+			TotalTokens:            oaiUsage.TotalTokens,
+			PromptTokensDetails:    oaiUsage.PromptTokensDetails,
+			CacheCreationTokens:    oaiUsage.CacheCreationTokens,
+			AnthropicCacheCreation: oaiUsage.AnthropicCacheCreation,
+			AnthropicIterations:    oaiUsage.AnthropicIterations,
+			AnthropicTopLevelUsage: oaiUsage.AnthropicTopLevelUsage,
 		},
 	}
 	return []domain.SSEChunk{{Chunk: chunk}}

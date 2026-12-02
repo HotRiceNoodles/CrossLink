@@ -32,7 +32,7 @@ func TestResponsesToOpenAI_FunctionCallOutputItem(t *testing.T) {
 	items := []domain.ResponsesInputItem{
 		{Type: "message", Role: "user", Content: json.RawMessage(`"what's the weather?"`)},
 		{Type: "function_call", CallID: "call_1", Name: "get_weather", Arguments: `{"city":"SF"}`},
-		{Type: "function_call_output", CallID: "call_1", Output: `{"temp":60}`},
+		{Type: "function_call_output", CallID: "call_1", Output: json.RawMessage(`"{\"temp\":60}"`)},
 		{Type: "message", Role: "user", Content: json.RawMessage(`"thanks"`)},
 	}
 	raw, _ := json.Marshal(items)
@@ -62,10 +62,7 @@ func TestResponsesToOpenAI_ToolsStrictPassthrough(t *testing.T) {
 		Model: "gpt-4o",
 		Input: json.RawMessage(`"hi"`),
 		Tools: []domain.ResponsesTool{{
-			Type: "function",
-			Function: domain.ResponsesToolFunc{
-				Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`), Strict: &strict,
-			},
+			Type: "function", Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`), Strict: &strict,
 		}},
 	}
 	out, err := ResponsesToOpenAI(req)

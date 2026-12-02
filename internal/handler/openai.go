@@ -149,8 +149,9 @@ func estimateOpenAIInputTokens(req *domain.OpenAIRequest) int {
 	n := 0
 	for _, msg := range req.Messages {
 		n += token.Estimate(domain.ContentText(msg.Content))
+		n += token.Estimate(msg.ReasoningContent)
 		for _, tc := range msg.ToolCalls {
-			n += token.Estimate(tc.Function.Arguments)
+			n += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
 		}
 	}
 	return n
@@ -634,14 +635,16 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 
 	cacheRead := domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens)
 	cacheCreation := resp.Usage.CacheCreationTokens
+	cacheCreation1h := resp.Usage.CacheCreation1hTokens()
 	// Stash for the debug recorder (internal/debug reads these keys off the context).
 	c.Set("cache_read_tokens", cacheRead)
 	c.Set("cache_creation_tokens", cacheCreation)
+	c.Set("cache_creation_1h_tokens", cacheCreation1h)
 	// Prompt-cache pricing (mapping extra_config; no adjustment unless the
 	// mapping opts in). The precomputed "cost" keeps the usage row and
 	// ReportBudgetUsage on the same number, as the /v1/messages path does.
-	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).Cost(
-		inputTokens, outputTokens, cacheRead, cacheCreation, route.InputPrice, route.OutputPrice)
+	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
+		inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h, route.InputPrice, route.OutputPrice)
 	c.Set("cost", cc.Cost)
 
 	latency := time.Since(start).Milliseconds()
@@ -664,17 +667,18 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		StatusCode:     http.StatusOK,
 		LatencyMs:      latency,
 		// M0: strips audit rides the attempts timeline even on success.
-		Attempts:            attemptsJSON(result.Attempts),
-		FallbackCount:       result.FallbackCount,
-		RetryCount:          totalRetries,
-		ReasoningTokens:     extractReasoningTokens(resp.Usage.CompletionTokensDetails),
-		CacheReadTokens:     cacheRead,
-		CacheCreationTokens: cacheCreation,
-		CacheDiscount:       &cc.Discount,
-		PrecomputedCost:     cc.Cost,
-		SessionID:           sessionID,
-		TemplateID:          templateID,
-		PriceMultiplier:     priceMult,
+		Attempts:              attemptsJSON(result.Attempts),
+		FallbackCount:         result.FallbackCount,
+		RetryCount:            totalRetries,
+		ReasoningTokens:       extractReasoningTokens(resp.Usage.CompletionTokensDetails),
+		CacheReadTokens:       cacheRead,
+		CacheCreationTokens:   cacheCreation,
+		CacheCreation1hTokens: cacheCreation1h,
+		CacheDiscount:         &cc.Discount,
+		PrecomputedCost:       cc.Cost,
+		SessionID:             sessionID,
+		TemplateID:            templateID,
+		PriceMultiplier:       priceMult,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if h.latencySvc != nil {
@@ -855,13 +859,53 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Status(http.StatusOK)
 
 	var inputTokens, outputTokens int
-	var reasoningTokens, cacheReadTokens, cacheCreationTokens int
+	var reasoningTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens int
 	var outputEstimate int
 	var modelRespBuf strings.Builder
 	var streamToolNames []string // tool names seen in streamed tool_calls deltas (toolset profiling)
 	var gotDone bool
 	var guardrailBlocked bool
 	var firstTokenAt time.Time
+
+	// consumeChunk folds one upstream chunk into the request's usage and output
+	// accounting. Usage frames are merged field-wise so a trailing frame that
+	// reports only completion_tokens can never erase the prompt and cache counts
+	// of an earlier frame. Reasoning and tool-call arguments are output tokens
+	// too: they count toward the estimate used when the upstream reported no
+	// usage and toward first-token latency — the same rule the /v1/messages
+	// path applies to thinking and tool_use deltas.
+	var accUsage *domain.OpenAIChunkUsage
+	consumeChunk := func(chunk *domain.OpenAIChunk) {
+		if chunk.Usage != nil {
+			accUsage = domain.MergeChunkUsage(accUsage, chunk.Usage)
+			inputTokens = accUsage.PromptTokens
+			outputTokens = accUsage.CompletionTokens
+			if accUsage.CompletionTokensDetails != nil {
+				reasoningTokens = accUsage.CompletionTokensDetails.ReasoningTokens
+			}
+			cacheReadTokens = accUsage.CacheReadTokens()
+			cacheCreationTokens = accUsage.CacheCreationTokens
+			cacheCreation1hTokens = accUsage.CacheCreation1hTokens()
+		}
+		if len(chunk.Choices) == 0 {
+			return
+		}
+		delta := chunk.Choices[0].Delta
+		if h.usageSvc.IsContentLogEnabled() && delta.Content != "" && modelRespBuf.Len() < maxResponseBuffer {
+			modelRespBuf.WriteString(delta.Content)
+		}
+		emitted := token.Estimate(delta.Content) + token.Estimate(delta.ReasoningContent)
+		for _, tc := range delta.ToolCalls {
+			emitted += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
+		}
+		if emitted > 0 {
+			outputEstimate += emitted
+			if firstTokenAt.IsZero() {
+				firstTokenAt = time.Now()
+			}
+		}
+		streamToolNames = append(streamToolNames, streamToolCallNames(delta)...)
+	}
 
 	// C6-closure: every exit path must publish token usage so ReportTokens can
 	// reconcile the TPM reservation made by TPMLimit. Early returns below
@@ -879,12 +923,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			ot = outputEstimate
 		}
 		if it == 0 && req.Messages != nil {
-			for _, msg := range req.Messages {
-				it += token.Estimate(domain.ContentText(msg.Content))
-				for _, tc := range msg.ToolCalls {
-					it += token.Estimate(tc.Function.Arguments)
-				}
-			}
+			it = estimateOpenAIInputTokens(req)
 		}
 		c.Set("input_tokens", it)
 		c.Set("output_tokens", ot)
@@ -958,30 +997,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				break gwLoop
 			}
 			flusher.Flush()
-			if chunk.Chunk.Usage != nil {
-				inputTokens = chunk.Chunk.Usage.PromptTokens
-				outputTokens = chunk.Chunk.Usage.CompletionTokens
-				if chunk.Chunk.Usage.CompletionTokensDetails != nil {
-					reasoningTokens = chunk.Chunk.Usage.CompletionTokensDetails.ReasoningTokens
-				}
-				cacheReadTokens = domain.CacheReadTokensOf(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens)
-				// 断点 B 修复:reverse_stream 翻译器设置了 CacheCreationTokens,
-				// 流式此前只读 read 不读 creation。
-				cacheCreationTokens = chunk.Chunk.Usage.CacheCreationTokens
-			}
-			if len(chunk.Chunk.Choices) > 0 {
-				content := chunk.Chunk.Choices[0].Delta.Content
-				if h.usageSvc.IsContentLogEnabled() && content != "" && modelRespBuf.Len() < maxResponseBuffer {
-					modelRespBuf.WriteString(content)
-				}
-				if content != "" {
-					outputEstimate += token.Estimate(content)
-					if firstTokenAt.IsZero() {
-						firstTokenAt = time.Now()
-					}
-				}
-				streamToolNames = append(streamToolNames, streamToolCallNames(chunk.Chunk.Choices[0].Delta)...)
-			}
+			consumeChunk(chunk.Chunk)
 		}
 	} else {
 		streamCtx := c.Request.Context()
@@ -1033,31 +1049,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				break streamLoop
 			}
 			flusher.Flush()
-
-			if chunk.Chunk.Usage != nil {
-				inputTokens = chunk.Chunk.Usage.PromptTokens
-				outputTokens = chunk.Chunk.Usage.CompletionTokens
-				if chunk.Chunk.Usage.CompletionTokensDetails != nil {
-					reasoningTokens = chunk.Chunk.Usage.CompletionTokensDetails.ReasoningTokens
-				}
-				cacheReadTokens = domain.CacheReadTokensOf(chunk.Chunk.Usage.PromptTokensDetails, chunk.Chunk.Usage.PromptCacheHitTokens)
-				// 断点 B 修复:reverse_stream 翻译器设置了 CacheCreationTokens,
-				// 流式此前只读 read 不读 creation。
-				cacheCreationTokens = chunk.Chunk.Usage.CacheCreationTokens
-			}
-			if len(chunk.Chunk.Choices) > 0 {
-				content := chunk.Chunk.Choices[0].Delta.Content
-				if h.usageSvc.IsContentLogEnabled() && content != "" && modelRespBuf.Len() < maxResponseBuffer {
-					modelRespBuf.WriteString(content)
-				}
-				if content != "" {
-					outputEstimate += token.Estimate(content)
-					if firstTokenAt.IsZero() {
-						firstTokenAt = time.Now()
-					}
-				}
-				streamToolNames = append(streamToolNames, streamToolCallNames(chunk.Chunk.Choices[0].Delta)...)
-			}
+			consumeChunk(chunk.Chunk)
 		}
 	}
 
@@ -1081,12 +1073,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	// Fallback input token estimation when provider didn't send usage in stream
 	inputFromEstimate := false
 	if inputTokens == 0 && req.Messages != nil {
-		for _, msg := range req.Messages {
-			inputTokens += token.Estimate(domain.ContentText(msg.Content))
-			for _, tc := range msg.ToolCalls {
-				inputTokens += token.Estimate(tc.Function.Arguments)
-			}
-		}
+		inputTokens = estimateOpenAIInputTokens(req)
 		inputFromEstimate = true
 	}
 
@@ -1096,10 +1083,11 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Set("output_price", route.OutputPrice)
 	c.Set("cache_read_tokens", cacheReadTokens)
 	c.Set("cache_creation_tokens", cacheCreationTokens)
+	c.Set("cache_creation_1h_tokens", cacheCreation1hTokens)
 
 	// Prompt-cache pricing, same rule as the non-stream path.
-	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).Cost(
-		inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, route.InputPrice, route.OutputPrice)
+	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
+		inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens, route.InputPrice, route.OutputPrice)
 	c.Set("cost", cc.Cost)
 
 	latency := time.Since(start).Milliseconds()
@@ -1123,17 +1111,18 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		LatencyMs:      latency,
 		FirstTokenMs:   firstTokenMsValue(start, firstTokenAt),
 		// M0: strips audit rides the attempts timeline even on success.
-		Attempts:            attemptsJSON(result.Attempts),
-		FallbackCount:       result.FallbackCount,
-		RetryCount:          totalRetries,
-		ReasoningTokens:     reasoningTokens,
-		CacheReadTokens:     cacheReadTokens,
-		CacheCreationTokens: cacheCreationTokens,
-		CacheDiscount:       &cc.Discount,
-		PrecomputedCost:     cc.Cost,
-		SessionID:           sessionID,
-		TemplateID:          templateID,
-		PriceMultiplier:     priceMult,
+		Attempts:              attemptsJSON(result.Attempts),
+		FallbackCount:         result.FallbackCount,
+		RetryCount:            totalRetries,
+		ReasoningTokens:       reasoningTokens,
+		CacheReadTokens:       cacheReadTokens,
+		CacheCreationTokens:   cacheCreationTokens,
+		CacheCreation1hTokens: cacheCreation1hTokens,
+		CacheDiscount:         &cc.Discount,
+		PrecomputedCost:       cc.Cost,
+		SessionID:             sessionID,
+		TemplateID:            templateID,
+		PriceMultiplier:       priceMult,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if h.latencySvc != nil {

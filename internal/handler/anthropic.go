@@ -426,8 +426,11 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			block := &result.Response.Content[bi]
 			var frag string
 			switch block.Type {
-			case "text", "thinking":
+			case "text":
 				frag = block.Text
+			case "thinking":
+				// A thinking block keys its text as "thinking", not "text".
+				frag = block.Thinking
 			case "tool_use":
 				if len(block.Input) > 0 {
 					// Canonical form: JSON escapes decoded for detection
@@ -503,8 +506,13 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 						}
 						block := &result.Response.Content[bi]
 						switch block.Type {
-						case "text", "thinking":
+						case "text":
 							block.Text = *masked
+						case "thinking":
+							// Mask the field the block actually carries (same in-place
+							// rule as the stream guardrail); writing "text" here left the
+							// reasoning unmasked and added a stray text field.
+							block.Thinking = *masked
 						case "tool_use":
 							if !json.Valid([]byte(*masked)) {
 								// Masked tool input is no longer valid JSON —
@@ -560,11 +568,13 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	// Stash for the debug recorder (internal/debug reads these keys off the context).
 	c.Set("cache_read_tokens", result.CacheReadTokens)
 	c.Set("cache_creation_tokens", result.CacheCreationTokens)
+	c.Set("cache_creation_1h_tokens", result.CacheCreation1hTokens)
 
 	// Cache-aware cost so the usage row and ReportBudgetUsage agree (the budget
-	// middleware prefers the precomputed "cost" context value).
-	cc := result.CachePricing.Cost(result.InputTokens, result.OutputTokens,
-		result.CacheReadTokens, result.CacheCreationTokens, result.InputPrice, result.OutputPrice)
+	// middleware prefers the precomputed "cost" context value). The 1-hour
+	// share of the cache writes takes its own write premium.
+	cc := result.CachePricing.CostWithTTL(result.InputTokens, result.OutputTokens,
+		result.CacheReadTokens, result.CacheCreationTokens, result.CacheCreation1hTokens, result.InputPrice, result.OutputPrice)
 	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
@@ -590,12 +600,13 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		CacheReadTokens: result.CacheReadTokens,
 		// 断点 A 修复(非流+流式):成本已按写入 1.25× 计(result.CachePricing，默认即 Anthropic 价目表),
 		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
-		CacheCreationTokens: result.CacheCreationTokens,
-		SessionID:           sessionID,
-		TemplateID:          templateID,
-		PriceMultiplier:     priceMult,
-		PrecomputedCost:     cc.Cost,
-		CacheDiscount:       &cc.Discount,
+		CacheCreationTokens:   result.CacheCreationTokens,
+		CacheCreation1hTokens: result.CacheCreation1hTokens,
+		SessionID:             sessionID,
+		TemplateID:            templateID,
+		PriceMultiplier:       priceMult,
+		PrecomputedCost:       cc.Cost,
+		CacheDiscount:         &cc.Discount,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -907,14 +918,22 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		if _, ok := c.Get("input_tokens"); ok {
 			return
 		}
-		it, ot := result.InputTokens, result.OutputTokens
+		// A failed upstream leaves result nil: the reservation is still
+		// reconciled, on the request's estimate (the same number the
+		// non-stream failure path reports).
+		var it, ot int
+		var inPrice, outPrice float64
+		if result != nil {
+			it, ot = result.InputTokens, result.OutputTokens
+			inPrice, outPrice = result.InputPrice, result.OutputPrice
+		}
 		if it == 0 {
 			it = estimateAnthropicInputTokens(req)
 		}
 		c.Set("input_tokens", it)
 		c.Set("output_tokens", ot)
-		c.Set("input_price", result.InputPrice)
-		c.Set("output_price", result.OutputPrice)
+		c.Set("input_price", inPrice)
+		c.Set("output_price", outPrice)
 	}()
 
 	// Response-side guardrail verdict.
@@ -1028,9 +1047,12 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		}
 		slog.Error("stream error", "error", err, "model", req.Model)
 		h.logFailure(c, req.Model, gatewayErrorStatus(err), start, err, sessionID)
+		// The SSE error event carries the error object under "error" (the
+		// shape every other site and the Anthropic SDKs read); a flat
+		// {"type":"api_error"} top level left clients without a message.
 		errData, _ := json.Marshal(map[string]any{
-			"type":    "api_error",
-			"message": safeProviderError(err),
+			"type":  "error",
+			"error": map[string]any{"type": "api_error", "message": safeProviderError(err)},
 		})
 		fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errData)
 		flusher.Flush()
@@ -1056,11 +1078,12 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	c.Set("usage_logged", true)
 	c.Set("cache_read_tokens", result.CacheReadTokens)
 	c.Set("cache_creation_tokens", result.CacheCreationTokens)
+	c.Set("cache_creation_1h_tokens", result.CacheCreation1hTokens)
 
 	// Cache-aware cost (see the non-stream path): keeps the usage row and
-	// ReportBudgetUsage on the same number.
-	cc := result.CachePricing.Cost(result.InputTokens, result.OutputTokens,
-		result.CacheReadTokens, result.CacheCreationTokens, result.InputPrice, result.OutputPrice)
+	// ReportBudgetUsage on the same number, 1-hour cache writes included.
+	cc := result.CachePricing.CostWithTTL(result.InputTokens, result.OutputTokens,
+		result.CacheReadTokens, result.CacheCreationTokens, result.CacheCreation1hTokens, result.InputPrice, result.OutputPrice)
 	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
@@ -1087,12 +1110,13 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		CacheReadTokens: result.CacheReadTokens,
 		// 断点 A 修复(非流+流式):成本已按写入 1.25× 计(result.CachePricing，默认即 Anthropic 价目表),
 		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
-		CacheCreationTokens: result.CacheCreationTokens,
-		SessionID:           sessionID,
-		TemplateID:          templateID,
-		PriceMultiplier:     priceMult,
-		PrecomputedCost:     cc.Cost,
-		CacheDiscount:       &cc.Discount,
+		CacheCreationTokens:   result.CacheCreationTokens,
+		CacheCreation1hTokens: result.CacheCreation1hTokens,
+		SessionID:             sessionID,
+		TemplateID:            templateID,
+		PriceMultiplier:       priceMult,
+		PrecomputedCost:       cc.Cost,
+		CacheDiscount:         &cc.Discount,
 	}
 	submitUsageEntryFunc(h.usageSvc, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1353,9 +1377,10 @@ func extractGuardrailTextFromBody(body []byte, path string) string {
 	if strings.HasSuffix(path, "/v1/messages") {
 		var resp struct {
 			Content []struct {
-				Type  string          `json:"type"`
-				Text  string          `json:"text"`
-				Input json.RawMessage `json:"input"`
+				Type     string          `json:"type"`
+				Text     string          `json:"text"`
+				Thinking string          `json:"thinking"`
+				Input    json.RawMessage `json:"input"`
 			} `json:"content"`
 		}
 		if json.Unmarshal(root["content"], &resp.Content) != nil {
@@ -1363,9 +1388,13 @@ func extractGuardrailTextFromBody(body []byte, path string) string {
 		}
 		for _, b := range resp.Content {
 			switch b.Type {
-			case "text", "thinking":
+			case "text":
 				if b.Text != "" {
 					parts = append(parts, b.Text)
+				}
+			case "thinking":
+				if b.Thinking != "" {
+					parts = append(parts, b.Thinking)
 				}
 			case "tool_use":
 				if len(b.Input) > 0 {

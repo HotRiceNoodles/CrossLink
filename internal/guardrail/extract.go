@@ -524,6 +524,20 @@ func extractAnthropicContent(body []byte) *ExtractedContent {
 					blocks[bi]["text"], _ = json.Marshal(masked)
 					writeBack()
 				})
+			case "thinking":
+				// A thinking block keys its text as "thinking" (the counterpart of
+				// chat reasoning_content). It is text: inspect it instead of
+				// reporting the body as uninspectable.
+				thinking, ok := RawString(blocks[bi]["thinking"])
+				if !ok || thinking == "" {
+					continue
+				}
+				path := fmt.Sprintf("%s/%d/thinking", meta.Path, bi)
+				cb.source("assistant", "reasoning", meta.MessageIndex, "", path)
+				cb.add(thinking, ZoneAssistant, "assistant", func(masked string) {
+					blocks[bi]["thinking"], _ = json.Marshal(masked)
+					writeBack()
+				})
 			case "tool_use", "tool_result":
 				// handled below
 			default:

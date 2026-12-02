@@ -6,7 +6,20 @@ import (
 	"github.com/crosslink/internal/domain"
 )
 
-func buildMessageStart(msgID, model string, inputTokens int) domain.SSEEvent {
+func buildMessageStart(msgID, model string, u domain.AnthropicUsage) domain.SSEEvent {
+	usageMap := map[string]any{
+		"input_tokens":  u.InputTokens,
+		"output_tokens": u.OutputTokens,
+	}
+	if u.CacheReadInputTokens > 0 {
+		usageMap["cache_read_input_tokens"] = u.CacheReadInputTokens
+	}
+	if u.CacheCreationInputTokens > 0 {
+		usageMap["cache_creation_input_tokens"] = u.CacheCreationInputTokens
+	}
+	if u.CacheCreation != nil {
+		usageMap["cache_creation"] = u.CacheCreation
+	}
 	data, _ := json.Marshal(map[string]any{
 		"type": "message_start",
 		"message": map[string]any{
@@ -17,10 +30,7 @@ func buildMessageStart(msgID, model string, inputTokens int) domain.SSEEvent {
 			"model":         model,
 			"stop_reason":   nil,
 			"stop_sequence": nil,
-			"usage": map[string]any{
-				"input_tokens":  inputTokens,
-				"output_tokens": 0,
-			},
+			"usage":         usageMap,
 		},
 	})
 	return domain.SSEEvent{Event: "message_start", Data: data}
@@ -134,16 +144,32 @@ func contentBlockStop(index int) domain.SSEEvent {
 	return domain.SSEEvent{Event: "content_block_stop", Data: data}
 }
 
-func messageDelta(stopReason string, outputTokens int) domain.SSEEvent {
+func messageDelta(stopReason string, u domain.AnthropicUsage, includeInput bool) domain.SSEEvent {
+	usageMap := map[string]any{
+		"output_tokens": u.OutputTokens,
+	}
+	if includeInput {
+		usageMap["input_tokens"] = u.InputTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		usageMap["cache_read_input_tokens"] = u.CacheReadInputTokens
+	}
+	if u.CacheCreationInputTokens > 0 {
+		usageMap["cache_creation_input_tokens"] = u.CacheCreationInputTokens
+	}
+	if u.CacheCreation != nil {
+		usageMap["cache_creation"] = u.CacheCreation
+	}
+	if len(u.Iterations) > 0 {
+		usageMap["iterations"] = u.Iterations
+	}
 	data, _ := json.Marshal(map[string]any{
 		"type": "message_delta",
 		"delta": map[string]any{
 			"stop_reason":   stopReason,
 			"stop_sequence": nil,
 		},
-		"usage": map[string]any{
-			"output_tokens": outputTokens,
-		},
+		"usage": usageMap,
 	})
 	return domain.SSEEvent{Event: "message_delta", Data: data}
 }

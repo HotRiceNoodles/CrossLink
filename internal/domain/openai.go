@@ -148,6 +148,17 @@ type OpenAIMessage struct {
 	// verbatim so the upstream's replace-compacted-history protocol survives
 	// the gateway round trip. json:"-" keeps them off the openai wire.
 	UnknownBlocks []ContentBlock `json:"-"`
+	// DocumentBlocks carries document blocks (PDF…) translated FROM an
+	// anthropic-inbound message as their ORIGINAL bytes (title, context,
+	// citations, cache_control intact). An OpenAI upstream receives them as
+	// file / text parts built on the forward pass; the reverse translation
+	// re-emits the originals verbatim for same-protocol upstreams. They used
+	// to be dropped, so the model never saw the document.
+	DocumentBlocks []json.RawMessage `json:"-"`
+	// ToolResultIsError carries the Anthropic tool_result.is_error flag of a
+	// tool message translated FROM an anthropic-inbound block (OpenAI tool
+	// messages have no such flag); the reverse translation restores it.
+	ToolResultIsError bool `json:"-"`
 }
 
 // ContentText extracts a text string from Content, which may be nil, a string,
@@ -244,18 +255,29 @@ type OpenAIUsage struct {
 	// CacheCreationTokens carries Anthropic cache_creation_input_tokens through
 	// the internal pipeline (billing); never serialized to clients (json:"-").
 	CacheCreationTokens int `json:"-"`
-	// AnthropicIterations carries Anthropic usage.iterations (on-demand
-	// compaction per-iteration reporting, Phase-2) for the anthropic-facing
-	// response assembly; never serialized on the openai wire.
-	AnthropicIterations int `json:"-"`
+	// AnthropicCacheCreation carries Anthropic usage.cache_creation TTL split
+	// (ephemeral_5m / ephemeral_1h) for anthropic-facing fidelity; off OpenAI wire.
+	AnthropicCacheCreation *AnthropicCacheCreation `json:"-"`
+	// AnthropicIterations carries Anthropic usage.iterations (compaction
+	// per-iteration usage entries) for anthropic-facing assembly; off OpenAI wire.
+	AnthropicIterations []AnthropicUsageIteration `json:"-"`
+	// AnthropicTopLevelUsage preserves the original top-level Anthropic usage
+	// when usage.iterations is present, because billing folds all iterations
+	// into PromptTokens/CompletionTokens while Anthropic clients expect the
+	// un-folded top-level fields alongside iterations.
+	AnthropicTopLevelUsage *AnthropicUsage `json:"-"`
 }
 
 type CompletionTokensDetails struct {
-	ReasoningTokens int `json:"reasoning_tokens"`
+	ReasoningTokens          int `json:"reasoning_tokens"`
+	AudioTokens              int `json:"audio_tokens,omitempty"`
+	AcceptedPredictionTokens int `json:"accepted_prediction_tokens,omitempty"`
+	RejectedPredictionTokens int `json:"rejected_prediction_tokens,omitempty"`
 }
 
 type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens"`
+	AudioTokens  int `json:"audio_tokens,omitempty"`
 }
 
 // CacheReadTokensOf normalizes the upstream prompt-cache HIT tokens: the
@@ -266,6 +288,105 @@ func CacheReadTokensOf(details *PromptTokensDetails, dialectHit int) int {
 		return details.CachedTokens
 	}
 	return dialectHit
+}
+
+// CacheReadTokens returns the normalized prompt-cache read count of an
+// internal OpenAI-shaped usage block.
+func (u OpenAIUsage) CacheReadTokens() int {
+	return CacheReadTokensOf(u.PromptTokensDetails, u.PromptCacheHitTokens)
+}
+
+// CacheReadTokens returns the normalized prompt-cache read count of an
+// upstream OpenAI-shaped stream chunk usage block.
+func (u OpenAIChunkUsage) CacheReadTokens() int {
+	return CacheReadTokensOf(u.PromptTokensDetails, u.PromptCacheHitTokens)
+}
+
+// CacheCreation1hTokens returns the subset of cache-creation tokens written
+// with Anthropic's 1-hour TTL (0 when no TTL split was reported).
+func (u OpenAIUsage) CacheCreation1hTokens() int {
+	if u.AnthropicCacheCreation == nil {
+		return 0
+	}
+	return u.AnthropicCacheCreation.Ephemeral1hInputTokens
+}
+
+// CacheCreation1hTokens returns the subset of cache-creation tokens written
+// with Anthropic's 1-hour TTL on a stream chunk usage block.
+func (u OpenAIChunkUsage) CacheCreation1hTokens() int {
+	if u.AnthropicCacheCreation == nil {
+		return 0
+	}
+	return u.AnthropicCacheCreation.Ephemeral1hInputTokens
+}
+
+// ToUsage promotes a stream chunk usage block to the response-shaped usage so
+// a stream settles on exactly the fields a non-stream response would carry
+// (prompt cache, reasoning and the anthropic fidelity carries included).
+func (u *OpenAIChunkUsage) ToUsage() OpenAIUsage {
+	if u == nil {
+		return OpenAIUsage{}
+	}
+	total := u.TotalTokens
+	if total == 0 {
+		total = u.PromptTokens + u.CompletionTokens
+	}
+	return OpenAIUsage{
+		PromptTokens:            u.PromptTokens,
+		CompletionTokens:        u.CompletionTokens,
+		TotalTokens:             total,
+		CompletionTokensDetails: u.CompletionTokensDetails,
+		PromptTokensDetails:     u.PromptTokensDetails,
+		PromptCacheHitTokens:    u.PromptCacheHitTokens,
+		CacheCreationTokens:     u.CacheCreationTokens,
+		AnthropicCacheCreation:  u.AnthropicCacheCreation,
+		AnthropicIterations:     u.AnthropicIterations,
+		AnthropicTopLevelUsage:  u.AnthropicTopLevelUsage,
+	}
+}
+
+// MergeChunkUsage folds a later stream frame's usage into the accumulated one.
+// A frame only overrides a field it actually reports (non-zero / non-nil), so
+// a trailing frame that carries only completion_tokens can never erase the
+// prompt and cache counts captured by an earlier frame. Neither input is
+// mutated; nil accumulates as identity.
+func MergeChunkUsage(acc, inc *OpenAIChunkUsage) *OpenAIChunkUsage {
+	if acc == nil {
+		return inc
+	}
+	if inc == nil {
+		return acc
+	}
+	out := *acc
+	if inc.PromptTokens > 0 {
+		out.PromptTokens = inc.PromptTokens
+	}
+	if inc.CompletionTokens > 0 {
+		out.CompletionTokens = inc.CompletionTokens
+	}
+	if inc.PromptTokensDetails != nil && (out.PromptTokensDetails == nil || inc.PromptTokensDetails.CachedTokens > 0) {
+		out.PromptTokensDetails = inc.PromptTokensDetails
+	}
+	if inc.CompletionTokensDetails != nil && (out.CompletionTokensDetails == nil || inc.CompletionTokensDetails.ReasoningTokens > 0) {
+		out.CompletionTokensDetails = inc.CompletionTokensDetails
+	}
+	if inc.PromptCacheHitTokens > 0 {
+		out.PromptCacheHitTokens = inc.PromptCacheHitTokens
+	}
+	if inc.CacheCreationTokens > 0 {
+		out.CacheCreationTokens = inc.CacheCreationTokens
+	}
+	if inc.AnthropicCacheCreation != nil {
+		out.AnthropicCacheCreation = inc.AnthropicCacheCreation
+	}
+	if len(inc.AnthropicIterations) > 0 {
+		out.AnthropicIterations = inc.AnthropicIterations
+	}
+	if inc.AnthropicTopLevelUsage != nil {
+		out.AnthropicTopLevelUsage = inc.AnthropicTopLevelUsage
+	}
+	out.TotalTokens = out.PromptTokens + out.CompletionTokens
+	return &out
 }
 
 // OpenAIChunk is a single SSE chunk from the streaming response.
@@ -328,6 +449,11 @@ type OpenAIChunkUsage struct {
 	// CacheCreationTokens carries Anthropic cache_creation_input_tokens through
 	// the internal pipeline (billing); never serialized to clients (json:"-").
 	CacheCreationTokens int `json:"-"`
+	// AnthropicCacheCreation / AnthropicIterations / AnthropicTopLevelUsage:
+	// stream-side mirrors of OpenAIUsage's anthropic fidelity carries.
+	AnthropicCacheCreation *AnthropicCacheCreation   `json:"-"`
+	AnthropicIterations    []AnthropicUsageIteration `json:"-"`
+	AnthropicTopLevelUsage *AnthropicUsage           `json:"-"`
 }
 
 // SSEChunk wraps a parsed OpenAIChunk or a [DONE] signal.

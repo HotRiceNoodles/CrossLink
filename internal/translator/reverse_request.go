@@ -3,6 +3,7 @@ package translator
 import (
 	"encoding/json"
 	"log/slog"
+	"reflect"
 	"strings"
 
 	"github.com/crosslink/internal/domain"
@@ -21,7 +22,7 @@ func OpenAIToAnthropicRequest(req *domain.OpenAIRequest) (*domain.AnthropicReque
 			// Current OpenAI spec: developer is the system-role alias.
 			systemParts = append(systemParts, domain.ContentText(msg.Content))
 		case "user":
-			msgs = append(msgs, domain.AnthropicMessage{Role: "user", Content: reverseUserContent(msg.Content, msg.CacheMarker)})
+			msgs = append(msgs, domain.AnthropicMessage{Role: "user", Content: reverseUserContent(msg.Content, msg.CacheMarker, msg.DocumentBlocks)})
 		case "assistant":
 			content, _ := json.Marshal(assistantToContentBlocks(msg))
 			msgs = append(msgs, domain.AnthropicMessage{Role: "assistant", Content: content})
@@ -85,7 +86,7 @@ func OpenAIToAnthropicRequest(req *domain.OpenAIRequest) (*domain.AnthropicReque
 	}
 
 	if req.ToolChoice != nil {
-		anthropicReq.ToolChoice = reverseToolChoice(req.ToolChoice)
+		anthropicReq.ToolChoice = reverseToolChoice(req.ToolChoice, req.ParallelToolCalls)
 	}
 
 	if req.Stop != nil {
@@ -132,6 +133,13 @@ func assistantToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 		if len(blocks) == len(msg.ThinkingBlocks) && len(msg.UnknownBlocks) == 0 {
 			blocks = append(blocks, domain.ContentBlock{Type: "text", Text: ""})
 		}
+		// Prompt-cache carry (same rule as below): the marker was captured off
+		// the rebuilt text / tool_use blocks — the carried thinking blocks keep
+		// their own — so it goes on the last of those, ahead of the unknown
+		// blocks a typed marshal could not carry it through.
+		if len(msg.CacheMarker) > 0 {
+			blocks[len(blocks)-1].CacheControl = msg.CacheMarker
+		}
 		return appendUnknown(blocks)
 	}
 	var blocks []domain.ContentBlock
@@ -163,13 +171,18 @@ func toolResultToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 		Type:         "tool_result",
 		ToolUseID:    msg.ToolCallID,
 		CacheControl: msg.CacheMarker,
+		// The Anthropic is_error flag has no OpenAI field; it rode along.
+		IsError: msg.ToolResultIsError,
 	}
 	if msg.Content != nil {
 		if parts, ok := msg.Content.([]any); ok {
 			// Part-array tool content: map parts onto Anthropic blocks — a
 			// verbatim passthrough would leak OpenAI-only shapes (image_url)
-			// into tool_result content and 400 the upstream.
-			raw, _ := json.Marshal(reverseContentParts(parts))
+			// into tool_result content and 400 the upstream. File parts that
+			// were built from carried documents are replaced by the originals.
+			out := reverseContentParts(withoutDerivedDocumentParts(parts, msg.DocumentBlocks))
+			out = append(out, msg.DocumentBlocks...)
+			raw, _ := json.Marshal(out)
 			block.Content = raw
 		} else {
 			raw, _ := json.Marshal(msg.Content)
@@ -179,29 +192,56 @@ func toolResultToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 	return []domain.ContentBlock{block}
 }
 
+// withoutDerivedDocumentParts removes the content parts the forward pass built
+// out of carried document blocks (file parts, and the text parts of plain-text
+// sources): the originals are re-emitted instead, title / context / citations
+// intact. The derived parts trail the client's own parts, so each is matched
+// from the end.
+func withoutDerivedDocumentParts(parts []any, documents []json.RawMessage) []any {
+	if len(documents) == 0 {
+		return parts
+	}
+	out := parts
+	for _, doc := range documents {
+		for _, derived := range documentBlockToParts(doc) {
+			for j := len(out) - 1; j >= 0; j-- {
+				if reflect.DeepEqual(out[j], derived) {
+					out = append(out[:j], out[j+1:]...)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
 // reverseUserContent converts an OpenAI user-message content (plain string or
 // array of content parts) into Anthropic message content. String or nil
 // content passes through verbatim; part arrays go through
 // reverseContentParts. A carried prompt-cache marker upgrades a string into a
 // single-block array (a bare string cannot carry cache_control) or is
-// injected into the last rebuilt part.
-func reverseUserContent(content any, marker json.RawMessage) json.RawMessage {
+// injected into the last rebuilt part. Carried document blocks are re-emitted
+// verbatim after the rebuilt blocks.
+func reverseUserContent(content any, marker json.RawMessage, documents []json.RawMessage) json.RawMessage {
 	parts, ok := content.([]any)
 	if !ok {
-		if len(marker) == 0 {
+		if len(marker) == 0 && len(documents) == 0 {
 			raw, _ := json.Marshal(content)
 			return raw
 		}
 		text, _ := content.(string)
-		blocks := []domain.ContentBlock{{Type: "text", Text: text, CacheControl: marker}}
-		raw, _ := json.Marshal(blocks)
-		return raw
+		textBlock, _ := json.Marshal(domain.ContentBlock{Type: "text", Text: text, CacheControl: marker})
+		return marshalRawArray(append([]json.RawMessage{textBlock}, documents...))
 	}
-	out := reverseContentParts(parts)
+	out := reverseContentParts(withoutDerivedDocumentParts(parts, documents))
 	if len(marker) > 0 && len(out) > 0 {
 		out[len(out)-1] = withCacheMarker(out[len(out)-1], marker)
 	}
-	raw, _ := json.Marshal(out)
+	return marshalRawArray(append(out, documents...))
+}
+
+func marshalRawArray(items []json.RawMessage) json.RawMessage {
+	raw, _ := json.Marshal(items)
 	return raw
 }
 
@@ -240,6 +280,13 @@ func reverseContentParts(parts []any) []json.RawMessage {
 		case "image_url":
 			if block, ok := imageURLPartToBlock(m); ok {
 				raw, _ := json.Marshal(block)
+				out = append(out, raw)
+			}
+		case "file":
+			// OpenAI-inbound file part (a file_data data URL): an Anthropic
+			// document block. Parts built from carried documents never reach
+			// here (removed by withoutDerivedDocumentParts).
+			if raw, ok := filePartToDocumentBlock(m); ok {
 				out = append(out, raw)
 			}
 		default:
@@ -302,22 +349,58 @@ func parseDataURL(url string) (mediaType, data string, ok bool) {
 	return strings.TrimSuffix(meta, base64Suffix), url[comma+1:], true
 }
 
-func reverseToolChoice(tc any) json.RawMessage {
+// filePartToDocumentBlock converts an OpenAI file content part carrying base64
+// file_data into an Anthropic document block. Parts without a data URL (Files
+// API file_id, remote urls) have no Anthropic equivalent and are dropped.
+func filePartToDocumentBlock(part map[string]any) (json.RawMessage, bool) {
+	file, _ := part["file"].(map[string]any)
+	dataURL, _ := file["file_data"].(string)
+	mediaType, data, ok := parseDataURL(dataURL)
+	if !ok {
+		slog.Warn("reverse translator: dropping file part without base64 file_data")
+		return nil, false
+	}
+	block := map[string]any{
+		"type":   "document",
+		"source": map[string]any{"type": "base64", "media_type": mediaType, "data": data},
+	}
+	if name, _ := file["filename"].(string); name != "" {
+		block["title"] = name
+	}
+	raw, _ := json.Marshal(block)
+	return raw, true
+}
+
+func reverseToolChoice(tc any, parallelToolCalls *bool) json.RawMessage {
+	// OpenAI's parallel_tool_calls=false is Anthropic's
+	// disable_parallel_tool_use, which only exists on the forced choices.
+	forceSingle := parallelToolCalls != nil && !*parallelToolCalls
 	switch v := tc.(type) {
 	case string:
 		switch v {
 		case "auto":
 			result, _ := json.Marshal(map[string]string{"type": "auto"})
 			return result
+		case "none":
+			result, _ := json.Marshal(map[string]string{"type": "none"})
+			return result
 		case "required":
-			result, _ := json.Marshal(map[string]string{"type": "any"})
+			choice := map[string]any{"type": "any"}
+			if forceSingle {
+				choice["disable_parallel_tool_use"] = true
+			}
+			result, _ := json.Marshal(choice)
 			return result
 		}
 	case map[string]any:
 		if v["type"] == "function" {
 			if fn, ok := v["function"].(map[string]any); ok {
 				if name, ok := fn["name"].(string); ok {
-					result, _ := json.Marshal(map[string]string{"type": "tool", "name": name})
+					choice := map[string]any{"type": "tool", "name": name}
+					if forceSingle {
+						choice["disable_parallel_tool_use"] = true
+					}
+					result, _ := json.Marshal(choice)
 					return result
 				}
 			}

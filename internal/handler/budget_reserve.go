@@ -102,6 +102,10 @@ func reserveEstimate(c *gin.Context, budgetSvc *service.BudgetService, estimate 
 		// reservation. Actual cost is still reported by ReportBudgetUsage.
 		return true
 	}
+	// Budgets are enforced on the customer-billable basis (upstream cost ×
+	// api_key.price_multiplier) so reservation, settlement, Portal balance,
+	// and reconciliation stay on one currency scale.
+	estimate *= readPriceMultiplier(c)
 	res, exceededScope, enforcErr := budgetSvc.ReserveForRequestE(c.Request.Context(), scopes, estimate, c.GetString("request_id"))
 	if enforcErr != nil {
 		// Dependency outage, NOT a quota verdict: a 429 here would
