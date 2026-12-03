@@ -7,7 +7,8 @@ import (
 )
 
 func TestDayBucketExpr_DefaultIsPlainDate(t *testing.T) {
-	defer SetStatsTimezone(statsTZName) // restore
+	defer SetStatsTimezone("")
+	SetStatsTimezone("") // reset any state from earlier tests
 	if got := dayBucketExpr("postgres", "created_at"); got != "DATE(created_at)" {
 		t.Fatalf("no tz configured: got %q, want plain DATE()", got)
 	}

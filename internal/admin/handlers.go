@@ -143,5 +143,8 @@ func ProvideAdminHandlers(deps *AdminDeps) *AdminHandlers {
 	// Full config for the install summary (master key / currency / crypto
 	// mode live outside AdminConfig). Same additive setter pattern.
 	h.System.SetFullConfig(deps.Config)
+	// Plan-pool batch model sync (provider_batch_sync.go); additive setter for
+	// the same reason — NewProviderHandler's signature stays as it is.
+	h.Provider.SetModelCRUD(deps.Repos.ProviderModelCRUDRepo)
 	return h
 }

@@ -9,6 +9,7 @@
 package admission
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -138,6 +139,12 @@ var extensionParamRules = map[string]map[string]extensionParamRule{
 		// Qwen3 thinking switch: scalar bool, affects OUTPUT TOKEN VOLUME
 		// (thinking is billed as output) — forwarded only on opted-in routes.
 		"enable_thinking": {EnvelopeKey: "dialect.enable_thinking", ValueType: "bool"},
+		// OpenAI's cache-routing hint (plan-pool KV-cache affinity,
+		// docs/design/coding-token-plan-pool.md §7.1). Captured for the
+		// gateway's own account affinity on EVERY route — the value only
+		// reaches an upstream whose mapping opts in (strict OpenAI-compatible
+		// vendors 400 on unknown params).
+		"prompt_cache_key": {EnvelopeKey: "dialect.prompt_cache_key", ValueType: "string"},
 	},
 	"anthropic": {
 		// Phase-1 effort admission (2026-11-25 checklist §2.1/§6): the object
@@ -153,6 +160,29 @@ var extensionParamRules = map[string]map[string]extensionParamRule{
 // injects a default — only explicitly sent values ride the envelope.
 var allowedEfforts = map[string]bool{
 	"low": true, "medium": true, "high": true, "xhigh": true, "max": true,
+}
+
+func isJSONNull(v json.RawMessage) bool {
+	return string(bytes.TrimSpace(v)) == "null"
+}
+
+// ExtensionParam returns the string value carried under envelopeKey, if the
+// envelope holds a non-empty string there. Handlers use it to read an admitted
+// dialect param for gateway-side behavior (e.g. the plan-pool affinity key)
+// BEFORE per-candidate gating strips it off the clones.
+func ExtensionParam(ext *domain.ProtocolExtensions, envelopeKey string) (string, bool) {
+	if ext == nil {
+		return "", false
+	}
+	raw, ok := ext.Params[envelopeKey]
+	if !ok || len(raw) == 0 {
+		return "", false
+	}
+	var s string
+	if isJSONNull(raw) || json.Unmarshal(raw, &s) != nil || s == "" {
+		return "", false
+	}
+	return s, true
 }
 
 // DialectWireName maps an envelope Params key back to its upstream wire name
@@ -267,7 +297,9 @@ func checkExtensionShape(param string, v json.RawMessage, want string) error {
 		}
 	case "string":
 		var s string
-		if json.Unmarshal(v, &s) == nil {
+		// json.Unmarshal reads a JSON null into a string as "" without an
+		// error; carried verbatim it would be forwarded upstream as null.
+		if !isJSONNull(v) && json.Unmarshal(v, &s) == nil {
 			return nil
 		}
 	case "output_config":

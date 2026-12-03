@@ -13,6 +13,8 @@ import (
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
+	"github.com/crosslink/internal/repository"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/secret"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -32,6 +34,18 @@ type ProviderHandler struct {
 	latencySvc     *service.LatencyService
 	fixtureStore   provider.FixtureStore   // nil = recording disabled
 	health         *provider.HealthTracker // 运行时熔断视图（provider_health.go；SetHealthTracker 注入）
+	// Plan pool (provider_accounts.go; SetPlanPool injects): the account rows
+	// and the runtime state the account views read and the admin actions
+	// reset. accountRepo nil = no pool endpoints.
+	accountRepo      *repository.ProviderAccountRepo
+	accountQuota     *router.AccountQuotaTracker
+	accountCooldowns *router.AccountCooldownStore
+	// modelCRUD is the mapping repository the batch model sync upserts
+	// through (SetModelCRUD); nil = the endpoint answers 503.
+	modelCRUD *repository.ProviderModelCRUDRepo
+	// OnModelChange is called with each model name a batch sync touched
+	// (wired to the cross-instance invalidate_model broadcast); nil skips it.
+	OnModelChange func(modelName string)
 	// OnRegistryChange is called after a local registry mutation (create/update/delete).
 	// action is "reload" or "remove"; providerName is the affected provider.
 	// When nil (single-instance Community), the call is skipped.
@@ -66,16 +80,28 @@ func (h *ProviderHandler) List(c *gin.Context) {
 		providers[i] = *redactExtraConfig(&providers[i])
 	}
 
-	// Enrich with latency data from Redis
+	// Enrich with latency data from Redis, and a plan pool with its state.
 	type providerWithLatency struct {
 		model.Provider
 		Latency float64 `json:"latency"`
+		// Plan pool (docs/design/coding-token-plan-pool.md §9.2): whether the
+		// account pool is on, and how its accounts are doing right now.
+		PlanMode       bool            `json:"plan_mode"`
+		AccountSummary *accountSummary `json:"account_summary,omitempty"`
 	}
 	result := make([]providerWithLatency, len(providers))
-	for i, p := range providers {
-		entry := providerWithLatency{Provider: p}
+	now := time.Now()
+	for i := range providers {
+		entry := providerWithLatency{Provider: providers[i]}
 		if h.latencySvc != nil {
-			entry.Latency = h.latencySvc.GetAvgLatency(c.Request.Context(), p.Name)
+			entry.Latency = h.latencySvc.GetAvgLatency(c.Request.Context(), providers[i].Name)
+		}
+		entry.PlanMode = provider.PlanEnabled(providers[i].ExtraConfig)
+		if entry.PlanMode && h.accountRepo != nil {
+			if accounts, err := h.accountRepo.ListByProvider(c.Request.Context(), providers[i].ID); err == nil {
+				_, summary := h.accountViews(c.Request.Context(), &providers[i], accounts, now)
+				entry.AccountSummary = &summary
+			}
 		}
 		result[i] = entry
 	}
@@ -344,7 +370,9 @@ func (h *ProviderHandler) Delete(c *gin.Context) {
 	// a phantom "already exists" pointing at a row no list shows. Rename the
 	// tombstone (name + "#del#" + id) before the soft delete so the name is
 	// immediately reusable. Portable across all three dialects; no index
-	// change needed.
+	// change needed. live keeps the registered name: the registry and the
+	// cross-instance remove are keyed by it, not by the tombstone.
+	live := *p
 	p.Name = fmt.Sprintf("%s#del#%d", p.Name, p.ID)
 	if err := h.repo.Update(c.Request.Context(), p); err != nil {
 		slog.Warn("provider delete: tombstone rename failed (proceeding with delete)", "id", id, "error", err)
@@ -357,19 +385,20 @@ func (h *ProviderHandler) Delete(c *gin.Context) {
 		internalErr(c, err, "delete provider failed")
 		return
 	}
-	h.registry.Remove(p.Name)
-	slog.Info("unregistered provider", "name", p.Name)
+	accountsDeleted := h.deletePoolAccounts(c.Request.Context(), &live)
+	h.registry.Remove(live.Name)
+	slog.Info("unregistered provider", "name", live.Name)
 	h.cache.Invalidate()
 	if h.cacheSvc != nil {
 		h.cacheSvc.FlushAll(c.Request.Context())
 	}
 	if h.OnRegistryChange != nil {
-		h.OnRegistryChange("remove", p.Name)
+		h.OnRegistryChange("remove", live.Name)
 	}
 	if h.auditSvc != nil {
-		h.auditSvc.LogFromContext(c, "provider:delete", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"before": sanitizeProviderFromModel(p)}))
+		h.auditSvc.LogFromContext(c, "provider:delete", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"before": sanitizeProviderFromModel(p), "accounts_deleted": accountsDeleted}))
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "deleted"})
+	c.JSON(http.StatusOK, gin.H{"message": "deleted", "accounts_deleted": accountsDeleted})
 }
 
 // syncRegistry applies a persisted provider row into the local runtime
@@ -441,7 +470,8 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 
 	// Parse optional model from request body
 	var input struct {
-		Model string `json:"model"`
+		Model     string `json:"model"`
+		AccountID int64  `json:"account_id"`
 	}
 	c.ShouldBindJSON(&input) // intentionally ignore error — body is optional
 
@@ -455,69 +485,26 @@ func (h *ProviderHandler) Test(c *gin.Context) {
 	}
 
 	// Resolve secrets on a copy before constructing provider (needed for Bedrock/Vertex)
-	cp := *p
-	apiKey := cp.APIKey
-	if h.secretResolver != nil {
-		resolved, err := h.secretResolver.Resolve(c.Request.Context(), cp.APIKey)
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{"data": gin.H{"success": false, "error": "failed to resolve api_key: " + err.Error()}})
+	cp, ok := h.resolvedProviderRow(c, p, gin.H{})
+	if !ok {
+		return
+	}
+	apiKey, acct := cp.APIKey, (*model.ProviderAccount)(nil)
+	// A plan pool serves with its accounts' keys, not the provider row's
+	// (docs/design/coding-token-plan-pool.md §9.3). account_id — query or
+	// body — probes exactly that account.
+	accountID := input.AccountID
+	if accountID == 0 {
+		accountID = parseID(c.Query("account_id"))
+	}
+	if h.accountRepo != nil && provider.PlanEnabled(p.ExtraConfig) {
+		key, a, ok := h.poolCredentialForProbe(c, p, accountID, "provider:test", gin.H{})
+		if !ok {
 			return
 		}
-		apiKey = resolved
-		cp.APIKey = resolved
-		if len(cp.ExtraConfig) > 0 {
-			var config map[string]any
-			if json.Unmarshal(cp.ExtraConfig, &config) == nil {
-				if err := h.secretResolver.ResolveExtraConfigSecrets(c.Request.Context(), config); err != nil {
-					c.JSON(http.StatusOK, gin.H{"data": gin.H{"success": false, "error": "failed to resolve extra_config: " + err.Error()}})
-					return
-				}
-				data, err := json.Marshal(config)
-				if err != nil {
-					slog.Warn("marshal extra_config failed in Test", "error", err)
-				}
-				cp.ExtraConfig = data
-			}
-		}
+		apiKey, acct = key, a
 	}
-
-	prov, err := provider.NewFromModel(&cp, 10*time.Second)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"data": gin.H{"success": false, "error": "unsupported provider type: " + p.AdapterType}})
-		return
-	}
-
-	maxTokens := 1
-	req := &domain.OpenAIRequest{
-		Model:     modelName,
-		MaxTokens: &maxTokens,
-		Messages:  []domain.OpenAIMessage{{Role: "user", Content: "hi"}},
-	}
-
-	start := time.Now()
-	resp, err := prov.Chat(c.Request.Context(), req, apiKey)
-	latency := time.Since(start).Milliseconds()
-
-	if err != nil {
-		slog.Error("provider test failed", "error", err, "provider_id", p.ID)
-		if h.auditSvc != nil {
-			/* 连通失败落真实失败状态（此前 success+success:false 让失败 KPI/快速标签漏计） */
-			h.auditSvc.LogFailure(c, "provider:test", "provider", fmt.Sprintf("%d", p.ID), p.Name, service.AuditDetail(map[string]any{"success": false, "model": modelName, "latency_ms": latency}))
-		}
-		c.JSON(http.StatusOK, gin.H{"data": gin.H{"success": false, "error": "connection failed", "latency_ms": latency}})
-		return
-	}
-
-	if h.auditSvc != nil {
-		h.auditSvc.LogFromContext(c, "provider:test", "provider", fmt.Sprintf("%d", p.ID), p.Name, service.AuditDetail(map[string]any{"success": true, "model": modelName, "latency_ms": latency}))
-	}
-	h.logTestUsage(p, modelName, resp, latency, orgID)
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"success":    true,
-		"status":     200,
-		"latency_ms": latency,
-		"model":      resp.Model,
-	}})
+	h.runProviderProbe(c, p, &cp, apiKey, acct, modelName)
 }
 
 func (h *ProviderHandler) ListModels(c *gin.Context) {
@@ -569,28 +556,18 @@ func (h *ProviderHandler) ListRemoteModels(c *gin.Context) {
 	}
 
 	// Resolve stored secrets on a copy before constructing the adapter (same path as Test).
-	cp := *p
-	apiKey := cp.APIKey
-	if h.secretResolver != nil {
-		resolved, err := h.secretResolver.Resolve(c.Request.Context(), cp.APIKey)
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{"data": gin.H{"success": false, "models_supported": false, "error": "failed to resolve api_key: " + err.Error()}})
+	cp, ok := h.resolvedProviderRow(c, p, gin.H{"models_supported": false})
+	if !ok {
+		return
+	}
+	apiKey, acct := cp.APIKey, (*model.ProviderAccount)(nil)
+	// A plan pool lists its catalog with an account's key (same rule as Test).
+	if h.accountRepo != nil && provider.PlanEnabled(p.ExtraConfig) {
+		key, a, ok := h.poolCredentialForProbe(c, p, parseID(c.Query("account_id")), "provider:list", gin.H{"models_supported": false})
+		if !ok {
 			return
 		}
-		apiKey = resolved
-		cp.APIKey = resolved
-		if len(cp.ExtraConfig) > 0 {
-			var config map[string]any
-			if json.Unmarshal(cp.ExtraConfig, &config) == nil {
-				if err := h.secretResolver.ResolveExtraConfigSecrets(c.Request.Context(), config); err != nil {
-					c.JSON(http.StatusOK, gin.H{"data": gin.H{"success": false, "models_supported": false, "error": "failed to resolve extra_config: " + err.Error()}})
-					return
-				}
-				if data, err := json.Marshal(config); err == nil {
-					cp.ExtraConfig = data
-				}
-			}
-		}
+		apiKey, acct = key, a
 	}
 
 	prov, err := provider.NewFromModel(&cp, 15*time.Second)
@@ -610,6 +587,9 @@ func (h *ProviderHandler) ListRemoteModels(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
 	defer cancel()
+	if policy, _ := provider.ParseUpstreamHeaderPolicy(p.ExtraConfig, accountHeadersOf(acct)); policy != nil {
+		ctx = provider.ContextWithUpstreamHeaders(ctx, policy)
+	}
 
 	start := time.Now()
 	models, err := lister.ListUpstreamModels(ctx, apiKey)
@@ -623,12 +603,16 @@ func (h *ProviderHandler) ListRemoteModels(c *gin.Context) {
 	for _, m := range models {
 		out = append(out, probeModel{ID: m.ID, OwnedBy: m.OwnedBy})
 	}
-	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+	data := gin.H{
 		"success":          true,
 		"models_supported": true,
 		"latency_ms":       latency,
 		"models":           out,
-	}})
+	}
+	if acct != nil {
+		data["account"] = accountProbeView(acct)
+	}
+	c.JSON(http.StatusOK, gin.H{"data": data})
 }
 
 // encryptProvider encrypts plaintext api_key and extra_config sensitive fields if encryption is enabled.
@@ -739,7 +723,9 @@ func (h *ProviderHandler) ListAdapters(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": adapters})
 }
 
-func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp *domain.OpenAIResponse, latencyMs int64, orgID int64) {
+// logTestUsage records a successful admin test call as a "test" usage row.
+// accountID is the plan-pool account whose key was used (0 = the provider's).
+func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp *domain.OpenAIResponse, latencyMs int64, orgID int64, accountID int64) {
 	if h.usageSvc == nil {
 		return
 	}
@@ -756,15 +742,16 @@ func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp
 		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		h.usageSvc.Log(bgCtx, &service.UsageEntry{
-			RouteType:      "test",
-			ModelRequested: modelName,
-			ModelUsed:      resp.Model,
-			ProviderID:     p.ID,
-			OrgID:          orgID,
-			InputTokens:    inputTokens,
-			OutputTokens:   outputTokens,
-			LatencyMs:      latencyMs,
-			StatusCode:     200,
+			RouteType:         "test",
+			ModelRequested:    modelName,
+			ModelUsed:         resp.Model,
+			ProviderID:        p.ID,
+			ProviderAccountID: accountID,
+			OrgID:             orgID,
+			InputTokens:       inputTokens,
+			OutputTokens:      outputTokens,
+			LatencyMs:         latencyMs,
+			StatusCode:        200,
 		})
 	}()
 }

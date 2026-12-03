@@ -37,7 +37,7 @@ func TestCrossEncryptionKeyMigration(t *testing.T) {
 	setup := func() *gorm.DB {
 		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 		require.NoError(t, err)
-		require.NoError(t, db.AutoMigrate(&model.Provider{}, &model.ProviderModel{}, &model.ErrorClassificationRule{}))
+		require.NoError(t, db.AutoMigrate(&model.Provider{}, &model.ProviderModel{}, &model.ProviderAccount{}, &model.ErrorClassificationRule{}))
 		return db
 	}
 

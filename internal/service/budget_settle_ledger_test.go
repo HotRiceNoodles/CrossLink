@@ -99,6 +99,23 @@ func TestSettleLedger_BacklogDrainAfterRestart(t *testing.T) {
 // Enqueue tiering: Redis up → tier 1 (ledger); Redis down → tier 2
 // (in-process); Redis down AND in-process queue full → counted loss (false).
 func TestSettleLedger_EnqueueTiers(t *testing.T) {
+	// The retry queue and its depth gauge belong to the whole package: leave
+	// both as found, whatever this test defers into them — a later test
+	// (TestSettleAudit_T12) reads the gauge.
+	depthBefore := settleChannelDepthN.Load()
+	t.Cleanup(func() {
+		for {
+			select {
+			case <-settleRetryQ:
+				continue
+			default:
+			}
+			break
+		}
+		settleChannelDepthN.Store(depthBefore)
+		settleChannelDepth.Set(float64(depthBefore))
+	})
+
 	// Tier 1: ledger write succeeds and the entry is due-recoverable.
 	s, rdb, _ := newMarkedRedis(t)
 	ok := s.enqueueSettleRetry(settleRetryTask{
@@ -127,16 +144,17 @@ func TestSettleLedger_EnqueueTiers(t *testing.T) {
 	}
 
 	// Queue full + Redis down → false (counted loss; hourly DB raise owns it).
+	// The queue is shared by the package, and a consumer armed by an earlier
+	// test can be parked on a dead Redis holding a task: fill until full
+	// rather than for a fixed count, or the send past the brim blocks for good.
 	for i := 0; i < settleRetryQueueCap; i++ {
-		settleRetryQ <- settleRetryTask{scope: "key", targetID: "9", period: "monthly",
+		select {
+		case settleRetryQ <- settleRetryTask{scope: "key", targetID: "9", period: "monthly",
 			pk: PeriodKey("monthly"), reqID: fmt.Sprintf("filler-%d", i), cost: 0,
-			deadline: time.Now().Add(-time.Second)} // expired: drains instantly if a worker ever runs
-	}
-	t.Cleanup(func() {
-		for len(settleRetryQ) > 0 {
-			<-settleRetryQ
+			deadline: time.Now().Add(-time.Second)}: // expired: drains instantly if a worker ever runs
+		default:
 		}
-	})
+	}
 	ok = ds.enqueueSettleRetry(settleRetryTask{
 		scope: "key", targetID: "9", period: "monthly", pk: PeriodKey("monthly"),
 		reqID: "req-lost", cost: 2.5, deadline: time.Now().Add(settleRetryHorizon),

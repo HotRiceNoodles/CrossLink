@@ -3,10 +3,15 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/crosslink/internal/middleware"
+	"github.com/crosslink/internal/provider"
+	"github.com/crosslink/internal/router"
 	"github.com/gin-gonic/gin"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -40,6 +45,12 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 	names := make([]string, 0, len(rows))
 	seen := map[string]bool{}
 	for _, r := range rows {
+		// A name containing "*" is a wildcard routing rule (design §6), not a
+		// model: listing it would hand clients a literal "*" id. What such a
+		// rule may serve is published through the provider's catalog below.
+		if strings.Contains(r.ModelName, "*") {
+			continue
+		}
 		if !seen[r.ModelName] {
 			seen[r.ModelName] = true
 			names = append(names, r.ModelName)
@@ -48,24 +59,31 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 			modalityByName[r.ModelName] = "\x00mixed"
 		}
 	}
+	names = append(names, h.wildcardCatalog(c, seen)...)
 
 	// A model-restricted key must not see the whole catalog (audit #16): the
 	// route allowlist never covered /v1/models, so this listing was where such
-	// a key learned every model it was never granted.
-	var allowList map[string]bool
+	// a key learned every model it was never granted. Entries may be patterns
+	// ("glm-*"), the same ones RequireModel enforces.
+	var allowList []string
 	if key := middleware.GetAPIKeyFromContext(c); key != nil && len(key.AllowedModels) > 0 {
 		var allowed []string
 		if json.Unmarshal(key.AllowedModels, &allowed) == nil && len(allowed) > 0 {
-			allowList = make(map[string]bool, len(allowed))
-			for _, name := range allowed {
-				allowList[name] = true
+			allowList = allowed
+		}
+	}
+	modelVisible := func(name string) bool {
+		for _, p := range allowList {
+			if router.MatchModelPattern(p, name) {
+				return true
 			}
 		}
+		return false
 	}
 
 	models := make([]gin.H, 0, len(names))
 	for _, name := range names {
-		if allowList != nil && !allowList[name] {
+		if allowList != nil && !modelVisible(name) {
 			continue
 		}
 		modality := modalityByName[name]
@@ -87,4 +105,45 @@ func (h *ModelsHandler) ListModels(c *gin.Context) {
 		"object": "list",
 		"data":   models,
 	})
+}
+
+// wildcardCatalog lists the models a wildcard-enabled plan pool provider
+// publishes in its extra_config: catalog_models plus the concrete names of
+// wildcard_allowlist. They have no mapping row — a wildcard rule serves them
+// by pattern — so nothing else would list them for the client's model picker.
+func (h *ModelsHandler) wildcardCatalog(c *gin.Context, seen map[string]bool) []string {
+	var rows []struct {
+		ExtraConfig datatypes.JSON
+	}
+	query := h.db.Table("providers").
+		Where("providers.status = 1 AND providers.deleted_at IS NULL")
+	if orgID := c.GetInt64("org_id"); orgID != 0 {
+		query = query.Where("providers.org_id = ? OR providers.org_id IS NULL", orgID)
+	}
+	if err := query.Select("extra_config").Scan(&rows).Error; err != nil {
+		return nil
+	}
+	var out []string
+	publish := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, r := range rows {
+		pc := provider.ParsePlanConfig(r.ExtraConfig)
+		if !pc.WildcardEnabled {
+			continue
+		}
+		for _, name := range pc.CatalogModels {
+			publish(name)
+		}
+		for _, entry := range pc.WildcardAllowlist {
+			if !router.IsWildcardModelName(entry) {
+				publish(entry)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

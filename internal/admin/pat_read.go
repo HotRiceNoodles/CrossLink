@@ -344,17 +344,24 @@ type patHealthProviderDTO struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	Circuit  string `json:"circuit"`
+	// AccountID is set for a plan-pool account circuit: Provider is then the
+	// pool's provider and the circuit covers that one upstream account.
+	AccountID int64 `json:"account_id,omitempty"`
 }
 
 func (h *PATReadHandler) Health(c *gin.Context) {
 	snaps := h.health.Snapshot()
 	providers := make([]patHealthProviderDTO, 0, len(snaps))
 	for _, s := range snaps {
-		providers = append(providers, patHealthProviderDTO{
+		dto := patHealthProviderDTO{
 			Provider: s.Provider,
 			Model:    s.Model,
 			Circuit:  s.State,
-		})
+		}
+		if name, accountID, ok := provider.ParseAccountHealthKey(s.Provider); ok {
+			dto.Provider, dto.AccountID = name, accountID
+		}
+		providers = append(providers, dto)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"version": h.version, "providers": providers}})
 }

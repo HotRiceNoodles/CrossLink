@@ -469,6 +469,9 @@ func TestSpikeSQLite_05_Upsert(t *testing.T) {
 
 func TestSpikeSQLite_06_TimeComparison(t *testing.T) {
 	now := time.Now().UTC()
+	// The spike suite shares one database: only this test's own rows may be
+	// counted, whatever ran before it or how often it ran.
+	model := fmt.Sprintf("spike-time-window-%d", now.UnixNano())
 
 	// Insert logs at different times
 	for i := 0; i < 10; i++ {
@@ -476,7 +479,7 @@ func TestSpikeSQLite_06_TimeComparison(t *testing.T) {
 		log := spikeUsageLog{
 			APIKeyID:  1,
 			Status:    200,
-			Model:     "gpt-4",
+			Model:     model,
 			CreatedAt: ts,
 		}
 		spikeDB.Create(&log)
@@ -485,7 +488,7 @@ func TestSpikeSQLite_06_TimeComparison(t *testing.T) {
 	// Query: logs in last 5 hours
 	cutoff := now.Add(-5 * time.Hour)
 	var recent []spikeUsageLog
-	if err := spikeDB.Where("created_at > ?", cutoff).Find(&recent).Error; err != nil {
+	if err := spikeDB.Where("model = ? AND created_at > ?", model, cutoff).Find(&recent).Error; err != nil {
 		t.Fatalf("Time query: %v", err)
 	}
 	if len(recent) != 5 && len(recent) != 6 { // boundary depends on rounding
@@ -495,14 +498,14 @@ func TestSpikeSQLite_06_TimeComparison(t *testing.T) {
 	// Query: logs before 1 hour ago
 	old := now.Add(-1 * time.Hour)
 	var oldLogs []spikeUsageLog
-	spikeDB.Where("created_at < ?", old).Find(&oldLogs)
-	if len(oldLogs) < 8 {
+	spikeDB.Where("model = ? AND created_at < ?", model, old).Find(&oldLogs)
+	if len(oldLogs) < 8 { // the row exactly 1h old sits on the boundary
 		t.Fatalf("Time query (old): got %d rows, want >= 8", len(oldLogs))
 	}
 
 	// Verify stored format
 	var sample spikeUsageLog
-	spikeDB.Order("id DESC").First(&sample)
+	spikeDB.Where("model = ?", model).Order("id DESC").First(&sample)
 	t.Logf("OK: Time comparison works. Recent=%d, Old=%d, StoredFormat=%s", len(recent), len(oldLogs), sample.CreatedAt.Format(time.RFC3339Nano))
 }
 

@@ -126,10 +126,13 @@ func (h *AnthropicHandler) logFailure(c *gin.Context, model string, statusCode i
 			teamID = *key.TeamID
 		}
 	}
-	var providerID int64
+	var providerID, accountID int64
+	var affinityHit, planOverflow bool
 	var routeErr *service.RouteError
 	if errors.As(gatewayErr, &routeErr) && routeErr.Route != nil {
 		providerID = routeErr.Route.ProviderRow.ID
+		accountID, affinityHit = routeErr.Route.AccountID, routeErr.Route.AffinityHit
+		planOverflow = routeErr.PlanOverflow
 	}
 	var fallbackCount int
 	var retryCount int
@@ -151,11 +154,14 @@ func (h *AnthropicHandler) logFailure(c *gin.Context, model string, statusCode i
 		RouteType:          "anthropic",
 		ModelRequested:     model,
 		ProviderID:         providerID,
+		ProviderAccountID:  accountID,
+		PlanOverflow:       planOverflow,
+		AffinityHit:        affinityHit,
 		APIKeyID:           keyID,
 		TeamID:             teamID,
 		OrgID:              orgID,
 		StatusCode:         statusCode,
-		ErrorType:          "provider_error",
+		ErrorType:          failureErrorType(gatewayErr),
 		ErrorMessage:       det.Message,
 		UpstreamStatus:     det.UpstreamStatus,
 		UpstreamErrorCode:  det.Code,
@@ -244,11 +250,16 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		c.Header("x-crosslink-capability", m.Name)
 	}
 
+	// KV-cache affinity (plan pools): the key rides the request context into
+	// GatewayService's Resolve, which is what prefers the bound account.
+	withAffinityKey(c, affinityKeyAnthropic(c, &req))
+
 	// C5/M5: concurrency-safe budget reservation against the CEILING price of
 	// the expanded fallback chain (cheapest-primary failover to a pricier
 	// fallback must not spend past the reservation). The Anthropic path
 	// delegates routing to GatewayService, so resolve here solely for the
-	// estimate (resolver is cache-backed, cheap).
+	// estimate (resolver is cache-backed, cheap). A chain that starts in a
+	// plan pool defers its reservation to the overflow gate instead.
 	var maxCtx *int // primary route's context window, captured synchronously (analysis input)
 	if routes, rerr := h.resolver.Resolve(c.Request.Context(), req.Model, orgID); rerr == nil && len(routes) > 0 {
 		maxCtx = routes[0].MaxContext
@@ -288,7 +299,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			}
 			expanded = filtered
 		}
-		if !reserveBudgetCeilingExpanded(c, h.budgetSvc, estimateAnthropicInputTokens(&req), req.MaxTokens, expanded) {
+		if !reserveBudgetPlanAware(c, h.budgetSvc, estimateAnthropicInputTokens(&req), req.MaxTokens, expanded) {
 			return
 		}
 	}
@@ -578,20 +589,23 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
-		GinRequestID:   c.GetString("request_id"),
-		RouteType:      "anthropic",
-		ModelRequested: req.Model,
-		ModelUsed:      result.ModelUsed,
-		ProviderID:     result.ProviderID,
-		APIKeyID:       apiKeyID,
-		TeamID:         teamID,
-		OrgID:          orgID,
-		InputTokens:    result.InputTokens,
-		OutputTokens:   result.OutputTokens,
-		InputPrice:     result.InputPrice,
-		OutputPrice:    result.OutputPrice,
-		LatencyMs:      result.LatencyMs,
-		StatusCode:     http.StatusOK,
+		GinRequestID:      c.GetString("request_id"),
+		RouteType:         "anthropic",
+		ModelRequested:    req.Model,
+		ModelUsed:         result.ModelUsed,
+		ProviderID:        result.ProviderID,
+		ProviderAccountID: result.ProviderAccountID,
+		PlanOverflow:      result.PlanOverflow,
+		AffinityHit:       result.AffinityHit,
+		APIKeyID:          apiKeyID,
+		TeamID:            teamID,
+		OrgID:             orgID,
+		InputTokens:       result.InputTokens,
+		OutputTokens:      result.OutputTokens,
+		InputPrice:        result.InputPrice,
+		OutputPrice:       result.OutputPrice,
+		LatencyMs:         result.LatencyMs,
+		StatusCode:        http.StatusOK,
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:        attemptsJSON(result.Attempts),
 		FallbackCount:   result.FallbackCount,
@@ -1052,7 +1066,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		// {"type":"api_error"} top level left clients without a message.
 		errData, _ := json.Marshal(map[string]any{
 			"type":  "error",
-			"error": map[string]any{"type": "api_error", "message": safeProviderError(err)},
+			"error": map[string]any{"type": anthropicErrorType(err), "message": safeProviderError(err)},
 		})
 		fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errData)
 		flusher.Flush()
@@ -1087,21 +1101,24 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
-		GinRequestID:   c.GetString("request_id"),
-		RouteType:      "anthropic",
-		ModelRequested: req.Model,
-		ModelUsed:      result.ModelUsed,
-		ProviderID:     result.ProviderID,
-		APIKeyID:       apiKeyID,
-		TeamID:         teamID,
-		OrgID:          orgID,
-		InputTokens:    result.InputTokens,
-		OutputTokens:   result.OutputTokens,
-		InputPrice:     result.InputPrice,
-		OutputPrice:    result.OutputPrice,
-		LatencyMs:      result.LatencyMs,
-		FirstTokenMs:   firstTokenMsValue(start, firstTokenAt),
-		StatusCode:     http.StatusOK,
+		GinRequestID:      c.GetString("request_id"),
+		RouteType:         "anthropic",
+		ModelRequested:    req.Model,
+		ModelUsed:         result.ModelUsed,
+		ProviderID:        result.ProviderID,
+		ProviderAccountID: result.ProviderAccountID,
+		PlanOverflow:      result.PlanOverflow,
+		AffinityHit:       result.AffinityHit,
+		APIKeyID:          apiKeyID,
+		TeamID:            teamID,
+		OrgID:             orgID,
+		InputTokens:       result.InputTokens,
+		OutputTokens:      result.OutputTokens,
+		InputPrice:        result.InputPrice,
+		OutputPrice:       result.OutputPrice,
+		LatencyMs:         result.LatencyMs,
+		FirstTokenMs:      firstTokenMsValue(start, firstTokenAt),
+		StatusCode:        http.StatusOK,
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:        attemptsJSON(result.Attempts),
 		FallbackCount:   result.FallbackCount,
@@ -1207,8 +1224,32 @@ func gatewayErrorStatus(err error) int {
 			status = http.StatusBadRequest
 		}
 	}
+	// A refused pay-as-you-go overflow is the gateway's verdict, not an
+	// upstream status: 429 for the budget, 503 when enforcement was down.
+	var overflow *service.OverflowBlockedError
+	if errors.As(err, &overflow) {
+		status = overflow.HTTPStatus()
+	}
 
 	return status
+}
+
+// anthropicErrorType is the error object's type of a gateway failure: the
+// Anthropic vocabulary for upstream conditions, the gate's own type for a
+// refused overflow (so the client can tell the pool running dry from an
+// upstream refusal).
+func anthropicErrorType(err error) string {
+	var overflow *service.OverflowBlockedError
+	if errors.As(err, &overflow) {
+		return overflow.Type()
+	}
+	switch {
+	case providerRateLimited(err):
+		return "rate_limit_error"
+	case errors.Is(err, router.ErrNoActiveProvider):
+		return "overloaded_error"
+	}
+	return "api_error"
 }
 
 func (h *AnthropicHandler) writeError(c *gin.Context, err error, model string) {
@@ -1216,18 +1257,14 @@ func (h *AnthropicHandler) writeError(c *gin.Context, err error, model string) {
 	// Upstream 429 must surface as rate_limit_error + Retry-After so clients
 	// can back off with correct semantics instead of treating it as a generic
 	// API failure.
-	errType := "api_error"
 	if providerRateLimited(err) {
-		errType = "rate_limit_error"
 		providerRetryAfterHeader(c, err)
-	} else if errors.Is(err, router.ErrNoActiveProvider) {
-		errType = "overloaded_error"
 	}
 	// Gateway-side temporary rejections carry a backoff hint too.
 	resolveRetryAfterHeader(c, err)
 	c.JSON(gatewayErrorStatus(err), gin.H{
 		"type":  "error",
-		"error": gin.H{"type": errType, "message": resolveErrorMessage(err)},
+		"error": gin.H{"type": anthropicErrorType(err), "message": resolveErrorMessage(err)},
 	})
 }
 

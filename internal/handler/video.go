@@ -270,6 +270,11 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 		return
 	}
 
+	// A plan-pool account served the submission: it counts against the
+	// account's local windows. The video usage row carries no account id (the
+	// task is billed when it completes), so this is where the pool learns of it.
+	service.SettlePlanAccount(c.Request.Context(), winningRoute, 0)
+
 	inputPrice := winningRoute.InputPrice
 
 	// Store task mapping via VideoTaskService

@@ -15,20 +15,24 @@ type UsageLog struct {
 	// ignored instead of double-billing (the ONLY accounting side effect of
 	// Log() is this row — budget numbers are derived from usage_logs). NULL
 	// for legacy rows written before the column existed; new rows always set it.
-	EventID        *string `gorm:"size:36;uniqueIndex" json:"event_id,omitempty"`
-	APIKeyID       *int64  `gorm:"index" json:"api_key_id"`
-	ProviderID     *int64  `gorm:"index" json:"provider_id"`
-	RouteType      string  `gorm:"size:16;not null" json:"route_type"`
-	ModelRequested string  `gorm:"size:128;not null;index" json:"model_requested"`
-	ModelUsed      string  `gorm:"size:128;not null" json:"model_used"`
-	InputTokens    int     `gorm:"not null;default:0" json:"input_tokens"`
-	OutputTokens   int     `gorm:"not null;default:0" json:"output_tokens"`
-	Cost           float64 `gorm:"type:decimal(16,8);not null;default:0" json:"cost"`
-	BillableCost   float64 `gorm:"type:decimal(16,8);not null;default:0" json:"billable_cost"` // upstream cost × key price_multiplier
-	LatencyMs      int     `gorm:"not null;default:0" json:"latency_ms"`
-	FirstTokenMs   *int    `json:"first_token_ms"`
-	StatusCode     int     `gorm:"not null" json:"status_code"`
-	ErrorType      string  `gorm:"size:64" json:"error_type"`
+	EventID    *string `gorm:"size:36;uniqueIndex" json:"event_id,omitempty"`
+	APIKeyID   *int64  `gorm:"index" json:"api_key_id"`
+	ProviderID *int64  `gorm:"index" json:"provider_id"`
+	// ProviderAccountID is the plan-pool account that served the request
+	// (docs/design/coding-token-plan-pool.md): NULL for a non-pool provider
+	// route and for rows written before the column existed.
+	ProviderAccountID *int64  `gorm:"index" json:"provider_account_id,omitempty"`
+	RouteType         string  `gorm:"size:16;not null" json:"route_type"`
+	ModelRequested    string  `gorm:"size:128;not null;index" json:"model_requested"`
+	ModelUsed         string  `gorm:"size:128;not null" json:"model_used"`
+	InputTokens       int     `gorm:"not null;default:0" json:"input_tokens"`
+	OutputTokens      int     `gorm:"not null;default:0" json:"output_tokens"`
+	Cost              float64 `gorm:"type:decimal(16,8);not null;default:0" json:"cost"`
+	BillableCost      float64 `gorm:"type:decimal(16,8);not null;default:0" json:"billable_cost"` // upstream cost × key price_multiplier
+	LatencyMs         int     `gorm:"not null;default:0" json:"latency_ms"`
+	FirstTokenMs      *int    `json:"first_token_ms"`
+	StatusCode        int     `gorm:"not null" json:"status_code"`
+	ErrorType         string  `gorm:"size:64" json:"error_type"`
 	// Error observability (docs/plans/2026-10-07-error-observability-design.md L1).
 	// ErrorMessage is the sanitized error text (truncated + org-ID redacted);
 	// UpstreamStatus NULL distinguishes gateway-side rejections from upstream
@@ -50,14 +54,20 @@ type UsageLog struct {
 	// Currency is row-level lineage only (single-currency design): it always
 	// equals the deployment's write-once billing_currency, written explicitly
 	// by the usage pipeline so exported rows stay self-describing.
-	Currency           string  `gorm:"size:3;not null;default:'CNY'" json:"currency"`
-	TeamID             *int64  `gorm:"index" json:"team_id"`
-	UserMessage        *string `gorm:"type:text" json:"user_message,omitempty"`
-	ModelResponse      *string `gorm:"type:text" json:"model_response,omitempty"`
-	FallbackCount      int     `gorm:"not null;default:0" json:"fallback_count"`
-	RetryCount         int     `gorm:"not null;default:0" json:"retry_count"`
-	GuardrailTriggered bool    `gorm:"not null;default:false" json:"guardrail_triggered"`
-	GuardrailRule      string  `gorm:"size:255" json:"guardrail_rule,omitempty"`
+	Currency      string  `gorm:"size:3;not null;default:'CNY'" json:"currency"`
+	TeamID        *int64  `gorm:"index" json:"team_id"`
+	UserMessage   *string `gorm:"type:text" json:"user_message,omitempty"`
+	ModelResponse *string `gorm:"type:text" json:"model_response,omitempty"`
+	FallbackCount int     `gorm:"not null;default:0" json:"fallback_count"`
+	RetryCount    int     `gorm:"not null;default:0" json:"retry_count"`
+	// Plan-pool observability (docs/design/coding-token-plan-pool.md):
+	// PlanOverflow marks a request that started in a plan pool and was served
+	// by a pay-as-you-go fallback (the pool was exhausted); AffinityHit marks a
+	// request routed to its sticky account (KV-cache account affinity).
+	PlanOverflow       bool   `gorm:"not null;default:false" json:"plan_overflow"`
+	AffinityHit        bool   `gorm:"not null;default:false" json:"affinity_hit"`
+	GuardrailTriggered bool   `gorm:"not null;default:false" json:"guardrail_triggered"`
+	GuardrailRule      string `gorm:"size:255" json:"guardrail_rule,omitempty"`
 	// GuardrailTruncated marks partial-coverage checks: content exceeded the
 	// 500K-rune inspection limit and only its prefix was inspected.
 	GuardrailTruncated bool           `gorm:"not null;default:false" json:"guardrail_truncated"`

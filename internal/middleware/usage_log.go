@@ -71,10 +71,12 @@ func UsageLog(usageSvc *service.UsageService) gin.HandlerFunc {
 		// Gather every context read BEFORE detaching — gin.Context is pooled
 		// and reused the moment this request returns.
 		entry := &service.UsageEntry{
-			GinRequestID:   c.GetString("request_id"),
-			RouteType:      routeType,
-			ModelRequested: "-",
-			ModelUsed:      "-",
+			GinRequestID: c.GetString("request_id"),
+			RouteType:    routeType,
+			// No model here by construction: the request died before one was
+			// parsed, so the row names none (see service.UsageNoModel).
+			ModelRequested: service.UsageNoModel,
+			ModelUsed:      service.UsageNoModel,
 			StatusCode:     status,
 			ErrorType:      errorType,
 			ErrorMessage:   sanitizeErrMessage(extractErrMessage(ew.buf)),

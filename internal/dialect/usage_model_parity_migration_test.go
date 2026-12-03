@@ -34,6 +34,11 @@ const migEventIDDn = migDir + "000007_usage_event_id.down.sql"
 const migCacheCreationUp = migDir + "000111_usage_cache_creation.up.sql"
 const migCacheCreationDn = migDir + "000111_usage_cache_creation.down.sql"
 
+// Plan-pool attribution columns (sqlite chain 000123, coding-token-plan-pool
+// design): usage_logs.provider_account_id / plan_overflow / affinity_hit.
+const migPlanPoolUp = migDir + "000123_provider_account_pool.up.sql"
+const migPlanPoolDn = migDir + "000123_provider_account_pool.down.sql"
+
 func applyChain(t *testing.T, db *gorm.DB, files ...string) {
 	t.Helper()
 	for _, f := range files {
@@ -61,12 +66,14 @@ func fullUsageLog() *model.UsageLog {
 	imgQuality := "hd"
 	sys, hist, q, tool, toolOut, ctxWin, util, flags := 10, 20, 30, 40, 50, 128000, 8123, 7
 	disc := -0.01234567
+	acct := int64(77)
 	return &model.UsageLog{
 		RequestID: "chain-1",
 		EventID:   strPtr("evt-chain-1"),
 		RouteType: "chat", ModelRequested: "req-model", ModelUsed: "used-model",
 		InputTokens: 11, OutputTokens: 22, Cost: 1.5, BillableCost: 2.25,
 		LatencyMs: 99, FirstTokenMs: &firstMs, StatusCode: 200, ErrorType: "",
+		ProviderAccountID: &acct, PlanOverflow: true, AffinityHit: true,
 		ErrorMessage: &msg, UpstreamStatus: &upStatus, UpstreamErrorCode: &upCode,
 		UpstreamErrorType: &upType, UpstreamErrorParam: &upParam, ErrorStage: &stage,
 		Attempts:    datatypes.JSON(`[{"provider":"fake","success":true}]`),
@@ -91,7 +98,10 @@ func assertFullUsageLog(t *testing.T, got *model.UsageLog) {
 		t.Fatalf("base columns lost: %+v", got)
 	}
 	if got.EventID == nil || *got.EventID != "evt-chain-1" {
-		t.Fatalf("event_id (F34 idempotency key) lost: %+v", got)
+		t.Fatalf("event_id (F34 billing idempotency key) lost: %+v", got)
+	}
+	if got.ProviderAccountID == nil || *got.ProviderAccountID != 77 || !got.PlanOverflow || !got.AffinityHit {
+		t.Fatalf("plan-pool attribution columns (000123) lost: %+v", got)
 	}
 	if got.InputTokens != 11 || got.OutputTokens != 22 || got.Cost != 1.5 || got.BillableCost != 2.25 {
 		t.Fatalf("cost columns lost: %+v", got)
@@ -155,7 +165,7 @@ func insertAndReadBack(t *testing.T, db *gorm.DB, label string) {
 // the current model writes and reads back EVERY field.
 func TestFreshInstallFullChainModelWriteAllFields(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
 	// Parity columns must come from 000004 only — the duplicate-column guard
 	// for this migration class.
 	if !hasUsageColumn(t, db, "billable_cost") || !hasUsageColumn(t, db, "attempts") || !hasUsageColumn(t, db, "context_snapshot") {
@@ -177,7 +187,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 	} else {
 		t.Logf("pre-upgrade write fails as expected: %v", err)
 	}
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
 	insertAndReadBack(t, db, "deployed upgrade 000003+000004+000007")
 }
 
@@ -187,9 +197,14 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 // parity-column DATA (column-drop semantics), which is asserted explicitly.
 func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
 	insertAndReadBack(t, db, "before rollback")
 
+	// The tail rolls back first, one version at a time.
+	applyChain(t, db, migPlanPoolDn)
+	if hasUsageColumn(t, db, "provider_account_id") || hasUsageColumn(t, db, "plan_overflow") || hasUsageColumn(t, db, "affinity_hit") {
+		t.Fatal("000123 down left the plan-pool attribution columns behind")
+	}
 	applyChain(t, db, migEventIDDn)
 	if hasUsageColumn(t, db, "event_id") {
 		t.Fatal("000007 down left event_id behind")
@@ -212,7 +227,7 @@ func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 		t.Fatal("000003 down left guardrail_truncated behind")
 	}
 
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
 	if err := db.Exec("DELETE FROM usage_logs").Error; err != nil {
 		t.Fatal(err)
 	}

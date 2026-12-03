@@ -7,13 +7,17 @@ package admin
    替代"等冷却/重启进程"两种极端。closed 电路不返回（无运营意义）。 */
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // SetHealthTracker injects the runtime health tracker. Called from app.go after
@@ -25,8 +29,11 @@ func (h *ProviderHandler) SetHealthTracker(t *provider.HealthTracker) { h.health
 type providerCircuitDTO struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"` // "" = 账号级电路（整供应商），非空 = 模型级
-	State    string `json:"state"` // open | half_open
-	Kind     string `json:"kind"`  // persistent | transient
+	// AccountID 非 0 = 套餐池账号电路（键为 "<provider>#acc:<id>"）：此时 Provider 是
+	// 所属服务商，电路只对这一个上游账号生效，同池其它账号不受影响。
+	AccountID int64  `json:"account_id,omitempty"`
+	State     string `json:"state"` // open | half_open
+	Kind      string `json:"kind"`  // persistent | transient | quota_window
 	// OpenUntil 冷却截止（RFC3339）；half_open 时已过期但仍列出（等待探测结论）
 	OpenUntil *time.Time `json:"open_until,omitempty"`
 	// RecoverInSeconds 半开预计自动恢复剩余秒数；half_open=0（已可被试探）
@@ -59,6 +66,9 @@ func (h *ProviderHandler) Circuits(c *gin.Context) {
 			ErrorType:    s.LastErrorType,
 			ErrorMessage: truncateStr(s.LastErrorMessage, 160),
 		}
+		if name, accountID, ok := provider.ParseAccountHealthKey(s.Provider); ok {
+			row.Provider, row.AccountID = name, accountID
+		}
 		if !s.Until.IsZero() {
 			t := s.Until
 			row.OpenUntil = &t
@@ -78,6 +88,10 @@ func (h *ProviderHandler) Circuits(c *gin.Context) {
 // 绕过 C1 竞态保护是有意的：C1 防的是"自动成功误擦刚设置的持久熔断"，
 // 手动恢复是显式运维意图（记审计）。绕过不等价于无保护——下一次真实失败
 // 会立刻重新打开电路，保护语义完整。
+//
+// account_id 非 0 时目标是套餐池里的一个账号：闭合它的全部电路并解除共享冷却，
+// 与 /providers/:id/accounts/:accountId/reset-cooldown 等价，按「服务商名 + 账号 id」
+// 寻址，供熔断视图（provider + account_id）直接操作。
 func (h *ProviderHandler) ResetCircuit(c *gin.Context) {
 	if h.health == nil {
 		if h.auditSvc != nil {
@@ -87,8 +101,9 @@ func (h *ProviderHandler) ResetCircuit(c *gin.Context) {
 		return
 	}
 	var input struct {
-		Provider string `json:"provider" binding:"required"`
-		Model    string `json:"model"`
+		Provider  string `json:"provider" binding:"required"`
+		Model     string `json:"model"`
+		AccountID int64  `json:"account_id"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		if h.auditSvc != nil {
@@ -105,10 +120,78 @@ func (h *ProviderHandler) ResetCircuit(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "provider must not be empty")
 		return
 	}
+	if input.AccountID < 0 {
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "account_id must be a positive integer")
+		return
+	}
+	if input.AccountID > 0 {
+		h.resetAccountCircuit(c, input.Provider, input.AccountID)
+		return
+	}
 	h.health.ForceClear(input.Provider, input.Model)
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "provider:update", "provider_circuit", input.Provider, input.Provider,
 			service.AuditDetail(map[string]any{"action": "circuit_reset", "provider": input.Provider, "model": input.Model}))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"reset": true, "provider": input.Provider, "model": input.Model}})
+}
+
+// resetAccountCircuit closes every circuit of one pool account and lifts its
+// shared cooldown (Redis and the persisted row). The provider is resolved by
+// name inside the caller's org, so an account id alone cannot reach another
+// org's account. It writes the response itself.
+func (h *ProviderHandler) resetAccountCircuit(c *gin.Context, providerName string, accountID int64) {
+	auditFailure := func(reason string, err error) {
+		if h.auditSvc != nil {
+			detail := map[string]any{"provider": providerName, "account_id": accountID, "reason": reason}
+			if err != nil {
+				detail["error"] = err.Error()
+			}
+			h.auditSvc.LogFailure(c, "provider:account:reset-cooldown", "provider_account", fmt.Sprintf("%d", accountID), "", service.AuditDetail(detail))
+		}
+	}
+	if denyNoOrgScope(c) {
+		errorResp(c, http.StatusNotFound, ErrNotFound, "not found")
+		return
+	}
+	if h.accountRepo == nil {
+		auditFailure("plan_pool_unavailable", nil)
+		errorResp(c, http.StatusServiceUnavailable, "plan_pool_unavailable", "plan pool store not wired")
+		return
+	}
+	providers, err := h.repo.List(c.Request.Context(), GetOrgID(c))
+	if err != nil {
+		auditFailure("internal_error", err)
+		internalErr(c, err, "load providers failed")
+		return
+	}
+	var pool *model.Provider
+	for i := range providers {
+		if providers[i].Name == providerName {
+			pool = &providers[i]
+			break
+		}
+	}
+	if pool == nil {
+		auditFailure("provider_not_found", nil)
+		errorResp(c, http.StatusNotFound, ErrNotFound, "provider not found")
+		return
+	}
+	a, err := h.accountRepo.GetByID(c.Request.Context(), pool.ID, accountID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			auditFailure("account_not_found", nil)
+			errorResp(c, http.StatusNotFound, ErrAccountNotFound, "account not found")
+			return
+		}
+		auditFailure("internal_error", err)
+		internalErr(c, err, "load account failed")
+		return
+	}
+	h.clearAccountState(c.Request.Context(), pool, a)
+	if h.auditSvc != nil {
+		h.auditSvc.LogFromContext(c, "provider:account:reset-cooldown", "provider_account", fmt.Sprintf("%d", a.ID), a.Name,
+			service.AuditDetail(map[string]any{"provider_id": pool.ID, "provider": pool.Name, "account_id": a.ID, "class": a.CooldownReason, "via": "circuit_reset"}))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"reset": true, "provider": pool.Name, "account_id": a.ID}})
 }

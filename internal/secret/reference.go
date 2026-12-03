@@ -1,6 +1,10 @@
 package secret
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+)
 
 // IsReference returns true if s looks like a URI-style secret reference (contains "://").
 func IsReference(s string) bool {
@@ -53,3 +57,22 @@ func IsSensitiveField(key string) bool {
 
 // SensitiveFields is kept for backward compatibility. Prefer IsSensitiveField.
 var SensitiveFields = sensitiveFields
+
+// MaskKey renders an API key for display: the first 6 and last 4 characters
+// around an ellipsis. Keys too short to leave anything undisclosed show "****".
+// env:// references pass through the same rule (they are not secrets
+// themselves, but the admin view should look uniform).
+func MaskKey(plain string) string {
+	if len(plain) < 14 {
+		return "****"
+	}
+	return plain[:6] + "…" + plain[len(plain)-4:]
+}
+
+// FingerprintKey is the hex sha256 of a key — a duplicate detector that never
+// stores the key itself. Only for high-entropy inputs (API keys): a low-entropy
+// value would be recoverable from the hash.
+func FingerprintKey(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(sum[:])
+}

@@ -585,6 +585,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		}
 		handlers.Model.OnModelChange = modelChangeFn
 		handlers.Onboarding.SetOnModelChange(modelChangeFn)
+		handlers.Provider.OnModelChange = modelChangeFn // plan-pool batch sync
 		// M1/F-4 three-way flush on the RECEIVING node after a provider event:
 		// registry (done by reloadProvider) + resolver routes + response
 		// cache — without this, a provider switch (e.g. api_version) leaves
@@ -600,6 +601,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	}
 	// 运行时熔断视图依赖（provider_health.go；无条件注入）
 	handlers.Provider.SetHealthTracker(infra.Health)
+	// Plan-pool admin: account rows plus the quota windows and shared
+	// cooldowns the account views read and the reset action clears.
+	handlers.Provider.SetPlanPool(repos.ProviderAccountRepo, infra.AccountQuota, infra.AccountCooldowns)
 	// VCR recording/playback: construct fixture repo, enable on providers + mock.
 	fixtureRepo := repository.NewFixtureRepo(db)
 	handlers.Provider.SetFixtureStore(fixtureRepo)
@@ -696,6 +700,18 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		// api_key server-side (probe above is stateless by design — wizard time,
 		// no stored key yet). Same action gate as the DB-mapping list beside it.
 		adminGroup.POST("/providers/:id/models/remote", middleware.RequireAction(permCache, "provider:list"), handlers.Provider.ListRemoteModels)
+		// Plan pools — Coding / Token Plan account pools (docs/design/
+		// coding-token-plan-pool.md §9.2). Same RBAC actions as the provider
+		// and model CRUD they extend; no license gate.
+		adminGroup.GET("/providers/plan-presets", middleware.RequireAction(permCache, "provider:list"), handlers.Provider.ListPlanPresets)
+		adminGroup.GET("/providers/:id/accounts", middleware.RequireAction(permCache, "provider:list"), handlers.Provider.ListAccounts)
+		adminGroup.POST("/providers/:id/accounts", middleware.RequireAction(permCache, "provider:update"), handlers.Provider.CreateAccount)
+		adminGroup.POST("/providers/:id/accounts/batch", middleware.RequireAction(permCache, "provider:update"), handlers.Provider.BatchCreateAccounts)
+		adminGroup.PUT("/providers/:id/accounts/:accountId", middleware.RequireAction(permCache, "provider:update"), handlers.Provider.UpdateAccount)
+		adminGroup.DELETE("/providers/:id/accounts/:accountId", middleware.RequireAction(permCache, "provider:update"), handlers.Provider.DeleteAccount)
+		adminGroup.POST("/providers/:id/accounts/:accountId/test", middleware.RequireAction(permCache, "provider:test"), handlers.Provider.TestAccount)
+		adminGroup.POST("/providers/:id/accounts/:accountId/reset-cooldown", middleware.RequireAction(permCache, "provider:update"), handlers.Provider.ResetAccountCooldown)
+		adminGroup.POST("/providers/:id/models/batch-sync", middleware.RequireAction(permCache, "model:create"), handlers.Provider.BatchSyncModels)
 		// Onboarding wizard. Probe is gated by provider:test — the stateless
 		// upstream probe is the wizard's counterpart of POST /providers/:id/test
 		// (audit item 1: no longer login-only). Commit checks the composed
@@ -731,6 +747,8 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.GET("/usage", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.List)
 
 		adminGroup.GET("/usage/stats", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.Stats)
+		// Plan-pool operations panel (docs/design/coding-token-plan-pool.md §9.2).
+		adminGroup.GET("/usage/plan-summary", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.PlanSummary)
 		adminGroup.GET("/usage/daily", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.DailyTrend)
 		adminGroup.GET("/usage/models", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.ModelDistribution)
 		adminGroup.GET("/usage/templates", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.TemplateStats)
@@ -934,6 +952,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Failure-row logging must precede auth so rejected requests (401/429)
 	// are still recorded; it never touches the body.
 	gwGroup.Use(middleware.UsageLog(svcs.UsageSvc))
+	// Inbound User-Agent, kept on the request context for upstream header
+	// policies in passthrough mode (plan pools). Header-only; mounted before
+	// the handlers derive their own request contexts from it.
+	gwGroup.Use(middleware.ClientUserAgent())
 	gwGroup.Use(middleware.AuthFailureLimit(rdb, 20, 15*time.Minute, ""))
 	// Auth is header-only (x-api-key / Authorization / X-Replay-Token), so it
 	// runs BEFORE anything buffers the body or takes a concurrency slot.

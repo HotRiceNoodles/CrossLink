@@ -50,7 +50,13 @@ func resolveErrorMessage(err error) string {
 }
 
 // mapProviderErrorStatus maps a provider error to an appropriate HTTP status code.
+// A pay-as-you-go overflow the budget refused is the gate's own verdict (429,
+// or 503 when enforcement itself was down), not an upstream response.
 func mapProviderErrorStatus(err error) int {
+	var ob *service.OverflowBlockedError
+	if errors.As(err, &ob) {
+		return ob.HTTPStatus()
+	}
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
 		switch pe.StatusCode {
@@ -94,11 +100,36 @@ func resolveRetryAfterHeader(c *gin.Context, err error) {
 // Provider messages are truncated and stripped of common sensitive patterns
 // (account IDs, organization IDs) to avoid leaking credentials.
 func safeProviderError(err error) string {
+	var ob *service.OverflowBlockedError
+	if errors.As(err, &ob) {
+		return ob.ClientMessage()
+	}
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
 		return sanitizeProviderMessage(pe.Message)
 	}
 	return "upstream provider error"
+}
+
+// openAIErrorBody is the error envelope of the OpenAI-route handlers. A
+// refused pay-as-you-go overflow names its type, so a client can tell the
+// pool running dry from an upstream refusal; every other error keeps the
+// historical message-only shape.
+func openAIErrorBody(err error) gin.H {
+	var ob *service.OverflowBlockedError
+	if errors.As(err, &ob) {
+		return gin.H{"error": gin.H{"type": ob.Type(), "message": ob.ClientMessage()}}
+	}
+	return gin.H{"error": map[string]string{"message": safeProviderError(err)}}
+}
+
+// failureErrorType is the usage row's error_type for a failed upstream chain.
+func failureErrorType(err error) string {
+	var ob *service.OverflowBlockedError
+	if errors.As(err, &ob) {
+		return ob.Type()
+	}
+	return "provider_error"
 }
 
 // errorDetail is everything the usage log needs to diagnose one failure
@@ -109,12 +140,19 @@ type errorDetail struct {
 	Code           string // upstream error.code
 	Type           string // upstream error.type (e.g. invalid_request_error)
 	Param          string // upstream error.param — the rejected request field
-	Stage          string // request | resolve | translate | upstream | internal
+	Stage          string // request | resolve | translate | upstream | budget | internal
 }
 
 // errorInfo classifies a gateway error for the usage log. Stage says WHERE the
 // request died; the upstream fields say what the provider said when it did.
 func errorInfo(err error) errorDetail {
+	var ob *service.OverflowBlockedError
+	if errors.As(err, &ob) {
+		// The gateway's own verdict, after the pool's accounts had their turn:
+		// no upstream status, and the type says whether it was a budget
+		// decision or an enforcement outage.
+		return errorDetail{Message: ob.ClientMessage(), Type: ob.Type(), Stage: "budget"}
+	}
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
 		return errorDetail{
@@ -149,6 +187,15 @@ type attemptRecord struct {
 	LatencyMs      int64  `json:"latency_ms"`
 	Success        bool   `json:"success"`
 	Persistent     bool   `json:"persistent,omitempty"`
+	// Skipped: the candidate was not called (circuit open, cooling down,
+	// locally out of quota, switch budget spent); SkippedReason says which.
+	Skipped       bool   `json:"skipped,omitempty"`
+	SkippedReason string `json:"skipped_reason,omitempty"`
+	// Plan-pool attribution: which account of the provider was involved and,
+	// on a failure, the quota class the upstream reported for it.
+	AccountID   int64  `json:"account_id,omitempty"`
+	AccountName string `json:"account_name,omitempty"`
+	QuotaClass  string `json:"quota_class,omitempty"`
 	// ParamStrips: M0 version-rule strips performed during this attempt —
 	// the durable audit trail (provider + api_version + param + reason).
 	ParamStrips []upstream.ParamStrip `json:"param_strips,omitempty"`
@@ -176,6 +223,11 @@ func attemptsJSON(attempts []service.FallbackAttempt) datatypes.JSON {
 			LatencyMs:      a.LatencyMs,
 			Success:        a.Success,
 			Persistent:     a.Persistent,
+			Skipped:        a.Skipped,
+			SkippedReason:  a.SkippedReason,
+			AccountID:      a.AccountID,
+			AccountName:    a.AccountName,
+			QuotaClass:     a.QuotaClass,
 			ParamStrips:    a.ParamStrips,
 		})
 	}

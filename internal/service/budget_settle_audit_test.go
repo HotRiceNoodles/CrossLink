@@ -142,6 +142,9 @@ func TestSettleAudit_T12_EveryDeferredTaskReachesTerminalState(t *testing.T) {
 
 	const n = 8
 	dl := time.Now().Add(10 * time.Minute)
+	// The depth gauge is shared by the package: an earlier test may have left
+	// entries behind, so the bound below is on what THIS test deferred.
+	depthBefore := settleChannelDepthN.Load()
 	for i := 0; i < n; i++ {
 		ok := sDead.enqueueSettleRetry(auditTask("org", auditID(i), dl))
 		if !ok {
@@ -151,7 +154,7 @@ func TestSettleAudit_T12_EveryDeferredTaskReachesTerminalState(t *testing.T) {
 	// The Once-armed background consumer may already be draining (it shares
 	// sDead, so it converges after the rdb swap below) — only sanity-bound
 	// the depth here; the terminal asserts after the drain are the contract.
-	if got := settleChannelDepthN.Load(); got < 1 || got > n {
+	if got := settleChannelDepthN.Load() - depthBefore; got < 1 || got > n {
 		t.Fatalf("channel depth = %d after enqueue, want 1..%d", got, n)
 	}
 

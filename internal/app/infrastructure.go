@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/crosslink/internal/admin"
@@ -25,6 +26,13 @@ type Infrastructure struct {
 	RetryBudget  *provider.RetryBudget
 	RegistrySync *provider.RegistrySync
 	Classifier   *service.ErrorClassifier
+	// Plan-pool runtime state (docs/design/coding-token-plan-pool.md §7-8):
+	// local quota windows, session → account bindings and shared cooldowns.
+	// The resolver reads them to order a pool's accounts; the settlement path
+	// records into them.
+	AccountQuota     *router.AccountQuotaTracker
+	AccountAffinity  *router.AccountAffinity
+	AccountCooldowns *router.AccountCooldownStore
 }
 
 // InfraDeps holds the dependencies needed to construct Infrastructure.
@@ -110,13 +118,35 @@ func ProvideInfrastructure(deps *InfraDeps) *Infrastructure {
 		registrySync = provider.NewRegistrySync(deps.RDB, registry, deps.DB, deps.SecretResolver)
 	}
 
+	// Plan pool: a nil RDB keeps the stores in-process for good (they never
+	// fail a request on Redis' behalf). The resolver reads them to order a
+	// pool's accounts; the per-request engines and the settlement path reach
+	// them through the service runtime.
+	accountQuota := router.NewAccountQuotaTracker(deps.RDB)
+	accountAffinity := router.NewAccountAffinity(deps.RDB)
+	accountCooldowns := router.NewAccountCooldownStore(deps.RDB, deps.Repos.ProviderAccountRepo)
+	resolver.SetAccountPool(deps.Repos.ProviderAccountRepo, accountQuota, accountCooldowns, accountAffinity)
+	service.SetPlanPoolRuntime(&service.PlanPoolRuntime{
+		Cooldowns: accountCooldowns, Quota: accountQuota, Affinity: accountAffinity,
+		Touch: deps.Repos.ProviderAccountRepo,
+	})
+	// Cooldowns that outlived a restart are replayed into the tracker. On a
+	// database that has not run migration 000123 there is no accounts table
+	// yet: nothing to replay, not an error.
+	if err := router.RearmAccountCooldowns(context.Background(), health, deps.Repos.ProviderAccountRepo); err != nil {
+		slog.Warn("plan pool: account cooldowns not replayed", "error", err)
+	}
+
 	return &Infrastructure{
-		Registry:     registry,
-		Health:       health,
-		Resolver:     resolver,
-		GatewaySvc:   gatewaySvc,
-		RetryBudget:  retryBudget,
-		RegistrySync: registrySync,
-		Classifier:   classifier,
+		Registry:         registry,
+		Health:           health,
+		Resolver:         resolver,
+		GatewaySvc:       gatewaySvc,
+		RetryBudget:      retryBudget,
+		RegistrySync:     registrySync,
+		Classifier:       classifier,
+		AccountQuota:     accountQuota,
+		AccountAffinity:  accountAffinity,
+		AccountCooldowns: accountCooldowns,
 	}
 }

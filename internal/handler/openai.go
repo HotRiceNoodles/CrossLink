@@ -91,9 +91,11 @@ func (h *OpenAIHandler) logFailure(c *gin.Context, reqModel string, statusCode i
 			teamID = *key.TeamID
 		}
 	}
-	var providerID int64
+	var providerID, accountID int64
+	var affinityHit bool
 	if route := service.LastAttemptRoute(result, routes); route != nil {
 		providerID = route.ProviderRow.ID
+		accountID, affinityHit = route.AccountID, route.AffinityHit
 	}
 	// Error observability L1/L1.5: sanitized upstream message, status/type/
 	// code/param and the failure stage. L2: per-provider attempt timeline.
@@ -105,11 +107,14 @@ func (h *OpenAIHandler) logFailure(c *gin.Context, reqModel string, statusCode i
 		RouteType:          "openai",
 		ModelRequested:     reqModel,
 		ProviderID:         providerID,
+		ProviderAccountID:  accountID,
+		PlanOverflow:       result.PlanOverflow,
+		AffinityHit:        affinityHit,
 		APIKeyID:           keyID,
 		TeamID:             teamID,
 		OrgID:              orgID,
 		StatusCode:         statusCode,
-		ErrorType:          "provider_error",
+		ErrorType:          failureErrorType(result.FinalError),
 		ErrorMessage:       det.Message,
 		UpstreamStatus:     det.UpstreamStatus,
 		UpstreamErrorCode:  det.Code,
@@ -207,6 +212,10 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 		c.Header("x-crosslink-capability", m.Name)
 	}
 
+	// KV-cache affinity (plan pools): the key must be in the request context
+	// before the first Resolve, which is what prefers the bound account.
+	withAffinityKey(c, affinityKeyOpenAI(c, &req))
+
 	routes, err := h.resolver.Resolve(c.Request.Context(), req.Model, orgID)
 	if err != nil {
 		logRequestStageError(h.usageSvc, c, "openai", req.Model, resolveErrorStatus(err), "resolve_error", "resolve", err.Error())
@@ -229,6 +238,8 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 	// the expanded fallback chain (cheapest-primary failover to a pricier
 	// fallback must not spend past the reservation). Aborts with
 	// budget_exceeded before any upstream call if a level would be exceeded.
+	// A chain that starts in a plan pool defers its reservation to the
+	// overflow gate instead (reserveBudgetPlanAware).
 	// Reverse mapping (2026-11-26): effort-carrying envelopes (openai-native
 	// reasoning_effort/response_format envelope-ized at admission) gate the
 	// same way — expand → filter → reserve AND execute the filtered set; an
@@ -260,7 +271,7 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 			}
 			expanded = filtered
 		}
-		if !reserveBudgetCeilingExpanded(c, h.budgetSvc, estimateOpenAIInputTokens(&req), maxOut, expanded) {
+		if !reserveBudgetPlanAware(c, h.budgetSvc, estimateOpenAIInputTokens(&req), maxOut, expanded) {
 			return
 		}
 		execRoutes = expanded
@@ -453,7 +464,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		statusCode := mapProviderErrorStatus(result.FinalError)
 		h.logFailure(c, req.Model, statusCode, start, routes, result, totalRetries, sessionID)
 		providerRetryAfterHeader(c, result.FinalError)
-		c.JSON(statusCode, gin.H{"error": map[string]string{"message": safeProviderError(result.FinalError)}})
+		c.JSON(statusCode, openAIErrorBody(result.FinalError))
 		return
 	}
 
@@ -651,21 +662,25 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 	pn := route.Provider.Name()
 	c.Set("provider", pn)
 	c.Set("usage_logged", true)
+	settlePlanAccount(c, route, inputTokens+outputTokens)
 	entry := &service.UsageEntry{
-		GinRequestID:   c.GetString("request_id"),
-		RouteType:      "openai",
-		ModelRequested: req.Model,
-		ModelUsed:      route.ProviderModel,
-		ProviderID:     route.ProviderRow.ID,
-		APIKeyID:       apiKeyID,
-		TeamID:         teamID,
-		OrgID:          orgID,
-		InputTokens:    inputTokens,
-		OutputTokens:   outputTokens,
-		InputPrice:     route.InputPrice,
-		OutputPrice:    route.OutputPrice,
-		StatusCode:     http.StatusOK,
-		LatencyMs:      latency,
+		GinRequestID:      c.GetString("request_id"),
+		RouteType:         "openai",
+		ModelRequested:    req.Model,
+		ModelUsed:         route.ProviderModel,
+		ProviderID:        route.ProviderRow.ID,
+		ProviderAccountID: route.AccountID,
+		PlanOverflow:      result.PlanOverflow,
+		AffinityHit:       route.AffinityHit,
+		APIKeyID:          apiKeyID,
+		TeamID:            teamID,
+		OrgID:             orgID,
+		InputTokens:       inputTokens,
+		OutputTokens:      outputTokens,
+		InputPrice:        route.InputPrice,
+		OutputPrice:       route.OutputPrice,
+		StatusCode:        http.StatusOK,
+		LatencyMs:         latency,
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:              attemptsJSON(result.Attempts),
 		FallbackCount:         result.FallbackCount,
@@ -834,7 +849,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		statusCode := mapProviderErrorStatus(result.FinalError)
 		h.logFailure(c, req.Model, statusCode, start, routes, result, totalRetries, sessionID)
 		providerRetryAfterHeader(c, result.FinalError)
-		c.JSON(statusCode, gin.H{"error": map[string]string{"message": safeProviderError(result.FinalError)}})
+		c.JSON(statusCode, openAIErrorBody(result.FinalError))
 		return
 	}
 
@@ -1094,22 +1109,26 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	pn := route.Provider.Name()
 	c.Set("provider", pn)
 	c.Set("usage_logged", true)
+	settlePlanAccount(c, route, inputTokens+outputTokens)
 	entry := &service.UsageEntry{
-		GinRequestID:   c.GetString("request_id"),
-		RouteType:      "openai",
-		ModelRequested: req.Model,
-		ModelUsed:      route.ProviderModel,
-		ProviderID:     route.ProviderRow.ID,
-		APIKeyID:       apiKeyID,
-		TeamID:         teamID,
-		OrgID:          orgID,
-		InputTokens:    inputTokens,
-		OutputTokens:   outputTokens,
-		InputPrice:     route.InputPrice,
-		OutputPrice:    route.OutputPrice,
-		StatusCode:     http.StatusOK,
-		LatencyMs:      latency,
-		FirstTokenMs:   firstTokenMsValue(start, firstTokenAt),
+		GinRequestID:      c.GetString("request_id"),
+		RouteType:         "openai",
+		ModelRequested:    req.Model,
+		ModelUsed:         route.ProviderModel,
+		ProviderID:        route.ProviderRow.ID,
+		ProviderAccountID: route.AccountID,
+		PlanOverflow:      result.PlanOverflow,
+		AffinityHit:       route.AffinityHit,
+		APIKeyID:          apiKeyID,
+		TeamID:            teamID,
+		OrgID:             orgID,
+		InputTokens:       inputTokens,
+		OutputTokens:      outputTokens,
+		InputPrice:        route.InputPrice,
+		OutputPrice:       route.OutputPrice,
+		StatusCode:        http.StatusOK,
+		LatencyMs:         latency,
+		FirstTokenMs:      firstTokenMsValue(start, firstTokenAt),
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:              attemptsJSON(result.Attempts),
 		FallbackCount:         result.FallbackCount,

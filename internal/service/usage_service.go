@@ -103,17 +103,24 @@ type UsageEntry struct {
 	ModelRequested string
 	ModelUsed      string
 	ProviderID     int64
-	APIKeyID       int64
-	TeamID         int64
-	OrgID          int64
-	InputTokens    int
-	OutputTokens   int
-	InputPrice     float64
-	OutputPrice    float64
-	LatencyMs      int64
-	FirstTokenMs   int64
-	StatusCode     int
-	ErrorType      string
+	// ProviderAccountID is the plan-pool account that served the request
+	// (0 = non-pool route). Serialized into the disk spool with the entry, so
+	// the field is additive: pre-existing spool lines decode it as zero.
+	ProviderAccountID int64
+	// PlanOverflow / AffinityHit: see model.UsageLog.
+	PlanOverflow bool
+	AffinityHit  bool
+	APIKeyID     int64
+	TeamID       int64
+	OrgID        int64
+	InputTokens  int
+	OutputTokens int
+	InputPrice   float64
+	OutputPrice  float64
+	LatencyMs    int64
+	FirstTokenMs int64
+	StatusCode   int
+	ErrorType    string
 	// Error observability L1: sanitized error text + upstream status/code.
 	// UpstreamStatus 0 = gateway-side rejection, not an upstream response.
 	ErrorMessage      string
@@ -226,6 +233,8 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		ServiceTier:           entry.ServiceTier,
 		ToolsUsed:             entry.ToolsUsed,
 		SessionID:             entry.SessionID,
+		PlanOverflow:          entry.PlanOverflow,
+		AffinityHit:           entry.AffinityHit,
 	}
 	if entry.FirstTokenMs > 0 {
 		ms := int(entry.FirstTokenMs)
@@ -233,6 +242,10 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	}
 	if entry.ProviderID > 0 {
 		log.ProviderID = &entry.ProviderID
+	}
+	if entry.ProviderAccountID > 0 {
+		id := entry.ProviderAccountID
+		log.ProviderAccountID = &id
 	}
 	if entry.APIKeyID > 0 {
 		log.APIKeyID = &entry.APIKeyID

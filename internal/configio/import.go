@@ -20,6 +20,8 @@ type ApplyReport struct {
 		Providers  int
 		Models     int
 		ErrorRules int
+		// Accounts counts imported plan-pool accounts.
+		Accounts int
 	}
 	Skipped []SkippedEntry
 	Errors  []string
@@ -27,7 +29,7 @@ type ApplyReport struct {
 }
 
 type SkippedEntry struct {
-	Type   string // "provider" | "model" | "error_rule"
+	Type   string // "provider" | "model" | "error_rule" | "provider_account"
 	Name   string
 	Reason string
 }
@@ -55,6 +57,12 @@ func ApplyBundle(db *gorm.DB, encStore *secret.EncryptedDBStore, bundle *ExportB
 		if result.Error == nil {
 			providerIDByName[pe.Name] = existing.ID
 			report.Skipped = append(report.Skipped, SkippedEntry{Type: "provider", Name: pe.Name, Reason: "name exists"})
+			// The existing provider is kept as-is, so its pool is too.
+			for _, ae := range pe.Accounts {
+				report.Skipped = append(report.Skipped, SkippedEntry{
+					Type: "provider_account", Name: pe.Name + "/" + ae.Name, Reason: "provider exists",
+				})
+			}
 			continue
 		} else if !errors.Is(result.Error, gorm.ErrRecordNotFound) {
 			// Non-recoverable DB error — abort.
@@ -91,6 +99,16 @@ func ApplyBundle(db *gorm.DB, encStore *secret.EncryptedDBStore, bundle *ExportB
 			providerIDByName[pe.Name] = p.ID
 		}
 		report.Created.Providers++
+
+		// Plan-pool accounts ride with a NEWLY created provider only (an
+		// existing provider was skipped above together with its accounts).
+		created, duplicates, acctErrs := importProviderAccounts(db, encStore, p.ID, pe.Accounts, dryRun)
+		report.Created.Accounts += created
+		report.Errors = append(report.Errors, acctErrs...)
+		for i := 0; i < duplicates; i++ {
+			report.Skipped = append(report.Skipped, SkippedEntry{Type: "provider_account", Name: pe.Name, Reason: "duplicate api_key"})
+		}
+
 		if dryRun {
 			// Nothing was persisted, so the id stays 0 — but the name must be
 			// registered so the model pass counts its models as would-create

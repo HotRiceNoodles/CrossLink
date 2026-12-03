@@ -63,6 +63,17 @@ const (
 	ErrProviderHasModels  = "provider_has_models"
 	ErrProviderExists     = "provider_exists"
 
+	// Plan pools (Coding / Token Plan account pools). An unknown plan_preset
+	// is a provider-write validation error (invalid_request), not its own code.
+	ErrPlanModeDisabled         = "plan_mode_disabled"
+	ErrAccountNotFound          = "account_not_found"
+	ErrAccountNameExists        = "account_name_exists"
+	ErrAccountKeyDuplicate      = "account_key_duplicate"
+	ErrQuotaConfigInvalid       = "quota_config_invalid"
+	ErrUpstreamHeaderForbidden  = "upstream_header_forbidden"
+	ErrUpstreamHeaderInvalid    = "upstream_header_invalid"
+	ErrWildcardRequiresPlanPool = "wildcard_requires_plan_pool"
+
 	// Models
 	ErrPricesNegative         = "prices_negative"
 	ErrInvalidRoutingStrategy = "invalid_routing_strategy"

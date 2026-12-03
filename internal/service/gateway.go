@@ -74,6 +74,13 @@ type ChatResult struct {
 	// records) on SUCCESS too — the default-value strip happens on clean
 	// requests, so the usage row needs the timeline beyond the error path.
 	Attempts []FallbackAttempt
+	// Plan-pool attribution of the serving route (docs/design/
+	// coding-token-plan-pool.md §8.5): the account that served the request (0
+	// = the provider's own key), whether the request left an exhausted pool
+	// for pay-as-you-go, and whether KV-cache affinity picked the account.
+	ProviderAccountID int64
+	PlanOverflow      bool
+	AffinityHit       bool
 }
 
 func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest, sessionID string, orgID int64) (*ChatResult, error) {
@@ -176,7 +183,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 	if result.FinalError != nil {
 		route := LastAttemptRoute(result, routes)
 		if route != nil {
-			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts}
+			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts, PlanOverflow: result.PlanOverflow}
 		}
 		return nil, fmt.Errorf("all providers failed for model %s: %w", req.Model, result.FinalError)
 	}
@@ -196,6 +203,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 	providerName := route.Provider.Name()
 	inputTokens := openaiResp.Usage.PromptTokens
 	outputTokens := openaiResp.Usage.CompletionTokens
+	SettlePlanAccount(ctx, route, inputTokens+outputTokens)
 	slog.Info("request completed",
 		"model", req.Model,
 		"provider", providerName,
@@ -226,6 +234,9 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		CacheCreationTokens:   openaiResp.Usage.CacheCreationTokens,
 		CacheCreation1hTokens: cacheCreation1hTokens(openaiResp.Usage.AnthropicCacheCreation),
 		CachePricing:          CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
+		ProviderAccountID:     route.AccountID,
+		PlanOverflow:          result.PlanOverflow,
+		AffinityHit:           route.AffinityHit,
 	}, nil
 }
 
@@ -348,7 +359,7 @@ func (s *GatewayService) StreamChatWithConnect(ctx context.Context, req *domain.
 	if result.FinalError != nil {
 		route := LastAttemptRoute(result, routes)
 		if route != nil {
-			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts}
+			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts, PlanOverflow: result.PlanOverflow}
 		}
 		return nil, fmt.Errorf("all providers failed for model %s: %w", req.Model, result.FinalError)
 	}
@@ -410,6 +421,7 @@ loop:
 	if s.latencySvc != nil {
 		s.latencySvc.RecordLatency(ctx, providerName, latency)
 	}
+	SettlePlanAccount(ctx, route, st.InputTokens()+st.OutputTokens())
 	return &StreamResult{
 		InputTokens:           st.InputTokens(),
 		OutputTokens:          st.OutputTokens(),
@@ -428,6 +440,9 @@ loop:
 		CacheCreationTokens:   st.CacheCreationTokens(),
 		CacheCreation1hTokens: st.CacheCreation1hTokens(),
 		CachePricing:          CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
+		ProviderAccountID:     route.AccountID,
+		PlanOverflow:          result.PlanOverflow,
+		AffinityHit:           route.AffinityHit,
 	}, nil
 }
 
@@ -475,6 +490,10 @@ type StreamResult struct {
 	// records) on SUCCESS too — the default-value strip happens on clean
 	// requests, so the usage row needs the timeline beyond the error path.
 	Attempts []FallbackAttempt
+	// Plan-pool attribution of the serving route; see ChatResult.
+	ProviderAccountID int64
+	PlanOverflow      bool
+	AffinityHit       bool
 }
 
 // cacheCreation1hTokens reads the 1-hour share of an Anthropic TTL split.
@@ -494,6 +513,9 @@ type RouteError struct {
 	// Attempts is the per-provider attempt timeline from the fallback engine,
 	// persisted in the usage log (error observability L2).
 	Attempts []FallbackAttempt
+	// PlanOverflow: the request started in a plan pool and had been let into
+	// pay-as-you-go territory before it failed.
+	PlanOverflow bool
 }
 
 func (e *RouteError) Error() string {

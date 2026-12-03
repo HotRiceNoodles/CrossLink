@@ -35,6 +35,17 @@ func BuildBundle(db *gorm.DB, encStore *secret.EncryptedDBStore) (*ExportBundle,
 		modelsByProvider[allModels[i].ProviderID] = append(modelsByProvider[allModels[i].ProviderID], allModels[i])
 	}
 
+	// Plan-pool accounts, grouped the same way. A soft-deleted account is not
+	// part of the configuration.
+	var allAccounts []model.ProviderAccount
+	if err := db.Find(&allAccounts).Error; err != nil {
+		return nil, nil, fmt.Errorf("load provider_accounts: %w", err)
+	}
+	accountsByProvider := make(map[int64][]model.ProviderAccount)
+	for i := range allAccounts {
+		accountsByProvider[allAccounts[i].ProviderID] = append(accountsByProvider[allAccounts[i].ProviderID], allAccounts[i])
+	}
+
 	var warns []error
 	for i := range providers {
 		p := &providers[i]
@@ -57,6 +68,28 @@ func BuildBundle(db *gorm.DB, encStore *secret.EncryptedDBStore) (*ExportBundle,
 			continue
 		}
 		pe.ExtraConfig = extra
+
+		// An account whose key cannot be recovered is skipped on its own: the
+		// rest of the provider (and its other accounts) still exports.
+		for _, a := range accountsByProvider[p.ID] {
+			ae := ProviderAccountExport{
+				Name:         a.Name,
+				Weight:       a.Weight,
+				Priority:     a.Priority,
+				Status:       &a.Status,
+				PlanTier:     a.PlanTier,
+				ExtraHeaders: headersMap(a.ExtraHeaders),
+			}
+			key, err := resolveForExport(encStore, a.APIKey)
+			if err != nil {
+				warns = append(warns, fmt.Errorf("provider %q account %q: %w", p.Name, a.Name, err))
+				continue
+			}
+			ae.APIKey = key
+			ae.QuotaConfig = objectMap(a.QuotaConfig)
+			pe.Accounts = append(pe.Accounts, ae)
+		}
+
 		bundle.Providers = append(bundle.Providers, pe)
 
 		for _, m := range modelsByProvider[p.ID] {

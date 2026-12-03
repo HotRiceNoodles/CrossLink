@@ -117,13 +117,14 @@ func applyOrgScope(query *gorm.DB, c *gin.Context) *gorm.DB {
 // each); full rows are served by Get. context_snapshot stays: it is a small
 // fixed-shape analysis blob consumed by the list's expand row.
 var usageListColumns = []string{
-	"id", "request_id", "api_key_id", "provider_id", "route_type",
+	"id", "request_id", "api_key_id", "provider_id", "provider_account_id", "route_type",
 	"model_requested", "model_used",
 	"input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_creation_tokens", "cache_creation_1h_tokens",
 	"cost", "billable_cost", "currency", "cache_discount",
 	"latency_ms", "first_token_ms", "status_code", "error_type",
 	"team_id", "org_id", "session_id", "template_id",
 	"fallback_count", "retry_count", "guardrail_triggered", "guardrail_rule",
+	"plan_overflow", "affinity_hit",
 	"cache_hit", "agent_type", "security_events",
 	"image_count", "image_size", "image_quality",
 	"system_tokens", "history_tokens", "question_tokens", "tool_tokens", "tool_output_tokens",
@@ -153,7 +154,53 @@ func (h *UsageHandler) Get(c *gin.Context) {
 	if !IsAdmin(c) {
 		maskUpstreamCost(&log)
 	}
-	c.JSON(http.StatusOK, gin.H{"data": log})
+	names := h.accountNames(c, []model.UsageLog{log})
+	c.JSON(http.StatusOK, gin.H{"data": usageListRow{UsageLog: log, ProviderAccountName: names[usageAccountIDOf(&log)]}})
+}
+
+// usageListRow is a usage row with the name of the plan-pool account that
+// served it resolved (the row stores only the id). Embedding keeps every
+// UsageLog column at the top level, where the existing consumers read it.
+type usageListRow struct {
+	model.UsageLog
+	ProviderAccountName string `json:"provider_account_name,omitempty"`
+}
+
+func usageAccountIDOf(log *model.UsageLog) int64 {
+	if log == nil || log.ProviderAccountID == nil {
+		return 0
+	}
+	return *log.ProviderAccountID
+}
+
+// accountNames resolves the pool accounts referenced by rows to their names.
+// Best-effort: provider_accounts exists only once migration 000123 has run,
+// and a name is display sugar — its absence never fails the request.
+func (h *UsageHandler) accountNames(c *gin.Context, logs []model.UsageLog) map[int64]string {
+	ids := make([]int64, 0, len(logs))
+	seen := map[int64]bool{}
+	for i := range logs {
+		if id := usageAccountIDOf(&logs[i]); id > 0 && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var rows []struct {
+		ID   int64
+		Name string
+	}
+	if err := h.db.WithContext(c.Request.Context()).Table("provider_accounts").
+		Select("id, name").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return nil
+	}
+	out := make(map[int64]string, len(rows))
+	for _, r := range rows {
+		out[r.ID] = r.Name
+	}
+	return out
 }
 
 // maskUpstreamCost hides platform upstream procurement cost from non-admin
@@ -199,13 +246,19 @@ func (h *UsageHandler) List(c *gin.Context) {
 		internalErr(c, err, "list usage failed")
 		return
 	}
-	if !IsAdmin(c) {
+	var rows []usageListRow
+	if logs != nil {
+		names := h.accountNames(c, logs)
+		rows = make([]usageListRow, len(logs))
 		for i := range logs {
-			maskUpstreamCost(&logs[i])
+			if !IsAdmin(c) {
+				maskUpstreamCost(&logs[i])
+			}
+			rows[i] = usageListRow{UsageLog: logs[i], ProviderAccountName: names[usageAccountIDOf(&logs[i])]}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"data": logs,
+		"data": rows,
 		"pagination": gin.H{
 			"total":     total,
 			"page":      page,
@@ -594,8 +647,12 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 	}
 	var results []ModelDist
 
+	// A request rejected before a model was known is a failure of the call,
+	// not of a model: its row stays in the totals and in the log, and out of
+	// this ranking even when such rows outnumber every real model.
 	if err := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
 		Model(&model.UsageLog{}), c), c), c).
+		Where("model_requested <> ?", service.UsageNoModel).
 		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM("+usageBillableSQL+"), 0) as billable_cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, "+
 			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount").
 		Where("created_at >= ?", time.Now().AddDate(0, 0, -days)).
