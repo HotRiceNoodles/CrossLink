@@ -11,6 +11,7 @@ type Repos struct {
 	APIKeyRepo            *APIKeyRepo
 	APIKeyHashRepo        *APIKeyHashRepo
 	ProviderRepo          *ProviderRepo
+	ProviderAccountRepo   *ProviderAccountRepo
 	UsageLogRepo          *UsageLogRepo
 	UserRepo              *UserRepo
 	TeamRepo              *TeamRepo
@@ -31,6 +32,7 @@ func ProvideRepos(db *gorm.DB) *Repos {
 		APIKeyRepo:            NewAPIKeyRepo(db),
 		APIKeyHashRepo:        NewAPIKeyHashRepo(db),
 		ProviderRepo:          NewProviderRepo(db),
+		ProviderAccountRepo:   NewProviderAccountRepo(db),
 		UsageLogRepo:          NewUsageLogRepo(db),
 		UserRepo:              NewUserRepo(db),
 		TeamRepo:              NewTeamRepo(db),

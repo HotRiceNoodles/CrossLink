@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
@@ -231,9 +232,10 @@ func RequireModel() gin.HandlerFunc {
 			return
 		}
 
+		// Entries may be patterns ("glm-*", "*") as well as exact names.
 		allowed := false
 		for _, m := range models {
-			if m == body.Model {
+			if router.MatchModelPattern(m, body.Model) {
 				allowed = true
 				break
 			}

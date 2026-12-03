@@ -84,6 +84,9 @@ type RouteCandidate struct {
 	// M3.2/P3 model-level extension controls (see RouteResult).
 	RequestOverrides  map[string]any
 	AllowedExtensions []string
+	// PlanConfig is the provider's plan-pool section, parsed once per resolve
+	// (see RouteResult).
+	PlanConfig *provider.PlanConfig
 }
 
 type RoutingStrategy interface {
@@ -119,6 +122,7 @@ func candidateToRouteResult(c RouteCandidate) *RouteResult {
 		Modality:          c.Modality,
 		RequestOverrides:  c.RequestOverrides,
 		AllowedExtensions: c.AllowedExtensions,
+		PlanConfig:        c.PlanConfig,
 	}
 }
 
@@ -141,6 +145,10 @@ var DialectExtensionFields = map[string]bool{
 	// output_config.effort, forwarded on opted-in routes — natively on
 	// anthropic upstreams, translated to reasoning_effort on openai upstreams.
 	"output_config": true,
+	// OpenAI's cache-routing hint (plan-pool KV-cache affinity,
+	// docs/design/coding-token-plan-pool.md §7.1): forwarded to
+	// openai-protocol upstreams on opted-in routes only.
+	"prompt_cache_key": true,
 }
 
 // ValidateModelExtensionConfig validates the request_overrides,

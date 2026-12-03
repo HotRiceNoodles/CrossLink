@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,7 +89,29 @@ type Resolver struct {
 	// unconditional cache.Store used to lose).
 	invalidationMu sync.Mutex
 	epoch          atomic.Uint64
+	// Plan pool and wildcard passthrough (design §6, §7.3), wired through
+	// SetAccountPool. accountCache: provider id -> *accountPool; wildcardCache:
+	// org id -> *wildcardEntry. Both are cleared by invalidateWhere and
+	// published under the same epoch barrier as the mapping cache.
+	accountCache    sync.Map
+	wildcardCache   sync.Map
+	poolFlights     flightGroup[*accountPool]
+	accounts        AccountPoolSource
+	quota           *AccountQuotaTracker
+	cooldowns       AccountCooldownReader
+	affinity        *AccountAffinity
+	wildcardFlights flightGroup[[]wildcardRule]
+	// exactMiss is a BOUNDED negative cache of (model, org) pairs that have no
+	// exact mapping. A model served only by a wildcard rule can never be
+	// cached under its own name (the names are the clients' to invent — an
+	// unbounded cache would be an OOM vector), so without this every one of
+	// its requests would re-query the mapping table.
+	exactMiss   map[string]time.Time // cacheKey -> suppressed-until
+	exactMissMu sync.Mutex
 }
+
+// exactMissCap bounds the negative cache, like degradedCacheCap.
+var exactMissCap = 8192
 
 // resolveDegradedTTL bounds how long a resolve-degradation negative-cache
 // entry suppresses DB lookups. Short on purpose: after the DB recovers,
@@ -190,6 +213,47 @@ type RouteResult struct {
 	// AllowedExtensions: dialect params this route opts in to forwarding.
 	RequestOverrides  map[string]any
 	AllowedExtensions []string
+	// PlanConfig is the provider's plan-pool section (extra_config), parsed
+	// when the mapping was resolved. nil on a route built elsewhere: no pool.
+	PlanConfig *provider.PlanConfig
+	// Plan-pool expansion (design §7.3); non-zero only on account routes.
+	AccountID   int64 // 0 = not an account route
+	AccountName string
+	IsPlanPool  bool
+	// AffinityHit: this route is the account the session is bound to.
+	AffinityHit bool
+	// AccountState is the account's standing when the pool was expanded;
+	// HardLimited and CooledDown routes are skipped without an attempt.
+	AccountState AccountAvailability
+	// AccountQuota is the account's local quota config: its defaults steer a
+	// cooldown when the upstream's limit error carries no reset hint.
+	AccountQuota model.AccountQuotaConfig
+	// AccountUsage is the account's tracked usage when the pool was expanded.
+	// A quota error that does not name its window is attributed to the window
+	// this snapshot shows as the closest to its limit.
+	AccountUsage    AccountUsage
+	PoolMaxSwitches int
+	// UpstreamHeaders is the merged provider + account header policy.
+	UpstreamHeaders *provider.UpstreamHeaderPolicy
+}
+
+// HealthKey is the circuit name the route's attempts are recorded under: the
+// account's synthesized key on an account route, the provider name otherwise.
+func (r *RouteResult) HealthKey() string {
+	if r.AccountID > 0 {
+		return provider.AccountHealthKey(r.Provider.Name(), r.AccountID)
+	}
+	return r.Provider.Name()
+}
+
+// ApplyUpstreamHeaders attaches the route's header policy to ctx for one
+// upstream call. The outermost transport (headerOverrideTransport) applies
+// it; a route without a policy returns ctx unchanged.
+func (r *RouteResult) ApplyUpstreamHeaders(ctx context.Context) context.Context {
+	if r.UpstreamHeaders == nil {
+		return ctx
+	}
+	return provider.ContextWithUpstreamHeaders(ctx, r.UpstreamHeaders)
 }
 
 func NewResolver(
@@ -213,6 +277,7 @@ func NewResolver(
 		activeTracker:  activeTracker,
 		secretResolver: secretResolver,
 		degraded:       make(map[string]time.Time),
+		exactMiss:      make(map[string]time.Time),
 		probes:         make(map[string]*resolveProbe),
 	}
 	r.resolveTimeout.Store(int64(2 * time.Second))
@@ -298,14 +363,22 @@ func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) (
 			r.invalidationMu.Lock()
 			cur := r.epoch.Load()
 			if cur == e {
-				r.cache.Store(cacheKey, &cacheEntry{
-					candidates:   plan.candidates,
-					strategyName: plan.strategyName,
-					expire:       time.Now().Add(r.ttl),
-				})
+				// A wildcard-only plan is never cached under the model name:
+				// the names are the clients' to invent (see exactMiss).
+				if !plan.wildcardOnly {
+					r.cache.Store(cacheKey, &cacheEntry{
+						candidates:   plan.candidates,
+						strategyName: plan.strategyName,
+						expire:       time.Now().Add(r.ttl),
+					})
+				}
 				r.invalidationMu.Unlock()
 				r.clearDegraded(cacheKey)
-				return plan.selectRoutes(pctx, r), nil
+				routes, xerr := r.expandAccountPool(pctx, plan.selectRoutes(pctx, r))
+				if xerr != nil {
+					return nil, xerr
+				}
+				return routes, nil
 			}
 			r.invalidationMu.Unlock()
 			if attempt >= 1 {
@@ -379,7 +452,8 @@ func (r *Resolver) serveFromCache(ctx context.Context, cacheKey, modelName strin
 		// least one candidate); an empty entry must never answer as a hit.
 		return nil, nil, false
 	}
-	return r.applyStrategy(ctx, r.prepareCandidates(ctx, candidates), entry.strategyName), nil, true
+	routes, err := r.expandAccountPool(ctx, r.applyStrategy(ctx, r.prepareCandidates(ctx, candidates), entry.strategyName))
+	return routes, err, true
 }
 
 // probeResolve runs fn for cacheKey at most once among concurrent callers.
@@ -513,7 +587,7 @@ func (r *Resolver) resolveUncached(ctx context.Context, modelName string, orgID 
 	if err != nil {
 		return nil, err
 	}
-	return plan.selectRoutes(ctx, r), nil
+	return r.expandAccountPool(ctx, plan.selectRoutes(ctx, r))
 }
 
 // routePlan is one resolved mapping set: the route candidates (secrets
@@ -522,6 +596,10 @@ func (r *Resolver) resolveUncached(ctx context.Context, modelName string, orgID 
 type routePlan struct {
 	candidates   []RouteCandidate
 	strategyName StrategyName
+	// wildcardOnly: the model has no exact mapping and was served by a
+	// wildcard rule alone. Such a plan must never be cached under the model
+	// name (see Resolver.exactMiss).
+	wildcardOnly bool
 }
 
 func (p *routePlan) selectRoutes(ctx context.Context, r *Resolver) []*RouteResult {
@@ -539,9 +617,10 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 	if lt <= 0 {
 		lt = int64(2 * time.Second)
 	}
-	lctx, cancel := context.WithTimeout(ctx, time.Duration(lt))
-	models, err := r.repo.FindByModelName(lctx, modelName, orgID)
-	cancel()
+	cacheKey := fmt.Sprintf("%s:%d", modelName, orgID)
+	e := r.epoch.Load()
+
+	models, knownMiss, err := r.exactModels(ctx, modelName, orgID, cacheKey, time.Duration(lt))
 	if err != nil {
 		// A cancelled caller says NOTHING about DB health — return the raw
 		// cancellation so callers neither negative-cache nor report this as
@@ -553,6 +632,33 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 		}
 		return nil, fmt.Errorf("%w: query model mappings for model %s (bounded %s): %v", ErrResolveDegraded, modelName, time.Duration(lt), err)
 	}
+	exact := len(models) > 0
+	if !knownMiss {
+		if exact {
+			r.forgetExactMiss(cacheKey)
+		} else {
+			// Only on the generation the query started on (M1): a miss read
+			// before an invalidation added the mapping must not suppress it.
+			r.invalidationMu.Lock()
+			if r.epoch.Load() == e {
+				r.rememberExactMiss(cacheKey)
+			}
+			r.invalidationMu.Unlock()
+		}
+	}
+	// Wildcard rules back the exact mappings up (design §6.1): a model with
+	// no mapping of its own is served by them alone, a model with mappings
+	// gets them as fallbacks. The rules are cached per org, so after the
+	// first load this is an in-memory match.
+	fromWildcard := map[int64]bool{}
+	rules, werr := r.wildcardRules(ctx, orgID, e)
+	if werr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: query wildcard mappings for model %s (bounded %s): %v", ErrResolveDegraded, modelName, time.Duration(lt), werr)
+	}
+	models = mergeWildcard(models, wildcardTargets(rules, modelName), fromWildcard)
 	if len(models) == 0 {
 		return nil, fmt.Errorf("no provider found for model: %s", modelName)
 	}
@@ -625,18 +731,30 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 			continue
 		}
 		ec := parseExtraConfig(json.RawMessage(m.ExtraConfig))
+		// A wildcard row forwards the requested name upstream unless it names
+		// a concrete target; it is a fallback behind any exact mapping.
+		target, weight, clientModel := m.ProviderModel, m.Weight, m.ModelName
+		if fromWildcard[m.ID] {
+			clientModel = modelName
+			if target == "" || IsWildcardModelName(target) {
+				target = modelName
+			}
+			if exact {
+				weight = 0
+			}
+		}
 		routeCandidates = append(routeCandidates, RouteCandidate{
 			Provider:       p,
-			ProviderModel:  m.ProviderModel,
+			ProviderModel:  target,
 			ProviderRow:    &m.Provider,
 			InputPrice:     m.InputPrice,
 			OutputPrice:    m.OutputPrice,
-			Weight:         m.Weight,
+			Weight:         weight,
 			Priority:       m.Priority,
 			MaxContext:     m.MaxContext,
 			Modality:       m.Modality,
 			ModelID:        m.ID,
-			ModelName:      m.ModelName,
+			ModelName:      clientModel,
 			AvgLatencyMs:   meta[i].latency,
 			ActiveRequests: meta[i].active,
 			CanaryPercent:  ec.CanaryPercent,
@@ -652,6 +770,7 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 
 			RequestOverrides:  ec.RequestOverrides,
 			AllowedExtensions: ec.AllowedExtensions,
+			PlanConfig:        provider.ParsePlanConfig(m.Provider.ExtraConfig),
 		})
 	}
 
@@ -677,7 +796,20 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 		}
 	}
 
-	return &routePlan{candidates: routeCandidates, strategyName: strategyName}, nil
+	return &routePlan{candidates: routeCandidates, strategyName: strategyName, wildcardOnly: !exact}, nil
+}
+
+// exactModels loads the model's exact mappings over the DB, or — when a
+// recent lookup found none — reports the negative cache's verdict without
+// touching the DB (knownMiss = true).
+func (r *Resolver) exactModels(ctx context.Context, modelName string, orgID int64, cacheKey string, timeout time.Duration) (models []model.ProviderModel, knownMiss bool, err error) {
+	if r.exactMissFresh(cacheKey) {
+		return nil, true, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, timeout)
+	models, err = r.repo.FindByModelName(lctx, modelName, orgID)
+	cancel()
+	return models, false, err
 }
 
 // healthAllows is Resolve's health filter: a pure CircuitState read that only
@@ -740,7 +872,75 @@ func (r *Resolver) invalidateWhere(match func(string) bool) {
 		}
 		return true
 	})
+	// The auxiliary caches follow the same predicate under the same barrier:
+	// a full invalidation drops everything, a model-targeted one drops that
+	// model's negative entry (its mapping may have been created).
+	r.wildcardCache.Range(func(key, _ any) bool {
+		if id, ok := key.(int64); ok && match(wildcardCacheKey(id)) {
+			r.wildcardCache.Delete(key)
+		}
+		return true
+	})
+	r.accountCache.Range(func(key, _ any) bool {
+		if id, ok := key.(int64); ok && match(accountCacheKey(id)) {
+			r.accountCache.Delete(key)
+		}
+		return true
+	})
+	r.exactMissMu.Lock()
+	for k := range r.exactMiss {
+		if match(k) {
+			delete(r.exactMiss, k)
+		}
+	}
+	r.exactMissMu.Unlock()
 	r.invalidationMu.Unlock()
+}
+
+func wildcardCacheKey(orgID int64) string { return "wildcard:" + strconv.FormatInt(orgID, 10) }
+
+func accountCacheKey(providerID int64) string { return "accounts:" + strconv.FormatInt(providerID, 10) }
+
+// rememberExactMiss records that a (model, org) has no exact mapping, for one
+// resolver TTL. The map is bounded like the degradation cache: at the cap,
+// expired entries are swept first, then arbitrary ones.
+func (r *Resolver) rememberExactMiss(cacheKey string) {
+	r.exactMissMu.Lock()
+	defer r.exactMissMu.Unlock()
+	if len(r.exactMiss) >= exactMissCap {
+		now := time.Now()
+		for k, until := range r.exactMiss {
+			if now.After(until) {
+				delete(r.exactMiss, k)
+			}
+		}
+		for k := range r.exactMiss {
+			if len(r.exactMiss) < exactMissCap {
+				break
+			}
+			delete(r.exactMiss, k)
+		}
+	}
+	r.exactMiss[cacheKey] = time.Now().Add(r.ttl)
+}
+
+// exactMissFresh reports whether a recent lookup found no exact mapping for
+// the key. Expired entries are removed lazily on read.
+func (r *Resolver) exactMissFresh(cacheKey string) bool {
+	r.exactMissMu.Lock()
+	until, ok := r.exactMiss[cacheKey]
+	if ok && time.Now().After(until) {
+		delete(r.exactMiss, cacheKey)
+		ok = false
+	}
+	r.exactMissMu.Unlock()
+	return ok
+}
+
+func (r *Resolver) forgetExactMiss(cacheKey string) {
+	r.exactMissMu.Lock()
+	delete(r.exactMiss, cacheKey)
+	r.exactMissMu.Unlock()
 }
 
 // prepareCandidates readies cached candidates for one selection: it copies
