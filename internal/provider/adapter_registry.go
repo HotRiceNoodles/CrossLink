@@ -293,6 +293,12 @@ func ValidateCommonExtraConfig(adapterType string, extraConfig []byte) error {
 	if err := ValidateHTTPTimeout(extraConfig); err != nil {
 		return err
 	}
+	if err := ValidateUpstreamHeaderConfig(extraConfig); err != nil {
+		return err
+	}
+	if err := ValidatePlanConfig(extraConfig); err != nil {
+		return err
+	}
 	return ValidatePollConfig(extraConfig)
 }
 

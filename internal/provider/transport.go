@@ -194,10 +194,13 @@ func newDefaultTransport() *http.Transport {
 
 // ── Transport factory functions ──
 
-// newWrappedTransport wraps base with otelhttp then debugTransport.
+// newWrappedTransport wraps base with otelhttp then debugTransport, and puts
+// the upstream header/User-Agent override OUTERMOST: it must rewrite the
+// request before debugTransport captures it, or the debug view shows headers
+// that never reached the wire.
 func newWrappedTransport(base http.RoundTripper) http.RoundTripper {
 	wrapped := otelhttp.NewTransport(base)
-	return &debugTransport{base: wrapped}
+	return &headerOverrideTransport{base: &debugTransport{base: wrapped}}
 }
 
 func newDefaultClient(timeout time.Duration) *http.Client {

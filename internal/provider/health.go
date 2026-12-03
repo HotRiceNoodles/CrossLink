@@ -12,12 +12,21 @@ type circuitKind int8
 const (
 	kindTransient circuitKind = iota
 	kindPersistent
+	// kindQuotaWindow marks an account-pool usage-window circuit (5h / weekly /
+	// monthly plan quota exhausted). It behaves like persistent — a success
+	// never clears it before expiry — and is tagged so CircuitProber can skip
+	// it: a GET /models 200 says nothing about chat quota, so probing it would
+	// close the cooldown the upstream is still enforcing.
+	kindQuotaWindow
 )
 
 // String returns the kind name surfaced by the health snapshot API（管理端熔断视图）.
 func (k circuitKind) String() string {
-	if k == kindPersistent {
+	switch k {
+	case kindPersistent:
 		return "persistent"
+	case kindQuotaWindow:
+		return "quota_window"
 	}
 	return "transient"
 }
@@ -50,7 +59,7 @@ type ProviderHealthSnapshot struct {
 	Provider string
 	Model    string
 	State    string    // "closed" / "half_open" / "open"
-	Kind     string    // "persistent" / "transient"（打开该电路的失败类别）
+	Kind     string    // "persistent" / "transient" / "quota_window"（打开该电路的失败类别）
 	Until    time.Time // cooldown deadline; zero value = none
 	// OpenCount is how many times this circuit has opened in a row without an
 	// intervening recovery (escalating cooldown factor).
@@ -233,6 +242,7 @@ func (h *HealthTracker) RecordSuccess(name string) { h.RecordSuccessModel(name, 
 // it is transient or half-open. A non-expired persistent account circuit is NEVER
 // cleared by a success — this closes the race where a call that passed IsHealthy just
 // before another call set a persistent circuit would otherwise wipe that circuit (C1).
+// The same guard covers quota-window circuits (same definitive-verdict semantics).
 func (h *HealthTracker) RecordSuccessModel(name, model string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -240,8 +250,8 @@ func (h *HealthTracker) RecordSuccessModel(name, model string) {
 		delete(h.states, name+"|"+model)
 	}
 	if s := h.states[name]; s != nil {
-		if s.kind == kindPersistent && time.Now().Before(s.openUntil) {
-			return // persistent circuit still active — leave it
+		if s.kind != kindTransient && time.Now().Before(s.openUntil) {
+			return // persistent / quota-window circuit still active — leave it
 		}
 		delete(h.states, name)
 	}
@@ -261,6 +271,24 @@ func (h *HealthTracker) ForceClear(name, model string) {
 	if model != "" {
 		delete(h.states, name+"|"+model)
 	}
+}
+
+// ForceClearPrefix removes every circuit whose key starts with prefix and
+// returns how many. The admin "reset account cooldown" action uses it with an
+// account's health key: the account-wide circuit and each of its per-model
+// circuits go together — an account is back in rotation for all of its models
+// or for none.
+func (h *HealthTracker) ForceClearPrefix(prefix string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for k := range h.states {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.states, k)
+			n++
+		}
+	}
+	return n
 }
 
 // RecordFailure is a backward-compat shim equivalent to a transient failure with no
@@ -368,6 +396,48 @@ func (h *HealthTracker) RecordPersistentFailure(name, model, scope string, coold
 	s.openUntil = time.Now().Add(cooldown)
 	s.consecutiveFails = 0
 	s.probeInFlight = false
+}
+
+// recordScopedCooldown opens (or re-arms) exactly ONE circuit for cooldown,
+// bypassing the transient threshold: the upstream's verdict is definitive.
+// The key is name|model when scope is "model" and model is non-empty, else
+// name. Account-pool circuits use it with the synthesized health key
+// "<provider>#acc:<id>" (see AccountHealthKey): an exhausted usage window or
+// a dead credential opens the account key, a short rate-limit burst opens the
+// account|model key — sibling accounts and sibling models stay in service.
+// Recovery is the ordinary half-open path: after openUntil the first caller
+// probes, and its success clears the key. Callers outside this package go
+// through the two exported forms below, one per kind.
+func (h *HealthTracker) recordScopedCooldown(name, model, scope string, cooldown time.Duration, kind circuitKind) {
+	if cooldown <= 0 {
+		cooldown = h.persistentCooldown
+	}
+	k := h.key(name, model, scope)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.states[k]
+	if s == nil {
+		s = &circuitState{}
+		h.states[k] = s
+	}
+	s.kind = kind
+	s.openUntil = time.Now().Add(cooldown)
+	s.consecutiveFails = 0
+	s.probeInFlight = false
+}
+
+// RecordQuotaWindowCooldown opens (or re-arms) exactly one circuit for an
+// exhausted plan usage window and tags it quota_window: CircuitProber leaves
+// such a circuit alone — a healthy /models list says nothing about chat quota
+// — so only a real request after the deadline can close it.
+func (h *HealthTracker) RecordQuotaWindowCooldown(name, model, scope string, cooldown time.Duration) {
+	h.recordScopedCooldown(name, model, scope, cooldown, kindQuotaWindow)
+}
+
+// RecordBurstCooldown opens exactly one circuit for a short rate-limit burst,
+// as a transient circuit: an ordinary success clears it.
+func (h *HealthTracker) RecordBurstCooldown(name, model, scope string, cooldown time.Duration) {
+	h.recordScopedCooldown(name, model, scope, cooldown, kindTransient)
 }
 
 // ClearProbe releases the probe lease on both keys. Must be called unconditionally by

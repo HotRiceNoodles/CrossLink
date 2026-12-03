@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -104,10 +105,24 @@ const probeConcurrency = 8
 // ProbeOnce runs a single probe pass — exported for tests and manual triggers.
 func (p *CircuitProber) ProbeOnce(ctx context.Context) { p.probeAll(ctx) }
 
+// probeable reports whether the prober may probe a circuit. Plan-pool account
+// circuits ("<provider>#acc:<id>", see provider.AccountHealthKey) and
+// quota-window circuits are never probed: a healthy /models list or a 1-token
+// chat says nothing about a usage window the upstream is still enforcing, and
+// a probe that "succeeded" would put an exhausted account back in rotation.
+// They recover through the ordinary half-open path, on real traffic after the
+// deadline (docs/design/coding-token-plan-pool.md §8.3).
+func probeable(s provider.ProviderHealthSnapshot) bool {
+	if s.State != provider.CircuitOpen.String() {
+		return false
+	}
+	return s.Kind != "quota_window" && !strings.Contains(s.Provider, provider.AccountHealthKeySep)
+}
+
 func (p *CircuitProber) probeAll(ctx context.Context) {
 	open := 0
 	for _, s := range p.health.Snapshot() {
-		if s.State != provider.CircuitOpen.String() {
+		if !probeable(s) {
 			continue
 		}
 		open++
@@ -118,7 +133,7 @@ func (p *CircuitProber) probeAll(ctx context.Context) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, probeConcurrency)
 	for _, s := range p.health.Snapshot() {
-		if s.State != provider.CircuitOpen.String() {
+		if !probeable(s) {
 			continue
 		}
 		wg.Add(1)

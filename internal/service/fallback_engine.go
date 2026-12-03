@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,14 @@ type FallbackAttempt struct {
 	// in the usage log's attempts timeline; a strip on an otherwise clean
 	// single attempt keeps the timeline from being suppressed.
 	ParamStrips []upstream.ParamStrip
+	// Plan-pool attribution (docs/design/coding-token-plan-pool.md §8.4):
+	// which upstream account was tried, which plan failure it hit, and — on a
+	// Skipped row — why it was not tried at all (circuit_open, cooling_down,
+	// hard_limited, switch_budget).
+	AccountID     int64
+	AccountName   string
+	QuotaClass    string
+	SkippedReason string
 }
 
 // FallbackResult holds the outcome of a fallback execution.
@@ -55,6 +64,14 @@ type FallbackResult struct {
 	Attempts      []FallbackAttempt
 	FallbackCount int   // 0 = first attempt succeeded
 	FinalError    error // non-nil if all failed
+	// PlanOverflow: the request began on a plan-pool account and was served
+	// by a pay-as-you-go candidate. FallbackCount on a pool chain counts real
+	// attempts only (skipped accounts are not attempts).
+	PlanOverflow bool
+	// OverflowBlocked: the chain ran out of plan accounts and the overflow
+	// into pay-as-you-go was refused by the budget gate. FinalError is the
+	// gate's *OverflowBlockedError.
+	OverflowBlocked bool
 }
 
 // streamMaxDuration caps the total duration of one SSE stream when > 0
@@ -182,6 +199,12 @@ func (e *FallbackEngine) ExecuteNonStream(
 	routes []*router.RouteResult,
 	callFn func(ctx context.Context, route *router.RouteResult) (any, error),
 ) *FallbackResult {
+	// A chain with plan-pool accounts runs the pool loop (free in-pool
+	// switches, skips that cost nothing, the overflow gate). Every other
+	// chain takes the loop below unchanged.
+	if chainHasPool(routes) {
+		return e.executeNonStreamPool(ctx, routes, callFn)
+	}
 	result := &FallbackResult{}
 	maxAttempts := len(routes)
 	if e.config.MaxRetries > 0 && e.config.MaxRetries+1 < maxAttempts {
@@ -232,7 +255,11 @@ func (e *FallbackEngine) ExecuteNonStream(
 				break
 			}
 
-			if classified.Persistent {
+			if classified.plan.Class != "" {
+				// A plan failure belongs to the account, not to the provider
+				// its sibling accounts share.
+				e.recordPlanFailure(ctx, route, classified.plan, classified.ErrorType, err)
+			} else if classified.Persistent {
 				if e.health != nil {
 					e.health.RecordPersistentFailure(name, model, classified.Scope, 0)
 					e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
@@ -309,15 +336,14 @@ func (e *FallbackEngine) attemptNonStream(
 ) (resp any, classified ClassifiedError, latency int64, err error) {
 	name := route.Provider.Name()
 	model := route.ProviderModel
-	if e.health != nil {
-		defer e.health.ClearProbe(name, model)
-	}
+	defer e.releaseProbe(route)
 
 	start := time.Now()
 	callCtx, callCancel := perProviderCtx(ctx, attempt, maxAttempts)
 	if attempt > 0 {
 		callCtx = upstream.WithFallback(callCtx, true)
 	}
+	callCtx = route.ApplyUpstreamHeaders(callCtx)
 	// Create a provider child span so Jaeger/Tempo shows gateway vs upstream latency.
 	tracer := otel.Tracer("github.com/crosslink/fallback")
 	callCtx, span := tracer.Start(callCtx, "provider.chat",
@@ -335,12 +361,11 @@ func (e *FallbackEngine) attemptNonStream(
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		classified = e.classify(route, err)
+		classified.plan = planFailureOf(route, err, classified)
 		return resp, classified, latency, err
 	}
 	span.SetAttributes(otelattr.Int64("llm.latency_ms", latency))
-	if e.health != nil {
-		e.health.RecordSuccessModel(name, model)
-	}
+	e.recordSuccess(ctx, route)
 	return resp, ClassifiedError{}, latency, nil
 }
 
@@ -351,6 +376,9 @@ func (e *FallbackEngine) ExecuteStream(
 	routes []*router.RouteResult,
 	connectFn func(ctx context.Context, route *router.RouteResult) (<-chan domain.SSEChunk, error),
 ) *FallbackResult {
+	if chainHasPool(routes) {
+		return e.executeStreamPool(ctx, routes, connectFn)
+	}
 	result := &FallbackResult{}
 	maxAttempts := len(routes)
 	if e.config.MaxRetries > 0 && e.config.MaxRetries+1 < maxAttempts {
@@ -396,7 +424,9 @@ func (e *FallbackEngine) ExecuteStream(
 				break
 			}
 
-			if classified.Persistent {
+			if classified.plan.Class != "" {
+				e.recordPlanFailure(ctx, route, classified.plan, classified.ErrorType, err)
+			} else if classified.Persistent {
 				if e.health != nil {
 					e.health.RecordPersistentFailure(name, model, classified.Scope, 0)
 					e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
@@ -460,9 +490,7 @@ func (e *FallbackEngine) attemptStream(
 ) (ch <-chan domain.SSEChunk, cancelStream context.CancelFunc, classified ClassifiedError, err error) {
 	name := route.Provider.Name()
 	model := route.ProviderModel
-	if e.health != nil {
-		defer e.health.ClearProbe(name, model)
-	}
+	defer e.releaseProbe(route)
 
 	// The stream ctx derives from the request ctx so client disconnects
 	// propagate to the upstream read. It previously derived from the
@@ -479,6 +507,7 @@ func (e *FallbackEngine) attemptStream(
 	if attempt > 0 {
 		streamCtx = upstream.WithFallback(streamCtx, true)
 	}
+	streamCtx = route.ApplyUpstreamHeaders(streamCtx)
 	// Provider child span for stream path.
 	tracer := otel.Tracer("github.com/crosslink/fallback")
 	streamCtx, span := tracer.Start(streamCtx, "provider.stream",
@@ -495,11 +524,11 @@ func (e *FallbackEngine) attemptStream(
 			cancelStream()
 		}
 		span.SetStatus(codes.Error, err.Error())
-		return nil, nil, e.classify(route, err), err
+		classified := e.classify(route, err)
+		classified.plan = planFailureOf(route, err, classified)
+		return nil, nil, classified, err
 	}
-	if e.health != nil {
-		e.health.RecordSuccessModel(name, model)
-	}
+	e.recordSuccess(ctx, route)
 	return ch, cancelStream, ClassifiedError{}, nil
 }
 
@@ -536,14 +565,15 @@ func ResolveFallbackConfig(routes []*router.RouteResult) router.FallbackConfig {
 }
 
 // ExpandFallbackRoutes resolves FallbackModels from the first route and appends them.
-// Deduplicates by (provider_name, provider_model) to avoid redundant attempts.
+// Deduplicates by (provider_name, provider_model, account_id): the accounts of
+// a plan pool are distinct candidates, not repeats of one provider.
 func ExpandFallbackRoutes(ctx context.Context, resolver RouteResolver, routes []*router.RouteResult, orgID int64) []*router.RouteResult {
 	if len(routes) == 0 || resolver == nil {
 		return routes
 	}
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
-		seen[r.Provider.Name()+"|"+r.ProviderModel] = struct{}{}
+		seen[routeDedupeKey(r)] = struct{}{}
 	}
 	for _, fbModel := range routes[0].FallbackModels {
 		fbRoutes, err := resolver.Resolve(ctx, fbModel, orgID)
@@ -551,7 +581,7 @@ func ExpandFallbackRoutes(ctx context.Context, resolver RouteResolver, routes []
 			continue
 		}
 		for _, r := range fbRoutes {
-			key := r.Provider.Name() + "|" + r.ProviderModel
+			key := routeDedupeKey(r)
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -562,22 +592,52 @@ func ExpandFallbackRoutes(ctx context.Context, resolver RouteResolver, routes []
 	return routes
 }
 
-// LastAttemptRoute returns the provider name of the last attempted route.
-// Falls back to routes[0] if no attempts were recorded.
+func routeDedupeKey(r *router.RouteResult) string {
+	return r.Provider.Name() + "|" + r.ProviderModel + "|" + strconv.FormatInt(r.AccountID, 10)
+}
+
+// LastAttemptRoute returns the route the request should be attributed to when
+// it failed: the successful route, else the last route that was really
+// attempted and failed, else the last route any attempt (skipped ones
+// included) refers to, else routes[0]. Attempts are matched on provider AND
+// account: the accounts of one provider are different upstream credentials.
+//
+// An overflow the budget gate refused is attributed to the pool that ran dry:
+// when every account was skipped (all cooling down, nothing was called), the
+// last route the attempts refer to would be the pay-as-you-go candidate the
+// gate turned away — which never saw the request. The pool's account is where
+// the operator looks for it, and where the plan summary counts the failure.
 func LastAttemptRoute(result *FallbackResult, routes []*router.RouteResult) *router.RouteResult {
 	if result.Route != nil {
 		return result.Route
 	}
-	if len(result.Attempts) > 0 {
-		for i := len(result.Attempts) - 1; i >= 0; i-- {
-			if result.Attempts[i].Error != nil {
-				// Find the route matching this provider name
-				for _, r := range routes {
-					if r.Provider.Name() == result.Attempts[i].ProviderName {
-						return r
-					}
-				}
+	match := func(a FallbackAttempt) *router.RouteResult {
+		for _, r := range routes {
+			if r.Provider.Name() == a.ProviderName && r.AccountID == a.AccountID {
+				return r
 			}
+		}
+		return nil
+	}
+	for i := len(result.Attempts) - 1; i >= 0; i-- {
+		a := result.Attempts[i]
+		if a.Error == nil || a.Success || a.Skipped {
+			continue
+		}
+		if r := match(a); r != nil {
+			return r
+		}
+	}
+	if result.OverflowBlocked {
+		for i := len(result.Attempts) - 1; i >= 0; i-- {
+			if r := match(result.Attempts[i]); r != nil && r.IsPlanPool {
+				return r
+			}
+		}
+	}
+	for i := len(result.Attempts) - 1; i >= 0; i-- {
+		if r := match(result.Attempts[i]); r != nil {
+			return r
 		}
 	}
 	if len(routes) > 0 {

@@ -19,6 +19,9 @@ type ClassifiedError struct {
 	Persistent bool
 	Scope      string // "account"|"model" — from the matched rule; empty when not persistent
 	RuleID     int64  // id of the matched rule; 0 when no rule matched
+	// plan is the plan-pool verdict for an account route (planFailureOf):
+	// which cooldown the failure implies. Zero on every other route.
+	plan planFailure
 }
 
 // ruleView is the in-memory representation of an enabled error_classification_rule.
