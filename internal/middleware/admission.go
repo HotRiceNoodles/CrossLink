@@ -57,15 +57,7 @@ func Admission() gin.HandlerFunc {
 			// rejections are distinguishable from other 400s in usage logs.
 			c.Set("error_type", "invalid_request_error")
 			c.Set("error_stage", "admission")
-			if strings.HasSuffix(path, "/v1/messages") {
-				c.JSON(http.StatusBadRequest, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "invalid_request_error", "message": err.Error()},
-				})
-			} else {
-				c.JSON(http.StatusBadRequest, gin.H{"error": map[string]string{"message": err.Error()}})
-			}
-			c.Abort()
+			writeGatewayError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
 

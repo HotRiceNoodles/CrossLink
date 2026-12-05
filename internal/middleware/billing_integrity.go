@@ -19,15 +19,8 @@ func BillingIntegrityGate() gin.HandlerFunc {
 		}
 		_, since, reason := billingintegrity.BlockInfo()
 		c.Header("Retry-After", "5")
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "billing_integrity_blocked",
-				"message": "usage ledger persistence is degraded; new billable requests are temporarily rejected",
-				"reason":  reason,
-				"since":   since,
-			},
-		})
-		c.Abort()
+		WriteErrorWith(c, http.StatusServiceUnavailable, "billing_integrity_blocked",
+			"usage ledger persistence is degraded; new billable requests are temporarily rejected",
+			gin.H{"reason": reason, "since": since})
 	}
 }

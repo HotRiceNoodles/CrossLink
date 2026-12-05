@@ -110,11 +110,11 @@ func RateLimitFromProvider(rdb *redis.Client, p RateLimitProvider, teamCache *Te
 
 func rateLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgCache *OrgCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// A global RPM of 0 disables the global counter only. Per-key / team /
+		// org limits are set on their own rows and stay in force: the install
+		// guide tells multi-tenant deployments to keep this at 0 and quota
+		// per key instead.
 		rpm := p.RateLimit().RPM
-		if rpm <= 0 {
-			c.Next()
-			return
-		}
 
 		// Per-key rate limiting: use api_key_id if available, fallback to IP
 		// WARNING: c.ClientIP() trusts X-Forwarded-For when TrustedProxies is configured.
@@ -144,8 +144,9 @@ func rateLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, org
 			}
 		}
 
-		// Global per-key/IP rate limiting (only if per-key override didn't apply)
-		if apiKey == nil || apiKey.RPMLimit <= 0 {
+		// Global per-key/IP rate limiting (only if configured and the per-key
+		// override didn't apply)
+		if rpm > 0 && (apiKey == nil || apiKey.RPMLimit <= 0) {
 			if isRateLimitedWithHeaders(c, rdb, fmt.Sprintf("ratelimit:%s", limitKey), rpm) {
 				return
 			}
@@ -433,11 +434,7 @@ func tpmLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgC
 		result, err := reserveTPMAtomicScript.Run(ctx, rdb, []string{tpmKey}, reservation, limit, windowTTL).Int64Slice()
 		if err != nil {
 			if failClosed {
-				c.JSON(http.StatusServiceUnavailable, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "server_error", "message": "rate limiter unavailable"},
-				})
-				c.Abort()
+				writeGatewayError(c, http.StatusServiceUnavailable, "server_error", "rate limiter unavailable")
 				return
 			}
 			c.Set("tpm_key", tpmKey)
@@ -613,11 +610,7 @@ func isRateLimitedWithHeaders(c *gin.Context, rdb *redis.Client, key string, rpm
 		c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
 		c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", rpm))
 		c.Header("X-RateLimit-Remaining", "0")
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "rate_limit_error", "message": "rate limit exceeded"},
-		})
-		c.Abort()
+		writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", "rate limit exceeded")
 		return true
 	}
 	remaining := int64(rpm) - count
@@ -635,11 +628,7 @@ func abortTPMLimit(c *gin.Context, rdb *redis.Client, key string, limit int, mes
 	c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
 	c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", limit))
 	c.Header("X-RateLimit-Remaining", "0")
-	c.JSON(http.StatusTooManyRequests, gin.H{
-		"type":  "error",
-		"error": gin.H{"type": "rate_limit_error", "message": message},
-	})
-	c.Abort()
+	writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", message)
 }
 
 // retryAfterFromTTL returns the remaining seconds until the rate limit window resets.
@@ -663,11 +652,7 @@ func setRateLimitHeaders(c *gin.Context, limit, remaining int, rdb *redis.Client
 
 func abortRateLimit(c *gin.Context) {
 	c.Header("Retry-After", "60")
-	c.JSON(http.StatusTooManyRequests, gin.H{
-		"type":  "error",
-		"error": gin.H{"type": "rate_limit_error", "message": "rate limit exceeded"},
-	})
-	c.Abort()
+	writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", "rate limit exceeded")
 }
 
 // resolveTeamID returns the team ID from API key context or JWT admin context.

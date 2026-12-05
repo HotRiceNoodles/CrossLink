@@ -16,8 +16,9 @@ import (
 // Audit #18: the gateway's concurrency limiter knew one pool for the whole
 // instance, so a single API key could hold every slot and starve all others.
 
-// tenantRouter serves GET / behind limiter for the API key named in the
-// X-Test-Key-Id / X-Test-Key-Org headers, then hands the request to last.
+// tenantRouter serves a gateway route behind limiter for the API key named
+// in the X-Test-Key-Id / X-Test-Key-Org headers, then hands the request to
+// last. A real /v1 path matters: refusals are shaped for the route's protocol.
 func tenantRouter(limiter gin.HandlerFunc, last gin.HandlerFunc) *gin.Engine {
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
@@ -31,7 +32,7 @@ func tenantRouter(limiter gin.HandlerFunc, last gin.HandlerFunc) *gin.Engine {
 		}
 		c.Set("api_key", key)
 	}, limiter, last)
-	r.GET("/", func(*gin.Context) {})
+	r.GET("/v1/chat/completions", func(*gin.Context) {})
 	return r
 }
 
@@ -39,7 +40,7 @@ func tenantRouter(limiter gin.HandlerFunc, last gin.HandlerFunc) *gin.Engine {
 // organization; keyID 0 = no API key at all, the configuration master key).
 func keyedRequest(r *gin.Engine, keyID int64, orgID string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v1/chat/completions", nil)
 	if keyID != 0 {
 		req.Header.Set("X-Test-Key-Id", strconv.FormatInt(keyID, 10))
 	}

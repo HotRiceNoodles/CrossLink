@@ -62,11 +62,7 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 			)
 			if exceeded {
 				c.Set("budget_exceeded", true)
-				c.JSON(http.StatusTooManyRequests, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "budget_exceeded", "message": fmt.Sprintf("API key budget exceeded: %.4f/%.4f", spent, limit)},
-				})
-				c.Abort()
+				writeGatewayError(c, http.StatusTooManyRequests, "budget_exceeded", fmt.Sprintf("API key budget exceeded: %.4f/%.4f", spent, limit))
 				return
 			}
 			c.Set("key_budget_period", apiKey.BudgetPeriod)
@@ -88,11 +84,7 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 			)
 			if exceeded {
 				c.Set("call_limit_exceeded", true)
-				c.JSON(http.StatusTooManyRequests, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "call_limit_exceeded", "message": fmt.Sprintf("API key call limit exceeded: %d/%d", current, apiKey.MaxCalls)},
-				})
-				c.Abort()
+				writeGatewayError(c, http.StatusTooManyRequests, "call_limit_exceeded", fmt.Sprintf("API key call limit exceeded: %d/%d", current, apiKey.MaxCalls))
 				return
 			}
 			c.Set("call_reserved", true)
@@ -107,11 +99,7 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 				// Cold cache + unreachable metadata = fail CLOSED.
 				noteBudgetScopeDegrade("team", *apiKey.TeamID)
 				c.Set("budget_metadata_unavailable", true)
-				c.JSON(http.StatusServiceUnavailable, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "budget_metadata_unavailable", "message": "team budget metadata is temporarily unavailable (cold cache during a database outage); request rejected rather than admitted without the team limit"},
-				})
-				c.Abort()
+				writeGatewayError(c, http.StatusServiceUnavailable, "budget_metadata_unavailable", "team budget metadata is temporarily unavailable (cold cache during a database outage); request rejected rather than admitted without the team limit")
 				return
 			}
 			if mode == CacheModeStaleLKG {
@@ -125,11 +113,7 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 				)
 				if exceeded {
 					c.Set("budget_exceeded", true)
-					c.JSON(http.StatusTooManyRequests, gin.H{
-						"type":  "error",
-						"error": gin.H{"type": "budget_exceeded", "message": fmt.Sprintf("Team budget exceeded: %.4f/%.4f", spent, limit)},
-					})
-					c.Abort()
+					writeGatewayError(c, http.StatusTooManyRequests, "budget_exceeded", fmt.Sprintf("Team budget exceeded: %.4f/%.4f", spent, limit))
 					return
 				}
 				c.Set("team_budget_period", team.BudgetPeriod)
@@ -147,11 +131,7 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 				if mode == CacheModeUnavailable {
 					noteBudgetScopeDegrade("org", orgID)
 					c.Set("budget_metadata_unavailable", true)
-					c.JSON(http.StatusServiceUnavailable, gin.H{
-						"type":  "error",
-						"error": gin.H{"type": "budget_metadata_unavailable", "message": "organization budget metadata is temporarily unavailable (cold cache during a database outage); request rejected rather than admitted without the organization limit"},
-					})
-					c.Abort()
+					writeGatewayError(c, http.StatusServiceUnavailable, "budget_metadata_unavailable", "organization budget metadata is temporarily unavailable (cold cache during a database outage); request rejected rather than admitted without the organization limit")
 					return
 				}
 				if mode == CacheModeStaleLKG {
@@ -160,10 +140,7 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 				if org != nil && org.BudgetLimit > 0 {
 					_, _, exceeded := budgetSvc.CheckBudget(c.Request.Context(), "org", fmt.Sprintf("%d", org.ID), org.BudgetPeriod, org.BudgetLimit)
 					if exceeded {
-						c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{
-							"type": "budget_exceeded", "message": "organization budget exceeded",
-						}})
-						c.Abort()
+						writeGatewayError(c, http.StatusTooManyRequests, "budget_exceeded", "organization budget exceeded")
 						return
 					}
 					c.Set("org_budget_period", org.BudgetPeriod)
@@ -202,10 +179,7 @@ func AdminBudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamC
 			team, mode := teamCache.GetSafe(c.Request.Context(), tid)
 			if mode == CacheModeUnavailable {
 				noteBudgetScopeDegrade("team", tid)
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{
-					"type": "budget_metadata_unavailable", "message": "team budget metadata is temporarily unavailable; request rejected",
-				}})
-				c.Abort()
+				writeGatewayError(c, http.StatusServiceUnavailable, "budget_metadata_unavailable", "team budget metadata is temporarily unavailable; request rejected")
 				return
 			}
 			if mode == CacheModeStaleLKG {
@@ -219,11 +193,7 @@ func AdminBudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamC
 				)
 				if exceeded {
 					c.Set("budget_exceeded", true)
-					c.JSON(http.StatusTooManyRequests, gin.H{
-						"type":  "error",
-						"error": gin.H{"type": "budget_exceeded", "message": fmt.Sprintf("Team budget exceeded: %.4f/%.4f", spent, limit)},
-					})
-					c.Abort()
+					writeGatewayError(c, http.StatusTooManyRequests, "budget_exceeded", fmt.Sprintf("Team budget exceeded: %.4f/%.4f", spent, limit))
 					return
 				}
 				c.Set("team_budget_period", team.BudgetPeriod)
@@ -252,10 +222,7 @@ func AdminBudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamC
 				if org != nil && org.BudgetLimit > 0 {
 					_, _, exceeded := budgetSvc.CheckBudget(c.Request.Context(), "org", fmt.Sprintf("%d", org.ID), org.BudgetPeriod, org.BudgetLimit)
 					if exceeded {
-						c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{
-							"type": "budget_exceeded", "message": "organization budget exceeded",
-						}})
-						c.Abort()
+						writeGatewayError(c, http.StatusTooManyRequests, "budget_exceeded", "organization budget exceeded")
 						return
 					}
 					c.Set("org_budget_period", org.BudgetPeriod)

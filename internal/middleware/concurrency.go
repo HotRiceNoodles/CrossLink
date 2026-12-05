@@ -34,11 +34,7 @@ func TenantConcurrencyLimit(maxConcurrent, perKey, perOrg int) gin.HandlerFunc {
 		case global <- struct{}{}:
 			defer func() { <-global }()
 		default:
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "rate_limit_error", "message": "server at capacity, try again"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusServiceUnavailable, "rate_limit_error", "server at capacity, try again")
 			return
 		}
 		stored, _ := c.Get("api_key")
@@ -66,14 +62,7 @@ func TenantConcurrencyLimit(maxConcurrent, perKey, perOrg int) gin.HandlerFunc {
 			release, ok := level.counter.acquire(level.id)
 			if !ok {
 				c.Header("Retry-After", "1")
-				c.JSON(http.StatusTooManyRequests, gin.H{
-					"type": "error",
-					"error": gin.H{
-						"type":    "rate_limit_error",
-						"message": fmt.Sprintf("too many concurrent requests for this %s, try again later", level.name),
-					},
-				})
-				c.Abort()
+				writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", fmt.Sprintf("too many concurrent requests for this %s, try again later", level.name))
 				return
 			}
 			defer release()

@@ -33,11 +33,7 @@ func writeGatewayAdmissionDenial(c *gin.Context, denial *KeyAdmissionDenial) {
 	case KeyDenyTimeWindow:
 		errType = "time_window_denied"
 	}
-	c.JSON(http.StatusForbidden, gin.H{
-		"type":  "error",
-		"error": gin.H{"type": errType, "message": denial.Message},
-	})
-	c.Abort()
+	writeGatewayError(c, http.StatusForbidden, errType, denial.Message)
 }
 
 // NOTE: This middleware enforces IP-based rate limiting on failed authentication attempts.
@@ -108,11 +104,8 @@ func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy 
 		case KeyAuthOKConfig:
 			c.Next()
 		case KeyAuthMissing:
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "authentication_error", "message": "x-api-key header is required"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusUnauthorized, "authentication_error",
+				"missing API key: send it as 'Authorization: Bearer <key>' or in the 'x-api-key' header")
 		case KeyAuthDenied:
 			// Preserve key attribution for downstream usage logging on IP/window denials.
 			if outcome.Key != nil && outcome.Denial.Code != KeyDenyOrgDisabled {
@@ -122,23 +115,11 @@ func Auth(authKey string, keySvc *service.KeyService, rdb *redis.Client, policy 
 			writeGatewayAdmissionDenial(c, outcome.Denial)
 		case KeyAuthBackendUnavailable:
 			c.Header("Retry-After", "2")
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "api_error", "message": "authentication temporarily unavailable, retry"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusServiceUnavailable, "api_error", "authentication temporarily unavailable, retry")
 		case KeyAuthExpired:
-			c.JSON(http.StatusForbidden, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "permission_error", "message": "api key has expired"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusForbidden, "permission_error", "api key has expired")
 		default:
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "authentication_error", "message": "invalid api key"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusUnauthorized, "authentication_error", "invalid api key")
 		}
 	}
 }
@@ -242,11 +223,7 @@ func RequireModel() gin.HandlerFunc {
 		}
 
 		if !allowed {
-			c.JSON(http.StatusForbidden, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "permission_error", "message": "model not allowed for this key"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusForbidden, "permission_error", "model not allowed for this key")
 			return
 		}
 
@@ -289,11 +266,7 @@ func RequireRoute(routeType string) gin.HandlerFunc {
 		}
 
 		if !allowed {
-			c.JSON(http.StatusForbidden, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "permission_error", "message": "route not allowed for this key"},
-			})
-			c.Abort()
+			writeGatewayError(c, http.StatusForbidden, "permission_error", "route not allowed for this key")
 			return
 		}
 

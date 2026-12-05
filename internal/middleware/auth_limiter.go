@@ -152,11 +152,7 @@ func AuthFailureLimit(rdb *redis.Client, maxFailures int, window time.Duration, 
 }
 
 func tooManyAuthFailures(c *gin.Context) {
-	c.JSON(http.StatusTooManyRequests, gin.H{
-		"type":  "error",
-		"error": gin.H{"type": "rate_limit_error", "message": "too many failed authentication attempts"},
-	})
-	c.Abort()
+	writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", "too many failed authentication attempts")
 }
 
 // RecordAuthFailure increments the auth-failure counter for an IP. This is the

@@ -135,7 +135,7 @@ func logRouteTypeFromPath(pattern string) string {
 		return "audio"
 	case "/v1/embeddings":
 		return "embeddings"
-	case "/v1/batch", "/v1/batches", "/v1/batch/:id":
+	case "/v1/batch", "/v1/batches", "/v1/batch/:id", "/v1/batches/:id", "/v1/batches/:id/cancel":
 		return "batch"
 	case "/v1/videos", "/v1/videos/:id", "/v1/videos/:id/content":
 		return "video"

@@ -111,11 +111,43 @@ func TestRateLimit_OverLimit_Rejects(t *testing.T) {
 }
 
 func TestRateLimit_ZeroRPM_Skips(t *testing.T) {
-	rdb, _ := setupTestRedis(t)
+	rdb, mr := setupTestRedis(t)
 	r := setupRLRouter(RateLimit(rdb, 0, nil, nil), nil, 1, nil)
 
 	w := makeRequest(r)
 	assert.NotEqual(t, http.StatusTooManyRequests, w.Code)
+	assert.Empty(t, w.Header().Get("X-RateLimit-Limit"), "no global limit configured, so no counter is kept")
+	assert.False(t, mr.Exists("ratelimit:key:1"))
+}
+
+// A global RPM of 0 switches off the global counter only. Per-key, team and
+// org limits are set on their own rows and must still hold: the install guide
+// tells multi-tenant deployments to keep the global RPM at 0 and quota per key.
+func TestRateLimit_GlobalZeroStillEnforcesScopedLimits(t *testing.T) {
+	teamID := int64(10)
+	orgID := int64(20)
+	for _, tc := range []struct {
+		name      string
+		apiKey    *model.APIKey
+		extra     func(*gin.Context)
+		teamCache *TeamCache
+		orgCache  *OrgCache
+	}{
+		{"per-key", &model.APIKey{ID: 1, RPMLimit: 1}, nil, nil, nil},
+		{"team", &model.APIKey{ID: 1, TeamID: &teamID}, nil, newTestTeamCache(&model.Team{ID: teamID, RPMLimit: 1}), nil},
+		{"org", &model.APIKey{ID: 1}, func(c *gin.Context) { c.Set("org_id", orgID) }, nil, newTestOrgCache(&model.Organization{ID: orgID, RPMLimit: 1})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb, _ := setupTestRedis(t)
+			r := setupRLRouter(RateLimit(rdb, 0, tc.teamCache, tc.orgCache), tc.apiKey, 1, tc.extra)
+
+			assert.Equal(t, http.StatusOK, makeRequest(r).Code)
+			w := makeRequest(r)
+			assert.Equal(t, http.StatusTooManyRequests, w.Code)
+			assert.Equal(t, "1", w.Header().Get("X-RateLimit-Limit"))
+			assert.NotEmpty(t, w.Header().Get("Retry-After"))
+		})
+	}
 }
 
 func TestRateLimit_TeamLevelLimit(t *testing.T) {

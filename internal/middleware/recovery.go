@@ -12,10 +12,7 @@ func Recovery() gin.HandlerFunc {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("panic recovered", "error", r, "path", c.Request.URL.Path)
-				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "api_error", "message": "internal server error"},
-				})
+				writeGatewayError(c, http.StatusInternalServerError, "api_error", "internal server error")
 			}
 		}()
 		c.Next()
