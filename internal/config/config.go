@@ -457,22 +457,18 @@ type CacheConfig struct {
 }
 
 type SecretManagerConfig struct {
+	// EncryptionKey is the master key: the deployment's configuration is where
+	// it lives, never the database that holds what it encrypts. Set at install
+	// time (`crosslink init` writes one), changed only by a rotation.
 	EncryptionKey string `mapstructure:"encryption_key"`
-	// PreviousEncryptionKey names the key the last rotation retired (what
-	// `crosslink -rotate-encryption-key` printed as the old key). Decryption
-	// only: values written before the rotation, by an instance that had not
-	// reloaded yet or during the rotation, still open with it. Normally not
-	// needed — the rotation also records the key in system_settings — set it
-	// when the deployment's environment is the only place the key is kept.
+	// PreviousEncryptionKey names the key the last rotation retired (left in
+	// <new-key-file>.previous). Decryption only: values written before the
+	// rotation, by an instance that had not reloaded yet or during the
+	// rotation, and the Redis hashes a rotation could not rewrite, still open
+	// with it. Set it for the restart after a rotation and remove it once
+	// nothing written under that key remains.
 	PreviousEncryptionKey string        `mapstructure:"previous_encryption_key"`
 	CacheTTL              time.Duration `mapstructure:"cache_ttl"`
-	// AllowWizardGeneration gates the setup wizard / settings page
-	// "generate encryption key" control. The generated key lands in
-	// system_settings — the SAME database as the provider ciphertexts — so a
-	// full DB dump defeats the encryption. Default false: master keys are
-	// provisioned at install time via CL_ENCRYPTION_KEY / config yaml and the
-	// UI entry is refused. Explicit opt-in only for eval/demo profiles.
-	AllowWizardGeneration bool `mapstructure:"allow_wizard_generation"`
 }
 
 type SMTPConfig struct {
@@ -976,7 +972,6 @@ func setDefaults(v *viper.Viper) {
 	// handled entirely in Load, which treats unset/whitespace env as "keep the
 	// YAML value".
 	v.SetDefault("secret_manager.encryption_key", "")
-	v.SetDefault("secret_manager.allow_wizard_generation", false)
 	v.SetDefault("demo.enabled", false)
 	v.SetDefault("demo.api_key", "")
 	v.SetDefault("captcha.slider.piece_size", 44)
@@ -1080,7 +1075,6 @@ func setDefaults(v *viper.Viper) {
 	// Allow both short and long env var names for the encryption key
 	v.BindEnv("secret_manager.encryption_key", "CL_ENCRYPTION_KEY", "CL_SECRET_MANAGER_ENCRYPTION_KEY")
 	v.BindEnv("secret_manager.previous_encryption_key", "CL_PREVIOUS_ENCRYPTION_KEY", "CL_SECRET_MANAGER_PREVIOUS_ENCRYPTION_KEY")
-	v.BindEnv("secret_manager.allow_wizard_generation", "CL_SECRET_MANAGER_ALLOW_WIZARD_GENERATION")
 	// Install-time decisions (single .env install manifest): short aliases so
 	// the manifest reads CL_BILLING_CURRENCY / CL_CRYPTO_MODE instead of the
 	// dotted long form. billing.currency is registered with an empty default

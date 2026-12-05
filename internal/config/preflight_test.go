@@ -26,7 +26,7 @@ func goodConfig() *Config {
 		Billing: BillingConfig{Currency: "CNY"},
 		Crypto:  CryptoConfig{Mode: "standard"},
 		SecretManager: SecretManagerConfig{
-			EncryptionKey: key, AllowWizardGeneration: false,
+			EncryptionKey: key,
 		},
 		Admin: AdminConfig{
 			JWTSecret: strings.Repeat("s", 48), Password: "a-strong-install-password",
@@ -131,19 +131,6 @@ func TestPreflight_UndeclaredCurrencyIsInfoNotError(t *testing.T) {
 	}
 	if !r.Pass {
 		t.Fatal("undeclared currency must not block start")
-	}
-}
-
-// Wizard key generation on in a non-empty-key config: starts, but flagged.
-func TestPreflight_WizardGenerationWarns(t *testing.T) {
-	cfg := goodConfig()
-	cfg.SecretManager.AllowWizardGeneration = true
-	r := Preflight(cfg)
-	if c := findCheck(r, "CL_ENCRYPTION_KEY"); c.Severity != PreflightWarn {
-		t.Fatalf("wizard generation = %s, want warn", c.Severity)
-	}
-	if !r.Pass {
-		t.Fatal("a warning must not fail the report")
 	}
 }
 

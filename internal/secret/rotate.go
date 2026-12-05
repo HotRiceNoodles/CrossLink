@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"github.com/redis/go-redis/v9"
@@ -28,6 +29,7 @@ type storedSecret struct {
 var storedSecrets = []storedSecret{
 	{table: "providers", column: "api_key"},
 	{table: "providers", column: "extra_config", json: true},
+	{table: "provider_accounts", column: "api_key"}, // the keys of a provider's plan pool
 	{table: "review_services", column: "credential"},
 	{table: "mcp_servers", column: "auth_config", json: true},
 	{table: "sso_providers", column: "client_secret"},
@@ -55,22 +57,31 @@ func (e *UndecryptableError) Unwrap() error { return e.Err }
 
 // RotateReport counts what a rotation touched.
 type RotateReport struct {
-	Providers      int      `json:"providers"`       // rows whose api_key or extra_config changed
-	ProviderFields int      `json:"provider_fields"` // values inside those rows
-	ReviewServices int      `json:"review_services"`
-	MCPServers     int      `json:"mcp_servers"`
-	SSOProviders   int      `json:"sso_providers"`
-	SMTPPassword   bool     `json:"smtp_password"`
-	RedisKeys      int      `json:"redis_keys"`              // hashes rewritten after the commit
-	RedisSkipped   []string `json:"redis_skipped,omitempty"` // left as they were: readable through the previous key until they expire
+	Providers        int      `json:"providers"`         // rows whose api_key or extra_config changed
+	ProviderFields   int      `json:"provider_fields"`   // values inside those rows
+	ProviderAccounts int      `json:"provider_accounts"` // plan-pool account rows whose api_key changed
+	ReviewServices   int      `json:"review_services"`
+	MCPServers       int      `json:"mcp_servers"`
+	SSOProviders     int      `json:"sso_providers"`
+	SMTPPassword     bool     `json:"smtp_password"`
+	RedisKeys        int      `json:"redis_keys"`              // hashes rewritten after the commit
+	RedisSkipped     []string `json:"redis_skipped,omitempty"` // left as they were: readable through the previous key until they expire
+	// KeyRecordedInDB: system_settings held the key before the rotation and still does — a
+	// deployment that keeps its key in the database rather than in its configuration.
+	KeyRecordedInDB bool `json:"key_recorded_in_db"`
 }
 
-// Rotate moves every stored secret from old's key to next's and records the change, so that the
-// next process started picks next up and keeps old as its fallback:
+// Rotate moves every stored secret from old's key to next's:
 //
 //   - the database, in one transaction; nothing changes when a value cannot be decrypted;
 //   - then the Redis hashes a running gateway keeps, hash by hash. One that cannot be read is left
 //     alone and reported: it stays readable through the previous key until it expires.
+//
+// The key itself is not written anywhere new. A system_settings row that already holds it — a
+// deployment that keeps its key in the database — is refreshed, together with the row of the key
+// retired, so the next process started still finds it. Where the key lives in the configuration
+// the database stays free of it: the operator sets CL_ENCRYPTION_KEY (and, for what the retired
+// key still opens, CL_PREVIOUS_ENCRYPTION_KEY) before starting the instances again.
 //
 // A request the running service writes while the transaction is open is still encrypted with the
 // previous key. The fallback covers it; stopping the service for the rotation avoids it.
@@ -84,9 +95,14 @@ func Rotate(ctx context.Context, db *gorm.DB, rdb redis.UniversalClient, old, ne
 		tx.Rollback()
 		return nil, err
 	}
-	rows := []model.SystemSetting{{Key: KeyEncryption, Value: nextKey}}
-	if previous := old.Key(); previous != nextKey {
-		rows = append(rows, model.SystemSetting{Key: KeyEncryptionPrevious, Value: previous})
+	var recorded model.SystemSetting
+	report.KeyRecordedInDB = tx.Where("system_settings.key = ?", KeyEncryption).First(&recorded).Error == nil && recorded.Value != ""
+	rows := []model.SystemSetting{{Key: KeyEncryptionRotatedAt, Value: time.Now().UTC().Format(time.RFC3339)}}
+	if report.KeyRecordedInDB {
+		rows = append(rows, model.SystemSetting{Key: KeyEncryption, Value: nextKey})
+		if previous := old.Key(); previous != nextKey {
+			rows = append(rows, model.SystemSetting{Key: KeyEncryptionPrevious, Value: previous})
+		}
 	}
 	for _, row := range rows {
 		if err := tx.Save(&row).Error; err != nil {
@@ -141,6 +157,8 @@ func ReencryptDB(tx *gorm.DB, old, next *EncryptedDBStore) (*RotateReport, error
 			} else {
 				report.ProviderFields++
 			}
+		case "provider_accounts":
+			report.ProviderAccounts++
 		case "review_services":
 			report.ReviewServices++
 		case "mcp_servers":

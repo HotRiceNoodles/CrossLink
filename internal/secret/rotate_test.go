@@ -55,7 +55,7 @@ func rotationDB(t *testing.T) (*gorm.DB, *secret.EncryptedDBStore) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&model.Provider{}, &model.SystemSetting{}, &guardrail.ReviewService{}, &model.SSOProvider{}); err != nil {
+	if err := db.AutoMigrate(&model.Provider{}, &model.ProviderAccount{}, &model.SystemSetting{}, &guardrail.ReviewService{}, &model.SSOProvider{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	// mcp.MCPServer declares defaults sqlite cannot parse (now()); the rotation reads two columns.
@@ -81,6 +81,11 @@ func rotationDB(t *testing.T) (*gorm.DB, *secret.EncryptedDBStore) {
 		&model.SSOProvider{ID: 1, Name: "sso", Type: "oidc", Issuer: "http://example.invalid", ClientID: "cid", ClientSecret: enc("sso-secret")},
 		&model.SystemSetting{Key: "smtp_password", Value: enc("smtp-pw")},
 		&model.SystemSetting{Key: secret.KeyEncryption, Value: keyOf(0xAA)},
+		// the keys of a provider's plan pool: encrypted, a reference, and plaintext as a deployment
+		// without a key leaves them
+		&model.ProviderAccount{ID: 1, ProviderID: 1, Name: "main", APIKey: enc("pool-token"), QuotaConfig: datatypes.JSON(`{}`), ExtraHeaders: datatypes.JSON(`{}`), CreatedAt: now, UpdatedAt: now},
+		&model.ProviderAccount{ID: 2, ProviderID: 1, Name: "ref", APIKey: "env://POOL_KEY", QuotaConfig: datatypes.JSON(`{}`), ExtraHeaders: datatypes.JSON(`{}`), CreatedAt: now, UpdatedAt: now},
+		&model.ProviderAccount{ID: 3, ProviderID: 2, Name: "plain", APIKey: "sk-pool-plaintext", QuotaConfig: datatypes.JSON(`{}`), ExtraHeaders: datatypes.JSON(`{}`), CreatedAt: now, UpdatedAt: now},
 	}
 	for _, r := range rows {
 		if err := db.Create(r).Error; err != nil {
@@ -129,7 +134,9 @@ func setting(t *testing.T, db *gorm.DB, key string) string {
 	return row.Value
 }
 
-func TestRotateMovesEveryStoredValueAndKeepsTheOldKey(t *testing.T) {
+// The fixture records the key in the database, as a deployment that has not moved it into its
+// configuration does: the rotation refreshes that record so the next process started finds it.
+func TestRotateRefreshesTheKeyRowsADatabaseAlreadyHolds(t *testing.T) {
 	db, a := rotationDB(t)
 	b := storeOf(t, 0xBB)
 
@@ -137,7 +144,10 @@ func TestRotateMovesEveryStoredValueAndKeepsTheOldKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
-	if report.Providers != 1 || report.ProviderFields != 3 || report.ReviewServices != 1 || report.MCPServers != 1 || report.SSOProviders != 1 || !report.SMTPPassword {
+	if !report.KeyRecordedInDB {
+		t.Errorf("KeyRecordedInDB = false; the database held the key before the rotation")
+	}
+	if report.Providers != 1 || report.ProviderFields != 3 || report.ProviderAccounts != 1 || report.ReviewServices != 1 || report.MCPServers != 1 || report.SSOProviders != 1 || !report.SMTPPassword {
 		t.Fatalf("unexpected report: %+v", report)
 	}
 
@@ -186,6 +196,16 @@ func TestRotateMovesEveryStoredValueAndKeepsTheOldKey(t *testing.T) {
 	if got := open(t, b, sso[1]["client_secret"]); got != "sso-secret" {
 		t.Errorf("sso client_secret = %q", got)
 	}
+	accounts := readRows(t, db, "provider_accounts", []int64{1, 2, 3})
+	if got := open(t, b, accounts[1]["api_key"]); got != "pool-token" {
+		t.Errorf("plan pool account api_key = %q", got)
+	}
+	if accounts[2]["api_key"] != "env://POOL_KEY" {
+		t.Errorf("referenced plan pool account api_key changed: %v", accounts[2]["api_key"])
+	}
+	if accounts[3]["api_key"] != "sk-pool-plaintext" {
+		t.Errorf("plaintext plan pool account api_key changed: %v", accounts[3]["api_key"])
+	}
 	if got := open(t, b, setting(t, db, "smtp_password")); got != "smtp-pw" {
 		t.Errorf("smtp_password = %q", got)
 	}
@@ -208,6 +228,11 @@ func TestRotateMovesEveryStoredValueAndKeepsTheOldKey(t *testing.T) {
 	if a.Key() != keyOf(0xAA) {
 		t.Errorf("Key() = %q", a.Key())
 	}
+	if got := setting(t, db, secret.KeyEncryptionRotatedAt); got == "" {
+		t.Error("the rotation left no record of when it happened")
+	} else if _, err := time.Parse(time.RFC3339, got); err != nil {
+		t.Errorf("encryption_key_rotated_at = %q: %v", got, err)
+	}
 
 	// nothing left that the new key alone cannot open
 	bad, err := secret.CountUndecryptable(db, b)
@@ -216,6 +241,37 @@ func TestRotateMovesEveryStoredValueAndKeepsTheOldKey(t *testing.T) {
 	}
 	if len(bad) != 0 {
 		t.Errorf("still undecryptable under the new key: %v", bad)
+	}
+}
+
+// A deployment that keeps its key in its configuration has no key row. A rotation must not give
+// it one: the database would then hold, next to the ciphertexts, the key that opens them.
+func TestRotateLeavesTheDatabaseFreeOfAKeyItNeverHeld(t *testing.T) {
+	db, a := rotationDB(t)
+	if err := db.Where("system_settings.key = ?", secret.KeyEncryption).Delete(&model.SystemSetting{}).Error; err != nil {
+		t.Fatalf("remove the key row: %v", err)
+	}
+	b := storeOf(t, 0xBB)
+
+	report, err := secret.Rotate(context.Background(), db, nil, a, b, keyOf(0xBB))
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if report.KeyRecordedInDB {
+		t.Errorf("KeyRecordedInDB = true; the database held no key")
+	}
+	if got := setting(t, db, secret.KeyEncryption); got != "" {
+		t.Errorf("the rotation put the key into the database: %q", got)
+	}
+	if got := setting(t, db, secret.KeyEncryptionPrevious); got != "" {
+		t.Errorf("the rotation put the retired key into the database: %q", got)
+	}
+	if got := setting(t, db, secret.KeyEncryptionRotatedAt); got == "" {
+		t.Error("the rotation left no record of when it happened")
+	}
+	providers := readRows(t, db, "providers", []int64{1})
+	if got := open(t, b, providers[1]["api_key"]); got != "sk-provider-1" {
+		t.Errorf("provider api_key = %q", got)
 	}
 }
 
@@ -292,6 +348,9 @@ func TestRotateChangesNothingWhenAValueCannotBeOpened(t *testing.T) {
 	if got := setting(t, db, secret.KeyEncryptionPrevious); got != "" {
 		t.Errorf("encryption_key_previous row = %q", got)
 	}
+	if got := setting(t, db, secret.KeyEncryptionRotatedAt); got != "" {
+		t.Errorf("an aborted rotation recorded itself: %q", got)
+	}
 	bad, err := secret.CountUndecryptable(db, a)
 	if err != nil || len(bad) != 1 || bad["providers.api_key"] != 1 {
 		t.Errorf("CountUndecryptable = %v, %v", bad, err)
@@ -300,6 +359,33 @@ func TestRotateChangesNothingWhenAValueCannotBeOpened(t *testing.T) {
 	rows, err := secret.UndecryptableRows(db, a)
 	if want := map[string][]string{"providers.api_key": {"2"}}; err != nil || !reflect.DeepEqual(rows, want) {
 		t.Errorf("UndecryptableRows = %v, %v; want %v", rows, err, want)
+	}
+}
+
+// The keys of a provider's plan pool are stored under the master key too. One the active key cannot
+// open stops the rotation like any other value and is named by row.
+func TestRotateStopsOnAPoolAccountKeyItCannotOpen(t *testing.T) {
+	db, a := rotationDB(t)
+	stranger := storeOf(t, 0xCC)
+	if err := db.Exec(`UPDATE provider_accounts SET api_key = ? WHERE id = 1`, mustEncrypt(t, stranger, "lost")).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	report, err := secret.Rotate(context.Background(), db, nil, a, storeOf(t, 0xBB), keyOf(0xBB))
+	var undecryptable *secret.UndecryptableError
+	if !errors.As(err, &undecryptable) {
+		t.Fatalf("expected an UndecryptableError, got %v (report %+v)", err, report)
+	}
+	if undecryptable.Where != "provider_accounts:1.api_key" {
+		t.Errorf("Where = %q", undecryptable.Where)
+	}
+	rows, err := secret.UndecryptableRows(db, a)
+	if want := map[string][]string{"provider_accounts.api_key": {"1"}}; err != nil || !reflect.DeepEqual(rows, want) {
+		t.Errorf("UndecryptableRows = %v, %v; want %v", rows, err, want)
+	}
+	providers := readRows(t, db, "providers", []int64{1})
+	if got := open(t, a, providers[1]["api_key"]); got != "sk-provider-1" {
+		t.Errorf("a row was re-encrypted although the rotation aborted: %q", got)
 	}
 }
 

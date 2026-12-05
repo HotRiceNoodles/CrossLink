@@ -1,33 +1,24 @@
 package admin
 
 import (
-	"encoding/base64"
 	"net/http"
 	"testing"
 
 	"github.com/crosslink/internal/config"
-	"github.com/crosslink/internal/crypto"
 	"github.com/crosslink/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
-func stdProviderForTest(t *testing.T) crypto.CryptoProvider {
+func newSetupHandlerForTest(t *testing.T, db *gorm.DB) *SetupHandler {
 	t.Helper()
-	p, err := crypto.NewProvider("standard")
-	require.NoError(t, err)
-	return p
-}
-
-func newSetupHandlerForTest(t *testing.T, db *gorm.DB, cfg *config.Config) *SetupHandler {
-	return NewSetupHandler(db, cfg, stdProviderForTest(t), nil, nil)
+	return NewSetupHandler(db, nil)
 }
 
 func TestSetupApply_WritesAllRowsAndHotAppliesTimezone(t *testing.T) {
 	db := setupReadinessTestDB(t)
-	cfg := &config.Config{}
-	h := newSetupHandlerForTest(t, db, cfg)
+	h := newSetupHandlerForTest(t, db)
 	defer SetStatsTimezone("") // restore package state
 
 	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{
@@ -46,7 +37,7 @@ func TestSetupApply_WritesAllRowsAndHotAppliesTimezone(t *testing.T) {
 	assert.Contains(t, resp.Data.Applied, "gateway_base_url")
 	assert.Equal(t, "done", resp.Data.Applied["setup_wizard_status"])
 	assert.Contains(t, resp.Data.Applied, "setup_wizard_completed_at")
-	assert.False(t, resp.Data.RestartRecommended, "no key generated → no restart needed")
+	assert.NotContains(t, resp.Data.Applied, "encryption_key")
 
 	// Rows persisted.
 	for key, want := range map[string]string{
@@ -63,79 +54,35 @@ func TestSetupApply_WritesAllRowsAndHotAppliesTimezone(t *testing.T) {
 	assert.Equal(t, "Asia/Shanghai", statsTZName)
 }
 
-func TestSetupApply_GeneratesEncryptionKeyWhenKeyless(t *testing.T) {
+// The wizard used to mint the master key and store it in system_settings — next to the secrets
+// it protects. A caller that still asks for it is refused by name, and nothing is written.
+func TestSetupApply_RefusesToGenerateTheEncryptionKey(t *testing.T) {
 	db := setupReadinessTestDB(t)
-	// UI generation is an explicit opt-in (secret_manager.allow_wizard_generation,
-	// default false — see TestSetupApply_KeyGenerationRefusedWhenPolicyDisabled).
-	cfg := &config.Config{}
-	cfg.SecretManager.AllowWizardGeneration = true
-	h := newSetupHandlerForTest(t, db, cfg)
+	h := newSetupHandlerForTest(t, db)
 
 	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{
 		"generate_encryption_key": true,
 		"status":                  "done",
 	})
 	h.Apply(c)
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-	var row model.SystemSetting
-	require.NoError(t, db.Where("key = ?", "encryption_key").First(&row).Error)
-	raw, err := base64.StdEncoding.DecodeString(row.Value)
-	require.NoError(t, err)
-	assert.Len(t, raw, stdProviderForTest(t).CipherKeySize(), "32-byte AES key")
-
-	var resp struct {
-		Data setupApplyResult `json:"data"`
-	}
-	decodeResponse(t, w, &resp)
-	assert.True(t, resp.Data.RestartRecommended, "process booted keyless (encStore nil) → restart until watcher picks it up")
-	// Never leak the raw key in the response.
-	assert.Equal(t, "generated", resp.Data.Applied["encryption_key"])
-}
-
-func TestSetupApply_KeyGenerationRefusedWhenPolicyDisabled(t *testing.T) {
-	// Default policy: master keys are operator-provisioned (env/config), the
-	// wizard/settings-page entry is refused with 403 and nothing is written.
-	db := setupReadinessTestDB(t)
-	h := newSetupHandlerForTest(t, db, &config.Config{})
-
-	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{"generate_encryption_key": true, "status": "done"})
-	h.Apply(c)
-	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 
 	var body struct {
 		ErrorCode string `json:"error_code"`
+		Error     string `json:"error"`
 	}
 	decodeResponse(t, w, &body)
-	assert.Equal(t, ErrEncryptionKeyUiDisabled, body.ErrorCode)
+	assert.Equal(t, ErrInvalidRequest, body.ErrorCode)
+	assert.Contains(t, body.Error, "CL_ENCRYPTION_KEY")
 
 	var count int64
-	db.Model(&model.SystemSetting{}).Where("key = ?", "encryption_key").Count(&count)
-	assert.Zero(t, count, "no encryption_key row may be written when policy-disabled")
-}
-
-func TestSetupApply_KeyGenerationRefusedWhenKeyActive(t *testing.T) {
-	// Active via config key.
-	db := setupReadinessTestDB(t)
-	cfg := &config.Config{}
-	cfg.SecretManager.EncryptionKey = "dGVzdA=="
-	h := newSetupHandlerForTest(t, db, cfg)
-	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{"generate_encryption_key": true, "status": "done"})
-	h.Apply(c)
-	assert.Equal(t, http.StatusConflict, w.Code)
-
-	// Active via DB row.
-	db2 := setupReadinessTestDB(t)
-	require.NoError(t, db2.Create(&model.SystemSetting{Key: "encryption_key", Value: "dGVzdA=="}).Error)
-	h2 := newSetupHandlerForTest(t, db2, &config.Config{})
-	c2, w2 := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{"generate_encryption_key": true, "status": "done"})
-	h2.Apply(c2)
-	assert.Equal(t, http.StatusConflict, w2.Code)
+	db.Model(&model.SystemSetting{}).Count(&count)
+	assert.Zero(t, count, "a refused request writes nothing, not even the wizard status")
 }
 
 func TestSetupApply_Validation(t *testing.T) {
 	db := setupReadinessTestDB(t)
-	h := newSetupHandlerForTest(t, db, &config.Config{})
+	h := newSetupHandlerForTest(t, db)
 
 	cases := []struct {
 		name string
@@ -155,7 +102,7 @@ func TestSetupApply_Validation(t *testing.T) {
 
 func TestSetupApply_PendingStatusSetsWizardRetriable(t *testing.T) {
 	db := setupReadinessTestDB(t)
-	h := newSetupHandlerForTest(t, db, &config.Config{})
+	h := newSetupHandlerForTest(t, db)
 
 	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{"timezone": "UTC", "status": "pending"})
 	h.Apply(c)
@@ -170,7 +117,7 @@ func TestSetupApply_PendingStatusSetsWizardRetriable(t *testing.T) {
 
 func TestSetupSkip(t *testing.T) {
 	db := setupReadinessTestDB(t)
-	h := newSetupHandlerForTest(t, db, &config.Config{})
+	h := newSetupHandlerForTest(t, db)
 
 	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/skip", nil)
 	h.Skip(c)
@@ -191,7 +138,7 @@ func TestSetupApply_TimezoneHotApplyFallsBackOnInvalid(t *testing.T) {
 	defer SetStatsTimezone("")
 	SetStatsTimezone("")
 	db := setupReadinessTestDB(t)
-	h := newSetupHandlerForTest(t, db, &config.Config{})
+	h := newSetupHandlerForTest(t, db)
 	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{"timezone": "Mars/Olympus", "status": "done"})
 	h.Apply(c)
 	assert.Equal(t, http.StatusBadRequest, w.Code)

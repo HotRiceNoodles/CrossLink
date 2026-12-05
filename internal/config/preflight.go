@@ -124,10 +124,6 @@ func Preflight(cfg *Config) *PreflightReport {
 		add("CL_ENCRYPTION_KEY", "Master encryption key", PreflightError,
 			"not set — provider API keys cannot be encrypted",
 			fmt.Sprintf("generate: openssl rand -base64 %d  (store in your secret manager, back it up)", wantBytes))
-	case cfg.SecretManager.AllowWizardGeneration:
-		add("CL_ENCRYPTION_KEY", "Master encryption key", PreflightWarn,
-			"allow_wizard_generation is enabled — a wizard-generated key lives in the same DB as the ciphertexts",
-			"for production keep this false and provision the key via CL_ENCRYPTION_KEY")
 	default:
 		raw, err := base64.StdEncoding.DecodeString(key)
 		switch {

@@ -1,15 +1,10 @@
 package admin
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"net/http"
 	"time"
 
-	"github.com/crosslink/internal/config"
-	"github.com/crosslink/internal/crypto"
 	"github.com/crosslink/internal/model"
-	"github.com/crosslink/internal/secret"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -19,33 +14,34 @@ import (
 // All writes go to the KV table (docker-friendly, no yaml round-trip); the
 // stats timezone is hot-applied for the Go side, the DB session side picks
 // the row up on next restart (two-phase resolution in cmd/server/main.go).
+//
+// The master encryption key is not among them: it belongs to the deployment's
+// configuration (CL_ENCRYPTION_KEY, written by `crosslink init`), never to the
+// database that holds the ciphertexts.
 type SetupHandler struct {
 	db       *gorm.DB
-	cfg      *config.Config
-	cp       crypto.CryptoProvider
-	encStore *secret.EncryptedDBStore // startup snapshot: nil = process booted keyless
-	auditSvc *service.AuditService    // nil in Community
+	auditSvc *service.AuditService // nil in Community
 }
 
-func NewSetupHandler(db *gorm.DB, cfg *config.Config, cp crypto.CryptoProvider, encStore *secret.EncryptedDBStore, auditSvc *service.AuditService) *SetupHandler {
-	return &SetupHandler{db: db, cfg: cfg, cp: cp, encStore: encStore, auditSvc: auditSvc}
+func NewSetupHandler(db *gorm.DB, auditSvc *service.AuditService) *SetupHandler {
+	return &SetupHandler{db: db, auditSvc: auditSvc}
 }
 
 type setupApplyRequest struct {
-	Timezone              string `json:"timezone"`
-	BaseURL               string `json:"base_url"`
+	Timezone string `json:"timezone"`
+	BaseURL  string `json:"base_url"`
+	// GenerateEncryptionKey asked the wizard to mint a key server-side. That is
+	// gone: the key landed in system_settings, next to the secrets it protects.
+	// The field stays so such a request is refused by name, not ignored.
 	GenerateEncryptionKey bool   `json:"generate_encryption_key"`
 	Status                string `json:"status"` // done | pending
 }
 
 type setupApplyResult struct {
-	Applied            map[string]string `json:"applied"`
-	RestartRecommended bool              `json:"restart_recommended"`
+	Applied map[string]string `json:"applied"`
 }
 
-// Apply upserts all collected settings in one transaction, generates an
-// encryption key server-side when requested (refused when a key is already
-// active — Pro users rotate via /secrets/rotate-key), and hot-applies the
+// Apply upserts all collected settings in one transaction and hot-applies the
 // stats timezone. Status "pending" keeps the wizard retriable when the
 // provider commit failed but base settings should persist.
 func (h *SetupHandler) Apply(c *gin.Context) {
@@ -55,6 +51,14 @@ func (h *SetupHandler) Apply(c *gin.Context) {
 			h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
+	if input.GenerateEncryptionKey {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(map[string]any{"reason": "encryption_key_generation_removed"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest,
+			"the wizard no longer generates the encryption key: provide it at install time via CL_ENCRYPTION_KEY / secret_manager.encryption_key (`crosslink init` writes one), then restart")
 		return
 	}
 	if input.Status != "done" && input.Status != "pending" {
@@ -83,40 +87,6 @@ func (h *SetupHandler) Apply(c *gin.Context) {
 		input.BaseURL = baseURL
 	}
 
-	// Server-side key generation (never trust a client-supplied key). Refused
-	// when any key is already active — rotation is the Pro rotate-key flow —
-	// and when policy disables UI generation: the generated key is persisted
-	// in system_settings (same DB as the provider ciphertexts), so production
-	// keys must come from CL_ENCRYPTION_KEY / config yaml instead.
-	newKey := ""
-	if input.GenerateEncryptionKey {
-		if h.activeKeyExists() {
-			if h.auditSvc != nil {
-				h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(map[string]any{"reason": "encryption_key_active"}))
-			}
-			errorResp(c, http.StatusConflict, ErrEncryptionKeyActive,
-				"an encryption key is already active; use /secrets/rotate-key (Pro) to change it")
-			return
-		}
-		if !h.cfg.SecretManager.AllowWizardGeneration {
-			if h.auditSvc != nil {
-				h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(map[string]any{"reason": "wizard_generation_disabled"}))
-			}
-			errorResp(c, http.StatusForbidden, ErrEncryptionKeyUiDisabled,
-				"UI encryption-key generation is disabled by policy (secret_manager.allow_wizard_generation=false); provision the master key at install time via CL_ENCRYPTION_KEY / secret_manager.encryption_key")
-			return
-		}
-		raw := make([]byte, h.cp.CipherKeySize())
-		if _, err := rand.Read(raw); err != nil {
-			if h.auditSvc != nil {
-				h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(map[string]any{"reason": "key_generation_failed", "error": err.Error()}))
-			}
-			internalErr(c, err, "generate encryption key failed")
-			return
-		}
-		newKey = base64.StdEncoding.EncodeToString(raw)
-	}
-
 	applied := map[string]string{}
 	now := time.Now().UTC().Format(time.RFC3339)
 	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
@@ -131,12 +101,6 @@ func (h *SetupHandler) Apply(c *gin.Context) {
 				return err
 			}
 			applied["gateway_base_url"] = input.BaseURL
-		}
-		if newKey != "" {
-			if err := tx.Save(&model.SystemSetting{Key: "encryption_key", Value: newKey, UpdatedAt: time.Now().UTC()}).Error; err != nil {
-				return err
-			}
-			applied["encryption_key"] = "generated"
 		}
 		if err := tx.Save(&model.SystemSetting{Key: "setup_wizard_status", Value: input.Status, UpdatedAt: time.Now().UTC()}).Error; err != nil {
 			return err
@@ -164,14 +128,10 @@ func (h *SetupHandler) Apply(c *gin.Context) {
 		SetStatsTimezone(input.Timezone)
 	}
 
-	// A freshly generated key needs the watcher (or, pre-Task-5, a restart)
-	// to become the active store — surface that to the wizard UI.
-	restartRecommended := newKey != "" && h.encStore == nil
-
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(applied))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": setupApplyResult{Applied: applied, RestartRecommended: restartRecommended}})
+	c.JSON(http.StatusOK, gin.H{"data": setupApplyResult{Applied: applied}})
 }
 
 // Skip records that the wizard was dismissed without completion.
@@ -189,12 +149,4 @@ func (h *SetupHandler) Skip(c *gin.Context) {
 		h.auditSvc.LogFromContext(c, "system:setup_skip", "setting", "setup_wizard_status", "wizard", nil)
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "setup wizard skipped"})
-}
-
-func (h *SetupHandler) activeKeyExists() bool {
-	if h.cfg.SecretManager.EncryptionKey != "" {
-		return true
-	}
-	var row model.SystemSetting
-	return h.db.Where("system_settings.key = ?", "encryption_key").First(&row).Error == nil && row.Value != ""
 }

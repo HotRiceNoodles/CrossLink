@@ -140,24 +140,23 @@ admin:
   token_expiry: 24
 
 secret_manager:
-  # Master key for encrypting provider API keys: base64 of raw bytes —
-  # 32 bytes (AES) in standard mode / 16 bytes (SM4) in gm mode.
+  # Master key for encrypting provider API keys (and the other stored secrets): base64 of raw
+  # bytes — 32 bytes (AES) in standard mode / 16 bytes (SM4) in gm mode.
   # Generate: openssl rand -base64 32   (gm: openssl rand -base64 16)
-  # Provision at install time via env CL_ENCRYPTION_KEY or here; UI generation
-  # in the setup wizard is policy-disabled by default (see allow_wizard_generation).
+  # `crosslink init` writes one into the .env it produces; otherwise set it here or through env
+  # CL_ENCRYPTION_KEY. The key lives in the deployment's configuration only: no screen and no
+  # admin API generates or changes it, and nothing writes it to the database.
   encryption_key: "aU8za9Ezj+PMGvWr0F2YLb1oLiNxD7nEq4CbdWsP5ek="    # gm: 3DYiFuVMEbi77ENlkqyWqg==
-  # The key a rotation retired, decryption only: values written before the rotation — by an
-  # instance that had not reloaded yet, or while it ran — still open with it. `crosslink
-  # -rotate-encryption-key -yes` records it in system_settings (encryption_key_previous), so
-  # this is only for deployments that keep the key in the environment alone.
+  # The key the last rotation retired, decryption only: values written under it — by an instance
+  # that had not restarted yet, or while the service kept running through the rotation — still
+  # open with it. Keep it until a rotation done with the service stopped has moved them.
   # env: CL_PREVIOUS_ENCRYPTION_KEY
   # previous_encryption_key: ""
-  # Rotating to a new key: `crosslink -rotate-encryption-key` (check only; -yes to write) — it
-  # re-encrypts everything the old key encrypted. Changing encryption_key here alone does not.
+  # Rotating to a new key: `crosslink -rotate-encryption-key` (check only; -yes to write; the new
+  # key goes to a file named by -new-key-file / -new-key-out) — it re-encrypts everything the old
+  # key encrypted, then every instance restarts with the new key. Changing encryption_key alone
+  # does not.
   # cache_ttl: 5m              # TTL for resolved external secret references
-  # allow_wizard_generation: false   # eval/demo ONLY: re-enables the wizard's
-  #                                   "generate encryption key" entry (key lands
-  #                                   in the same DB as the ciphertexts)
 
 crypto:
   mode: standard          # standard (SHA-256/RSA/AES) or gm (SM3/SM2/SM4)
