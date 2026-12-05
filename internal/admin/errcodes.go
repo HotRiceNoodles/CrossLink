@@ -148,14 +148,9 @@ const (
 	ErrEncryptionNotEnabled = "encryption_not_enabled"
 
 	// Setup wizard
-	ErrSetupStatusInvalid  = "setup_status_invalid"
-	ErrTimezoneInvalid     = "timezone_invalid"
-	ErrBaseURLInvalid      = "base_url_invalid"
-	ErrEncryptionKeyActive = "encryption_key_active"
-	// UI-side master-key generation is policy-disabled
-	// (secret_manager.allow_wizard_generation=false): provision via
-	// CL_ENCRYPTION_KEY / config yaml at install time instead.
-	ErrEncryptionKeyUiDisabled = "encryption_key_ui_disabled"
+	ErrSetupStatusInvalid = "setup_status_invalid"
+	ErrTimezoneInvalid    = "timezone_invalid"
+	ErrBaseURLInvalid     = "base_url_invalid"
 
 	// File / upload
 	ErrFailedReadFile = "failed_read_file"

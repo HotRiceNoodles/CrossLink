@@ -15,15 +15,34 @@ import (
 	"gorm.io/datatypes"
 )
 
-const auditChannelSize = 1024
+const auditChannelSize = 4096
 const auditBatchSize = 50
 const auditFlushInterval = 2 * time.Second
+const auditSyncFallbackTimeout = 2 * time.Second
 
 type AuditService struct {
 	repo    *repository.AuditLogRepo
 	ch      chan *model.AuditLog
 	done    chan struct{}
 	retryWg sync.WaitGroup
+	// Per-batch write timeout and the pause before the single retry. Zero
+	// means the default; tests shorten them to exercise the shutdown path.
+	flushTimeout time.Duration
+	retryDelay   time.Duration
+}
+
+func (s *AuditService) writeTimeout() time.Duration {
+	if s.flushTimeout > 0 {
+		return s.flushTimeout
+	}
+	return 5 * time.Second
+}
+
+func (s *AuditService) pauseBeforeRetry() time.Duration {
+	if s.retryDelay > 0 {
+		return s.retryDelay
+	}
+	return time.Second
 }
 
 func NewAuditService(repo *repository.AuditLogRepo, ctx context.Context) *AuditService {
@@ -58,8 +77,22 @@ func (s *AuditService) Log(entry *model.AuditLog) {
 	case s.ch <- entry:
 		auditEventsTotal.WithLabelValues(entry.Action, entry.ResourceType).Inc()
 	default:
+		// Channel saturated: fall back to a bounded synchronous write so compliance
+		// audit records are not silently dropped under burst load.
+		if s.repo != nil {
+			syncCtx, cancel := context.WithTimeout(context.Background(), auditSyncFallbackTimeout)
+			err := s.repo.CreateBatch(syncCtx, []*model.AuditLog{entry})
+			cancel()
+			if err == nil {
+				auditEventsTotal.WithLabelValues(entry.Action, entry.ResourceType).Inc()
+				slog.Warn("audit log channel full, persisted entry via sync fallback", "action", entry.Action, "resource_type", entry.ResourceType)
+				return
+			}
+			slog.Error("audit log sync fallback failed, dropping entry", "action", entry.Action, "resource_type", entry.ResourceType, "error", err)
+		} else {
+			slog.Warn("audit log channel full, dropping entry", "action", entry.Action, "resource_type", entry.ResourceType)
+		}
 		auditDroppedTotal.WithLabelValues(entry.Action, entry.ResourceType).Inc()
-		slog.Warn("audit log channel full, dropping entry", "action", entry.Action, "resource_type", entry.ResourceType)
 	}
 }
 
@@ -127,16 +160,7 @@ func (s *AuditService) run(ctx context.Context) {
 				batch = batch[:0]
 			}
 		case <-ctx.Done():
-			for len(s.ch) > 0 {
-				batch = append(batch, <-s.ch)
-				if len(batch) >= auditBatchSize {
-					s.flush(batch, ctx)
-					batch = batch[:0]
-				}
-			}
-			if len(batch) > 0 {
-				s.flush(batch, ctx)
-			}
+			s.drain(ctx, &batch)
 			s.retryWg.Wait()
 			close(s.done)
 			return
@@ -144,8 +168,40 @@ func (s *AuditService) run(ctx context.Context) {
 	}
 }
 
-func (s *AuditService) flush(batch []*model.AuditLog, lifecycle context.Context) {
-	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// drain flushes what is left at shutdown: the entries already dequeued into
+// pending (an incomplete batch waiting for the next tick) plus whatever is
+// still queued. It stops at the first failed batch — the lifecycle context is
+// already done, so flush() cancels its retry at once and that batch is lost;
+// every later batch would meet the same store, and draining them would only
+// spend the stop grace. Whatever is left behind is counted as dropped.
+func (s *AuditService) drain(lifecycle context.Context, pending *[]*model.AuditLog) {
+	for len(*pending) > 0 || len(s.ch) > 0 {
+		for len(*pending) < auditBatchSize && len(s.ch) > 0 {
+			*pending = append(*pending, <-s.ch)
+		}
+		if !s.flush(*pending, lifecycle) {
+			s.abandonQueued()
+			return
+		}
+		*pending = (*pending)[:0]
+	}
+}
+
+func (s *AuditService) abandonQueued() {
+	dropped := 0
+	for len(s.ch) > 0 {
+		e := <-s.ch
+		auditDroppedTotal.WithLabelValues(e.Action, e.ResourceType).Inc()
+		dropped++
+	}
+	slog.Warn("audit shutdown drain abandoned, dropping queued entries", "count", dropped)
+}
+
+// flush writes one batch. It reports false when the write failed: the batch
+// goes to a single background retry, which is cancelled (entries dropped) if
+// the lifecycle context is already done — i.e. during the shutdown drain.
+func (s *AuditService) flush(batch []*model.AuditLog, lifecycle context.Context) bool {
+	flushCtx, cancel := context.WithTimeout(context.Background(), s.writeTimeout())
 	defer cancel()
 	if err := s.repo.CreateBatch(flushCtx, batch); err != nil {
 		retry := make([]*model.AuditLog, len(batch))
@@ -154,7 +210,7 @@ func (s *AuditService) flush(batch []*model.AuditLog, lifecycle context.Context)
 		go func() {
 			defer s.retryWg.Done()
 			select {
-			case <-time.After(time.Second):
+			case <-time.After(s.pauseBeforeRetry()):
 			case <-lifecycle.Done():
 				for _, e := range retry {
 					auditDroppedTotal.WithLabelValues(e.Action, e.ResourceType).Inc()
@@ -162,7 +218,7 @@ func (s *AuditService) flush(batch []*model.AuditLog, lifecycle context.Context)
 				slog.Warn("audit retry cancelled on shutdown, dropping entries", "count", len(retry))
 				return
 			}
-			retryCtx, retryCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			retryCtx, retryCancel := context.WithTimeout(context.Background(), s.writeTimeout())
 			defer retryCancel()
 			if err := s.repo.CreateBatch(retryCtx, retry); err != nil {
 				slog.Error("audit flush retry failed", "error", err, "count", len(retry))
@@ -172,7 +228,9 @@ func (s *AuditService) flush(batch []*model.AuditLog, lifecycle context.Context)
 				}
 			}
 		}()
+		return false
 	}
+	return true
 }
 
 func auditInt64(v any) int64 {

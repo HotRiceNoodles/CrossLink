@@ -742,6 +742,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.DELETE("/keys/:id", middleware.RequireAction(permCache, "key:delete"), handlers.Key.Delete)
 		adminGroup.POST("/keys/:id/regenerate", middleware.RequireAction(permCache, "key:regenerate"), handlers.Key.Regenerate)
 		adminGroup.POST("/keys/import", middleware.RequireAction(permCache, "key:import"), handlers.Key.Import)
+		adminGroup.POST("/keys/transfer", middleware.RequireAction(permCache, "key:update"), handlers.Key.Transfer)
 
 		// Usage
 		adminGroup.GET("/usage", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.List)
@@ -1251,6 +1252,20 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Phase 4: Cancel background goroutines
 	videoTaskSvc.Close()
 	appCancel()
+	// Flush the buffered audit trail while the store is still open (Phase 5).
+	// The wait is bounded — the stop grace is shared with the three phases above.
+	if ext != nil && ext.Deps != nil && ext.Deps.AuditSvc != nil {
+		flushed := make(chan struct{})
+		go func() {
+			ext.Deps.AuditSvc.Wait()
+			close(flushed)
+		}()
+		select {
+		case <-flushed:
+		case <-time.After(15 * time.Second):
+			slog.Warn("audit log flush timed out on shutdown; entries still buffered are lost")
+		}
+	}
 	calibSvc.Stop() // flush calibration EMA state and stop its loop
 
 	// Phase 5: Database cleanup

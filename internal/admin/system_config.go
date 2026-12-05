@@ -307,7 +307,7 @@ func (h *SystemHandler) GetInstallSummary(c *gin.Context) {
 	locked := map[string]string{
 		"CL_BILLING_CURRENCY": "locked once written — change requires redeployment",
 		"CL_CRYPTO_MODE":      "deployment decision — change requires redeployment",
-		"CL_ENCRYPTION_KEY":   "root key for encrypted secrets — rotate via the key-rotation flow, never by editing",
+		"CL_ENCRYPTION_KEY":   "root key for encrypted secrets — changed only by a rotation (`crosslink -rotate-encryption-key`), never by editing a running deployment",
 		"CL_ADMIN_JWT_SECRET": "changing it signs out every admin session",
 		"CL_ADMIN_PASSWORD":   "used once to seed the admin user; change it in the UI afterwards",
 	}

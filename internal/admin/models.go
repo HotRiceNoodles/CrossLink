@@ -137,6 +137,13 @@ func (h *ModelHandler) Create(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrModelExtensionInvalid, err.Error())
 		return
 	}
+	if err := router.ValidateFallbackSelfReference(input.ExtraConfig, input.ModelName); err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "model:create", "model", "", input.ModelName, service.AuditDetail(map[string]any{"reason": "model_extension_invalid", "error": err.Error()}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrModelExtensionInvalid, err.Error())
+		return
+	}
 	// supports_responses capability gate: the 3A flag on an adapter that
 	// cannot serve it (anthropic protocol) would silently no-op at runtime —
 	// fail the write instead (same no-silent-ignore principle).
@@ -340,6 +347,13 @@ func (h *ModelHandler) Update(c *gin.Context) {
 	// the loaded mapping's provider).
 	if input.ExtraConfig != nil {
 		if !h.validateResponsesCapability(c, input.ExtraConfig, m.ProviderID, orgID, "model:update", fmt.Sprintf("%d", id), m.ModelName) {
+			return
+		}
+		if err := router.ValidateFallbackSelfReference(input.ExtraConfig, m.ModelName); err != nil {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "model:update", "model", fmt.Sprintf("%d", id), m.ModelName, service.AuditDetail(map[string]any{"reason": "model_extension_invalid", "error": err.Error()}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrModelExtensionInvalid, err.Error())
 			return
 		}
 	}

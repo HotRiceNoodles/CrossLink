@@ -44,11 +44,6 @@ type ReadinessCheck struct {
 	DetailParams map[string]any `json:"detail_params,omitempty"`
 	FixHintKey   string         `json:"fix_hint_key,omitempty"`
 	FixAction    string         `json:"fix_action,omitempty"`
-	// UiGenerationAllowed is set only on the encryption_key check: whether the
-	// setup wizard / settings page may generate the master key
-	// (secret_manager.allow_wizard_generation). Frontends hide the UI entry
-	// and show config guidance when false.
-	UiGenerationAllowed *bool `json:"ui_generation_allowed,omitempty"`
 }
 
 type ReadinessSummary struct {
@@ -67,15 +62,15 @@ type ReadinessReport struct {
 }
 
 // withoutCheckDetails keeps what is shown to every signed-in user: the
-// dashboard banner and the setup wizard read the counts, each check's id and
-// severity, and whether the wizard may generate the master key. The rest of
-// a check — i18n keys, fix actions and DetailParams — carries deployment
-// figures (provider, key and plaintext-secret counts, timezone names) for the
-// settings page, which is the platform admin's (audit #31).
+// dashboard banner and the setup wizard read the counts and each check's id
+// and severity. The rest of a check — i18n keys, fix actions and DetailParams
+// — carries deployment figures (provider, key and plaintext-secret counts,
+// timezone names) for the settings page, which is the platform admin's
+// (audit #31).
 func (r *ReadinessReport) withoutCheckDetails() *ReadinessReport {
 	checks := make([]ReadinessCheck, 0, len(r.Checks))
 	for _, c := range r.Checks {
-		checks = append(checks, ReadinessCheck{ID: c.ID, Severity: c.Severity, UiGenerationAllowed: c.UiGenerationAllowed})
+		checks = append(checks, ReadinessCheck{ID: c.ID, Severity: c.Severity})
 	}
 	return &ReadinessReport{
 		GeneratedAt: r.GeneratedAt,
@@ -223,8 +218,6 @@ func (r *ReadinessChecker) Evaluate(ctx context.Context) (*ReadinessReport, erro
 
 func (r *ReadinessChecker) checkEncryptionKey(inp *readinessInputs) ReadinessCheck {
 	c := ReadinessCheck{ID: "encryption_key", TitleKey: "doctor.check.encryptionKey.title"}
-	uiAllowed := r.cfg.SecretManager.AllowWizardGeneration
-	c.UiGenerationAllowed = &uiAllowed
 	if r.encryptionActive(inp) {
 		c.Severity = SeverityOK
 		c.DetailKey = "doctor.check.encryptionKey.active"
@@ -238,15 +231,9 @@ func (r *ReadinessChecker) checkEncryptionKey(inp *readinessInputs) ReadinessChe
 		c.Severity = SeverityWarn
 		c.DetailKey = "doctor.check.encryptionKey.notConfigured"
 	}
-	if uiAllowed {
-		// Wizard can generate + hot-activate the key.
-		c.FixHintKey = "doctor.check.encryptionKey.hint"
-		c.FixAction = FixOpenWizard
-	} else {
-		// Policy: keys are provisioned by the operator via env/config — point
-		// there instead of the wizard.
-		c.FixHintKey = "doctor.check.encryptionKey.hintConfig"
-	}
+	// The key is the operator's to provide, in the deployment's configuration;
+	// nothing in the console can mint it.
+	c.FixHintKey = "doctor.check.encryptionKey.hintConfig"
 	return c
 }
 

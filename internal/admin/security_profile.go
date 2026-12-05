@@ -2,12 +2,14 @@ package admin
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/license"
+	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -88,29 +90,57 @@ func (h *GuardrailHandler) saveProfile(c *gin.Context) {
 		guardrail.ProfileContent
 		Revision int64 `json:"revision"`
 	}
+	isCreate := c.Param("id") == ""
+	auditAction := "security_profile:update"
+	if isCreate {
+		auditAction = "security_profile:create"
+	}
 	if err := c.ShouldBindJSON(&input); err != nil || strings.TrimSpace(input.Name) == "" || strings.TrimSpace(input.Purpose) == "" {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, auditAction, "security_profile", c.Param("id"), input.Name, service.AuditDetail(map[string]any{"reason": ErrInvalidRequest}))
+		}
 		errorResp(c, 400, ErrInvalidRequest, "请填写名称和应用用途")
 		return
 	}
 	p := guardrail.SecurityProfile{OrgID: GetOrgID(c), Revision: 1, ProfileContent: input.ProfileContent}
 	db := h.db.WithContext(c.Request.Context())
-	if c.Param("id") == "" {
+	if isCreate {
 		if err := db.Create(&p).Error; err != nil {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, auditAction, "security_profile", "", p.Name, service.AuditDetail(map[string]any{"reason": "create_failed", "error": err.Error()}))
+			}
 			internalErr(c, err, "create profile")
 			return
+		}
+		if h.auditSvc != nil {
+			h.auditSvc.LogFromContext(c, auditAction, "security_profile", fmt.Sprintf("%d", p.ID), p.Name, service.AuditDetail(map[string]any{
+				"after": map[string]any{"name": p.Name, "purpose": p.Purpose, "revision": p.Revision},
+			}))
 		}
 		c.JSON(201, gin.H{"data": p})
 		return
 	}
-	result := db.Model(&p).Where("id=? AND org_id=? AND revision=?", parseID(c.Param("id")), p.OrgID, input.Revision).
+	profileID := parseID(c.Param("id"))
+	result := db.Model(&p).Where("id=? AND org_id=? AND revision=?", profileID, p.OrgID, input.Revision).
 		Updates(map[string]any{"name": input.Name, "purpose": input.Purpose, "allowed_tasks": input.AllowedTasks, "forbidden": input.Forbidden, "data_boundary": input.DataBoundary, "revision": gorm.Expr("revision+1")})
 	if result.Error != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, auditAction, "security_profile", fmt.Sprintf("%d", profileID), input.Name, service.AuditDetail(map[string]any{"reason": "update_failed", "error": result.Error.Error()}))
+		}
 		internalErr(c, result.Error, "save profile")
 		return
 	}
 	if result.RowsAffected != 1 {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, auditAction, "security_profile", fmt.Sprintf("%d", profileID), input.Name, service.AuditDetail(map[string]any{"reason": "version_conflict", "revision": input.Revision}))
+		}
 		c.JSON(409, gin.H{"error": "版本已变化，请刷新"})
 		return
+	}
+	if h.auditSvc != nil {
+		h.auditSvc.LogFromContext(c, auditAction, "security_profile", fmt.Sprintf("%d", profileID), input.Name, service.AuditDetail(map[string]any{
+			"after": map[string]any{"name": input.Name, "purpose": input.Purpose, "revision": input.Revision + 1},
+		}))
 	}
 	c.JSON(200, gin.H{"revision": input.Revision + 1})
 }
@@ -120,13 +150,17 @@ func (h *GuardrailHandler) publishProfile(c *gin.Context) {
 		Revision int64 `json:"revision" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:publish", "security_profile", c.Param("id"), "", service.AuditDetail(map[string]any{"reason": ErrInvalidRequest}))
+		}
 		errorResp(c, 400, ErrInvalidRequest, "缺少草稿版本")
 		return
 	}
+	profileID := parseID(c.Param("id"))
 	var version guardrail.SecurityProfileVersion
 	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var p guardrail.SecurityProfile
-		if err := tx.Where("id=? AND org_id=? AND revision=?", parseID(c.Param("id")), GetOrgID(c), input.Revision).Take(&p).Error; err != nil {
+		if err := tx.Where("id=? AND org_id=? AND revision=?", profileID, GetOrgID(c), input.Revision).Take(&p).Error; err != nil {
 			return err
 		}
 		published := p.Published + 1
@@ -141,12 +175,24 @@ func (h *GuardrailHandler) publishProfile(c *gin.Context) {
 		return tx.Create(&version).Error
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, errVersionConflict) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:publish", "security_profile", fmt.Sprintf("%d", profileID), "", service.AuditDetail(map[string]any{"reason": "version_conflict", "revision": input.Revision}))
+		}
 		c.JSON(409, gin.H{"error": "版本已变化，请刷新"})
 		return
 	}
 	if err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:publish", "security_profile", fmt.Sprintf("%d", profileID), "", service.AuditDetail(map[string]any{"reason": "publish_failed", "error": err.Error()}))
+		}
 		internalErr(c, err, "publish profile")
 		return
+	}
+	if h.auditSvc != nil {
+		h.auditSvc.LogFromContext(c, "security_profile:publish", "security_profile", fmt.Sprintf("%d", version.ProfileID), version.Name, service.AuditDetail(map[string]any{
+			"version":  version.Version,
+			"revision": input.Revision + 1,
+		}))
 	}
 	c.JSON(200, gin.H{"data": version})
 }
@@ -168,10 +214,14 @@ func (h *GuardrailHandler) bindProfile(c *gin.Context) {
 		IDs       []int64 `json:"api_key_ids" binding:"required,min=1"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil || *in.ProfileID < 0 {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:bind", "security_profile", "", "", service.AuditDetail(map[string]any{"reason": ErrInvalidRequest}))
+		}
 		errorResp(c, 400, ErrInvalidRequest, "请选择配置和 API Key")
 		return
 	}
 	org := GetOrgID(c)
+	var profileName string
 	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var ids []int64
 		if err := manageableKeys(c, tx, org).Where("id IN ?", in.IDs).Order("id").Clauses(clause.Locking{Strength: "UPDATE"}).Pluck("id", &ids).Error; err != nil {
@@ -187,6 +237,7 @@ func (h *GuardrailHandler) bindProfile(c *gin.Context) {
 		if err := tx.Where("org_id=? AND published>0", org).First(&profile, *in.ProfileID).Error; err != nil {
 			return err
 		}
+		profileName = profile.Name
 		for _, id := range ids {
 			b := guardrail.SecurityProfileBinding{APIKeyID: id, ProfileID: profile.ID}
 			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "api_key_id"}}, DoUpdates: clause.AssignmentColumns([]string{"profile_id"})}).Create(&b).Error; err != nil {
@@ -196,12 +247,25 @@ func (h *GuardrailHandler) bindProfile(c *gin.Context) {
 		return nil
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:bind", "security_profile", fmt.Sprintf("%d", *in.ProfileID), "", service.AuditDetail(map[string]any{"reason": ErrInvalidRequest, "api_key_ids": in.IDs}))
+		}
 		errorResp(c, 400, ErrInvalidRequest, "配置未发布或 API Key 不可用")
 		return
 	}
 	if err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:bind", "security_profile", fmt.Sprintf("%d", *in.ProfileID), "", service.AuditDetail(map[string]any{"reason": "bind_failed", "error": err.Error()}))
+		}
 		internalErr(c, err, "bind profile")
 		return
+	}
+	if h.auditSvc != nil {
+		h.auditSvc.LogFromContext(c, "security_profile:bind", "security_profile", fmt.Sprintf("%d", *in.ProfileID), profileName, service.AuditDetail(map[string]any{
+			"profile_id":  *in.ProfileID,
+			"api_key_ids": in.IDs,
+			"unbind":      *in.ProfileID == 0,
+		}))
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -214,11 +278,13 @@ func (h *GuardrailHandler) deleteProfile(c *gin.Context) {
 	id := parseID(c.Param("id"))
 	org := GetOrgID(c)
 	var bound int64
+	var deletedName string
 	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var p guardrail.SecurityProfile
 		if err := tx.Where("org_id=? AND id=?", org, id).Clauses(clause.Locking{Strength: "UPDATE"}).Take(&p).Error; err != nil {
 			return err
 		}
+		deletedName = p.Name
 		if err := tx.Model(&guardrail.SecurityProfileBinding{}).Where("profile_id=?", id).Count(&bound).Error; err != nil {
 			return err
 		}
@@ -231,16 +297,30 @@ func (h *GuardrailHandler) deleteProfile(c *gin.Context) {
 		return tx.Delete(&p).Error
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:delete", "security_profile", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": ErrNotFound}))
+		}
 		errorResp(c, 404, ErrNotFound, "配置不存在")
 		return
 	}
 	if errors.Is(err, errProfileBound) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:delete", "security_profile", fmt.Sprintf("%d", id), deletedName, service.AuditDetail(map[string]any{"reason": "profile_bound", "bound_key_count": bound}))
+		}
 		c.JSON(http.StatusConflict, gin.H{"error": "仍有 " + strconv.FormatInt(bound, 10) + " 把 Key 绑定该配置，请先在密钥列表解绑"})
 		return
 	}
 	if err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "security_profile:delete", "security_profile", fmt.Sprintf("%d", id), deletedName, service.AuditDetail(map[string]any{"reason": "delete_failed", "error": err.Error()}))
+		}
 		internalErr(c, err, "delete profile")
 		return
+	}
+	if h.auditSvc != nil {
+		h.auditSvc.LogFromContext(c, "security_profile:delete", "security_profile", fmt.Sprintf("%d", id), deletedName, service.AuditDetail(map[string]any{
+			"before": map[string]any{"id": id, "name": deletedName},
+		}))
 	}
 	c.Status(http.StatusNoContent)
 }

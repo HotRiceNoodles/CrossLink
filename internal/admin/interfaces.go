@@ -11,7 +11,9 @@ import (
 // UserRepository defines the repository methods needed by UserHandler.
 type UserRepository interface {
 	GetByID(ctx context.Context, id int64) (*model.User, error)
+	// List hides disabled users; ListAll is the opt-in view that keeps them.
 	List(ctx context.Context) ([]model.User, error)
+	ListAll(ctx context.Context) ([]model.User, error)
 	Create(ctx context.Context, user *model.User) error
 	Update(ctx context.Context, user *model.User) error
 	Delete(ctx context.Context, id int64) error
@@ -47,6 +49,9 @@ type BudgetService interface {
 type KeyService interface {
 	GetByID(ctx context.Context, orgID int64, id int64) (*model.APIKey, error)
 	ListByCreator(ctx context.Context, userID int64) ([]model.APIKey, error)
+	ListByCreatorScoped(ctx context.Context, orgID, userID int64) ([]model.APIKey, error)
+	DisableByCreator(ctx context.Context, orgID, creatorID int64) ([]model.APIKey, error)
+	TransferKeys(ctx context.Context, orgID int64, keyIDs []int64, targetUserID int64, targetUsername string, targetTeamID *int64) ([]model.APIKey, error)
 	List(ctx context.Context, orgID int64) ([]model.APIKey, error)
 	ListByTeam(ctx context.Context, teamID int64) ([]model.APIKey, error)
 	Create(ctx context.Context, input *service.CreateKeyInput) (*service.CreateKeyResult, error)

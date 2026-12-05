@@ -204,7 +204,66 @@ func ValidateModelExtensionConfig(raw json.RawMessage) error {
 	if err := validateCachePricing(raw); err != nil {
 		return err
 	}
+	if err := validateFallbackModels(raw); err != nil {
+		return err
+	}
 	return validateRetryConfig(raw)
+}
+
+// validateFallbackModels checks the cross-model fallback chain of a mapping's
+// extra_config (read by FallbackEngine.ExpandFallbackRoutes as a plain list of
+// names): a list of non-blank, distinct model names. A mis-shaped value is
+// refused rather than skipped — a chain that silently never fires is a
+// resilience hole. Decoded as `any` for the same reason as validateRetryConfig.
+func validateFallbackModels(raw json.RawMessage) error {
+	var cfg struct {
+		FallbackModels any `json:"fallback_models"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil // unreachable with `any` fields; same lane rule as the caller
+	}
+	switch v := cfg.FallbackModels.(type) {
+	case nil:
+		return nil
+	case []any:
+		seen := make(map[string]struct{}, len(v))
+		for _, item := range v {
+			name, ok := item.(string)
+			if !ok || strings.TrimSpace(name) == "" {
+				return fmt.Errorf("fallback_models: every entry must be a non-blank model name (got %v)", item)
+			}
+			if _, dup := seen[name]; dup {
+				return fmt.Errorf("fallback_models: duplicate entry %q", name)
+			}
+			seen[name] = struct{}{}
+		}
+		return nil
+	default:
+		return fmt.Errorf("fallback_models: must be a list of model names (got %T)", cfg.FallbackModels)
+	}
+}
+
+// ValidateFallbackSelfReference refuses a mapping whose fallback chain names
+// its own model_name: the chain is resolved by name, so that entry leads back
+// to this mapping (and its siblings) and never leaves the model. modelName is
+// the mapping's own virtual name; the shape of the chain is checked separately
+// by ValidateModelExtensionConfig.
+func ValidateFallbackSelfReference(raw json.RawMessage, modelName string) error {
+	if modelName == "" {
+		return nil
+	}
+	var cfg struct {
+		FallbackModels []string `json:"fallback_models"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil
+	}
+	for _, name := range cfg.FallbackModels {
+		if name == modelName {
+			return fmt.Errorf("fallback_models: %q is this mapping's own model_name; name a different model", modelName)
+		}
+	}
+	return nil
 }
 
 // validateCachePricing checks the cache price multipliers of a mapping's

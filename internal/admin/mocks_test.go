@@ -29,17 +29,20 @@ func (m *mockTeamRepo) ListByUserID(ctx context.Context, userID int64) ([]model.
 
 // mockKeySvc implements KeyService for testing.
 type mockKeySvc struct {
-	getByIDFn       func(ctx context.Context, orgID int64, id int64) (*model.APIKey, error)
-	listByCreatorFn func(ctx context.Context, userID int64) ([]model.APIKey, error)
-	listFn          func(ctx context.Context, orgID int64) ([]model.APIKey, error)
-	listByTeamFn    func(ctx context.Context, teamID int64) ([]model.APIKey, error)
-	createFn        func(ctx context.Context, input *service.CreateKeyInput) (*service.CreateKeyResult, error)
-	updateFn        func(ctx context.Context, key *model.APIKey) error
-	deleteFn        func(ctx context.Context, id int64) error
-	rotateFn        func(ctx context.Context, apiKeyID int64, gracePeriod time.Duration) (*service.RotateResult, error)
-	regenerateFn    func(ctx context.Context, id int64) (*service.CreateKeyResult, error)
-	importFn        func(ctx context.Context, input *service.ImportKeysInput) []service.ImportKeyResult
-	listHashesFn    func(ctx context.Context, apiKeyID int64) ([]model.APIKeyHash, error)
+	getByIDFn             func(ctx context.Context, orgID int64, id int64) (*model.APIKey, error)
+	listByCreatorFn       func(ctx context.Context, userID int64) ([]model.APIKey, error)
+	listByCreatorScopedFn func(ctx context.Context, orgID, userID int64) ([]model.APIKey, error)
+	disableByCreatorFn    func(ctx context.Context, orgID, creatorID int64) ([]model.APIKey, error)
+	transferKeysFn        func(ctx context.Context, orgID int64, keyIDs []int64, targetUserID int64, targetUsername string, targetTeamID *int64) ([]model.APIKey, error)
+	listFn                func(ctx context.Context, orgID int64) ([]model.APIKey, error)
+	listByTeamFn          func(ctx context.Context, teamID int64) ([]model.APIKey, error)
+	createFn              func(ctx context.Context, input *service.CreateKeyInput) (*service.CreateKeyResult, error)
+	updateFn              func(ctx context.Context, key *model.APIKey) error
+	deleteFn              func(ctx context.Context, id int64) error
+	rotateFn              func(ctx context.Context, apiKeyID int64, gracePeriod time.Duration) (*service.RotateResult, error)
+	regenerateFn          func(ctx context.Context, id int64) (*service.CreateKeyResult, error)
+	importFn              func(ctx context.Context, input *service.ImportKeysInput) []service.ImportKeyResult
+	listHashesFn          func(ctx context.Context, apiKeyID int64) ([]model.APIKeyHash, error)
 }
 
 func (m *mockKeySvc) GetByID(ctx context.Context, orgID int64, id int64) (*model.APIKey, error) {
@@ -48,6 +51,30 @@ func (m *mockKeySvc) GetByID(ctx context.Context, orgID int64, id int64) (*model
 
 func (m *mockKeySvc) ListByCreator(ctx context.Context, userID int64) ([]model.APIKey, error) {
 	return m.listByCreatorFn(ctx, userID)
+}
+
+func (m *mockKeySvc) ListByCreatorScoped(ctx context.Context, orgID, userID int64) ([]model.APIKey, error) {
+	if m.listByCreatorScopedFn != nil {
+		return m.listByCreatorScopedFn(ctx, orgID, userID)
+	}
+	if m.listByCreatorFn != nil {
+		return m.listByCreatorFn(ctx, userID)
+	}
+	return nil, nil
+}
+
+func (m *mockKeySvc) DisableByCreator(ctx context.Context, orgID, creatorID int64) ([]model.APIKey, error) {
+	if m.disableByCreatorFn != nil {
+		return m.disableByCreatorFn(ctx, orgID, creatorID)
+	}
+	return nil, nil
+}
+
+func (m *mockKeySvc) TransferKeys(ctx context.Context, orgID int64, keyIDs []int64, targetUserID int64, targetUsername string, targetTeamID *int64) ([]model.APIKey, error) {
+	if m.transferKeysFn != nil {
+		return m.transferKeysFn(ctx, orgID, keyIDs, targetUserID, targetUsername, targetTeamID)
+	}
+	return nil, nil
 }
 
 func (m *mockKeySvc) List(ctx context.Context, orgID int64) ([]model.APIKey, error) {

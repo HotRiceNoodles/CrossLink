@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
 	"github.com/gin-gonic/gin"
@@ -99,7 +98,7 @@ func TestProviderUpdate_URLPolicy(t *testing.T) {
 func TestSetupApply_URLPolicy(t *testing.T) {
 	apply := func(t *testing.T) int {
 		db := setupReadinessTestDB(t)
-		h := newSetupHandlerForTest(t, db, &config.Config{})
+		h := newSetupHandlerForTest(t, db)
 		defer SetStatsTimezone("")
 		c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{
 			"timezone": "Asia/Shanghai",

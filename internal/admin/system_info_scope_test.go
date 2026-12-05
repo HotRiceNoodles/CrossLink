@@ -81,9 +81,6 @@ func TestReadinessHandler_CheckDetailsOnlyForPlatformAdmin(t *testing.T) {
 			assert.NotZero(t, resp.Data.Summary)
 			assert.Equal(t, len(resp.Data.Checks),
 				resp.Data.Summary.Danger+resp.Data.Summary.Warn+resp.Data.Summary.Info+resp.Data.Summary.OK)
-			enc := findCheck(&resp.Data, "encryption_key")
-			require.NotNil(t, enc)
-			assert.NotNil(t, enc.UiGenerationAllowed)
 			assert.NotEmpty(t, resp.Data.Tier)
 
 			providers := findCheck(&resp.Data, "providers_configured")

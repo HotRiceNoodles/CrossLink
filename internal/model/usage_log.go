@@ -8,7 +8,7 @@ import (
 
 type UsageLog struct {
 	ID        int64  `gorm:"primaryKey" json:"id"`
-	RequestID string `gorm:"size:64;not null" json:"request_id"`
+	RequestID string `gorm:"size:64;not null;index" json:"request_id"`
 	// EventID is the stable idempotency key of the billing event: minted once
 	// per UsageEntry at submit time and carried through the disk spool, so a
 	// replay of an already-committed row collides on the unique index and is

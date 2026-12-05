@@ -58,9 +58,25 @@ func (r *UserRepo) UpdateColumnsByID(ctx context.Context, id int64, cols map[str
 	return r.db.WithContext(ctx).Model(&model.User{}).Where("id = ?", id).Updates(cols).Error
 }
 
+// List returns enabled users only: pickers and assignment targets must not
+// offer a disabled account.
 func (r *UserRepo) List(ctx context.Context) ([]model.User, error) {
+	return r.list(ctx, "status = 1")
+}
+
+// ListAll also returns disabled users. Re-enabling one is an edit on its row,
+// so the user-management page has to be able to see them.
+func (r *UserRepo) ListAll(ctx context.Context) ([]model.User, error) {
+	return r.list(ctx, "")
+}
+
+func (r *UserRepo) list(ctx context.Context, statusCond string) ([]model.User, error) {
 	var users []model.User
-	err := r.db.WithContext(ctx).Preload("Role").Where("status = 1").Order("created_at DESC").Find(&users).Error
+	q := r.db.WithContext(ctx).Preload("Role")
+	if statusCond != "" {
+		q = q.Where(statusCond)
+	}
+	err := q.Order("created_at DESC").Find(&users).Error
 	if err != nil {
 		return users, err
 	}
