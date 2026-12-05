@@ -70,24 +70,12 @@ const activeStatus int16 = 1
 func (h *PortalUsageHandler) GetUsage(c *gin.Context) {
 	key := middleware.GetAPIKeyFromContext(c)
 	if key == nil {
-		c.JSON(http.StatusForbidden, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "permission_error",
-				"message": "usage query requires a database-managed api key",
-			},
-		})
+		middleware.WriteError(c, http.StatusForbidden, "permission_error", "usage query requires a database-managed api key")
 		return
 	}
 
 	if h.budgetSvc == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "service_unavailable",
-				"message": "budget service not enabled",
-			},
-		})
+		middleware.WriteError(c, http.StatusServiceUnavailable, "service_unavailable", "budget service not enabled")
 		return
 	}
 

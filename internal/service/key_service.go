@@ -317,6 +317,53 @@ func (s *KeyService) ListByCreator(ctx context.Context, userID int64) ([]model.A
 	return s.repo.ListByCreatorID(ctx, userID)
 }
 
+func (s *KeyService) ListByCreatorScoped(ctx context.Context, orgID, userID int64) ([]model.APIKey, error) {
+	return s.repo.ListByCreatorIDScoped(ctx, orgID, userID)
+}
+
+// DisableByCreator disables all active API keys created by creatorID within
+// orgID and evicts both primary and rotated grace-period hashes from Redis.
+func (s *KeyService) DisableByCreator(ctx context.Context, orgID, creatorID int64) ([]model.APIKey, error) {
+	keys, err := s.repo.DisableByCreatorID(ctx, orgID, creatorID)
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		s.invalidateAllHashes(ctx, k)
+	}
+	return keys, nil
+}
+
+// TransferKeys reassigns ownership (and optionally team) of the given API keys
+// and evicts their auth cache entries so team-scoped admission reflects changes immediately.
+func (s *KeyService) TransferKeys(ctx context.Context, orgID int64, keyIDs []int64, targetUserID int64, targetUsername string, targetTeamID *int64) ([]model.APIKey, error) {
+	keys, err := s.repo.TransferOwnership(ctx, orgID, keyIDs, targetUserID, targetUsername, targetTeamID)
+	if err != nil {
+		return nil, err
+	}
+	for _, k := range keys {
+		s.invalidateAllHashes(ctx, k)
+	}
+	return keys, nil
+}
+
+func (s *KeyService) invalidateAllHashes(ctx context.Context, key model.APIKey) {
+	s.invalidateCache(ctx, key.KeyHash)
+	if s.hashRepo == nil {
+		return
+	}
+	hashes, err := s.hashRepo.ListByAPIKeyID(ctx, key.ID)
+	if err != nil {
+		slog.Warn("list api key hashes for cache invalidation failed", "key_id", key.ID, "error", err)
+		return
+	}
+	for _, h := range hashes {
+		if h.KeyHash != key.KeyHash {
+			s.invalidateCache(ctx, h.KeyHash)
+		}
+	}
+}
+
 func (s *KeyService) GetByID(ctx context.Context, orgID int64, id int64) (*model.APIKey, error) {
 	return s.repo.GetByID(ctx, orgID, id)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -115,15 +116,9 @@ func reserveEstimate(c *gin.Context, budgetSvc *service.BudgetService, estimate 
 		// were already refunded inside ReserveForRequestE.
 		c.Set("budget_enforcement_unavailable", true)
 		c.Set("skip_call_count", true)
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "budget_enforcement_unavailable",
-				"message": "budget counters are temporarily unavailable; request rejected rather than admitted without an atomic reservation (fail-closed)",
-				"scope":   exceededScope,
-			},
-		})
-		c.Abort()
+		middleware.WriteErrorWith(c, http.StatusServiceUnavailable, "budget_enforcement_unavailable",
+			"budget counters are temporarily unavailable; request rejected rather than admitted without an atomic reservation (fail-closed)",
+			gin.H{"scope": exceededScope})
 		return false
 	}
 	if exceededScope != "" {
@@ -132,11 +127,7 @@ func reserveEstimate(c *gin.Context, budgetSvc *service.BudgetService, estimate 
 		// before the upstream call, so ReportBudgetUsage must not reconcile again.
 		c.Set("budget_exceeded", true)
 		c.Set("skip_call_count", true) // rejected before any upstream work — same rule as the middleware-level check
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "budget_exceeded", "message": fmt.Sprintf("%s budget would be exceeded by this request", exceededScope)},
-		})
-		c.Abort()
+		middleware.WriteError(c, http.StatusTooManyRequests, "budget_exceeded", fmt.Sprintf("%s budget would be exceeded by this request", exceededScope))
 		return false
 	}
 	c.Set("budget_reservations", res)

@@ -19,6 +19,7 @@ import (
 type KeyHandler struct {
 	keySvc   KeyService
 	teamRepo TeamRepository
+	userRepo UserRepository
 	rdb      *redis.Client
 	auditSvc *service.AuditService
 }
@@ -30,6 +31,11 @@ var OnKeyCreated func(keyName, email, rawKey, lang string)
 
 func NewKeyHandler(keySvc KeyService, teamRepo TeamRepository, rdb *redis.Client, auditSvc *service.AuditService) *KeyHandler {
 	return &KeyHandler{keySvc: keySvc, teamRepo: teamRepo, rdb: rdb, auditSvc: auditSvc}
+}
+
+func (h *KeyHandler) WithUserRepo(userRepo UserRepository) *KeyHandler {
+	h.userRepo = userRepo
+	return h
 }
 
 // checkKeyOwnership verifies the caller has access to the key.
@@ -503,6 +509,117 @@ func (h *KeyHandler) Import(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"created": created,
 		"results": results,
+	}})
+}
+
+// Transfer reassigns ownership (and optionally team) of one or more API keys
+// to another active user in the same organization.
+func (h *KeyHandler) Transfer(c *gin.Context) {
+	var input struct {
+		KeyIDs       []int64 `json:"key_ids" binding:"required,min=1,max=200"`
+		TargetUserID int64   `json:"target_user_id" binding:"required,gt=0"`
+		TargetTeamID *int64  `json:"target_team_id"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:transfer", "key", "", "", service.AuditDetail(map[string]any{"reason": ErrInvalidRequest, "error": err.Error()}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
+	if h.userRepo == nil {
+		errorResp(c, http.StatusServiceUnavailable, ErrInvalidRequest, "user repository unavailable")
+		return
+	}
+	orgID := GetOrgID(c)
+	targetUser, err := h.userRepo.GetByID(c.Request.Context(), input.TargetUserID)
+	if err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:transfer", "key", "", "", service.AuditDetail(map[string]any{"reason": ErrUserNotFound, "target_user_id": input.TargetUserID}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrUserNotFound, "target user not found")
+		return
+	}
+	if targetUser.Status != 1 {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:transfer", "key", "", targetUser.Username, service.AuditDetail(map[string]any{"reason": "target_user_disabled", "target_user_id": input.TargetUserID}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "target user is disabled")
+		return
+	}
+	if orgID != 0 && (targetUser.OrgID == nil || *targetUser.OrgID != orgID) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:transfer", "key", "", targetUser.Username, service.AuditDetail(map[string]any{"reason": ErrInsufficientPermissions}))
+		}
+		errorResp(c, http.StatusForbidden, ErrInsufficientPermissions, "target user is not in the same organization")
+		return
+	}
+	if input.TargetTeamID != nil && *input.TargetTeamID > 0 && h.teamRepo != nil {
+		team, err := h.teamRepo.GetByID(c.Request.Context(), *input.TargetTeamID)
+		if err != nil || (orgID != 0 && (team.OrgID == nil || *team.OrgID != orgID)) {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "key:transfer", "key", "", "", service.AuditDetail(map[string]any{"reason": "invalid_target_team", "target_team_id": *input.TargetTeamID}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "target team not found in organization")
+			return
+		}
+	}
+
+	seen := make(map[int64]struct{}, len(input.KeyIDs))
+	dedupIDs := make([]int64, 0, len(input.KeyIDs))
+	for _, id := range input.KeyIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		key, err := h.keySvc.GetByID(c.Request.Context(), orgID, id)
+		if err != nil {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "key:transfer", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": ErrKeyNotFound}))
+			}
+			errorResp(c, http.StatusNotFound, ErrKeyNotFound, "api key not found")
+			return
+		}
+		if !h.checkKeyOwnership(c, key) {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "key:transfer", "key", fmt.Sprintf("%d", id), key.Name, service.AuditDetail(map[string]any{"reason": ErrInsufficientPermissions}))
+			}
+			errorResp(c, http.StatusForbidden, ErrInsufficientPermissions, "insufficient permissions to transfer key")
+			return
+		}
+		dedupIDs = append(dedupIDs, id)
+	}
+	if len(dedupIDs) == 0 {
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "no valid key_ids provided")
+		return
+	}
+
+	transferred, err := h.keySvc.TransferKeys(c.Request.Context(), orgID, dedupIDs, targetUser.ID, targetUser.Username, input.TargetTeamID)
+	if err != nil {
+		internalErr(c, err, "transfer api keys failed")
+		return
+	}
+	ids := make([]int64, len(transferred))
+	for i, k := range transferred {
+		ids[i] = k.ID
+	}
+	if h.auditSvc != nil {
+		h.auditSvc.LogFromContext(c, "key:transfer", "key", "", targetUser.Username, service.AuditDetail(map[string]any{
+			"key_ids":         ids,
+			"target_user_id":  targetUser.ID,
+			"target_username": targetUser.Username,
+			"target_team_id":  input.TargetTeamID,
+			"transferred":     len(transferred),
+		}))
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"transferred":     len(transferred),
+		"key_ids":         ids,
+		"target_user_id":  targetUser.ID,
+		"target_username": targetUser.Username,
 	}})
 }
 

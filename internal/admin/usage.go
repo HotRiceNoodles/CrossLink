@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/crosslink/internal/model"
@@ -29,6 +30,14 @@ func NewUsageHandler(db *gorm.DB, _ string, auditSvc *service.AuditService) *Usa
 // prompt_templates, api_keys) share column names with usage_logs, and an
 // unqualified "created_at" fails as ambiguous in every dialect.
 func applyUsageFilters(query *gorm.DB, c *gin.Context) *gorm.DB {
+	return applyUsageFiltersSince(query, c, "")
+}
+
+// applyUsageFiltersSince is applyUsageFilters with a fallback start date used
+// when the request carries none. The fallback is passed in rather than written
+// back into the request URL: gin caches c.Query() on first use, so a RawQuery
+// rewrite made inside the handler is invisible to the reads below.
+func applyUsageFiltersSince(query *gorm.DB, c *gin.Context, defaultStart string) *gorm.DB {
 	if m := c.Query("model"); m != "" {
 		query = query.Where("usage_logs.model_requested = ?", m)
 	}
@@ -41,8 +50,18 @@ func applyUsageFilters(query *gorm.DB, c *gin.Context) *gorm.DB {
 	if apiKeyID := c.Query("api_key_id"); apiKeyID != "" {
 		query = query.Where("usage_logs.api_key_id = ?", apiKeyID)
 	}
+	if reqID := strings.TrimSpace(c.Query("request_id")); reqID != "" {
+		query = query.Where("usage_logs.request_id = ?", reqID)
+	}
+	if sessionID := strings.TrimSpace(c.Query("session_id")); sessionID != "" {
+		query = query.Where("usage_logs.session_id = ?", sessionID)
+	}
 	if start := c.Query("start_date"); start != "" {
 		if t, err := time.ParseInLocation("2006-01-02", start, statsLoc); err == nil {
+			query = query.Where("usage_logs.created_at >= ?", t)
+		}
+	} else if defaultStart != "" {
+		if t, err := time.ParseInLocation("2006-01-02", defaultStart, statsLoc); err == nil {
 			query = query.Where("usage_logs.created_at >= ?", t)
 		}
 	}
@@ -154,16 +173,52 @@ func (h *UsageHandler) Get(c *gin.Context) {
 	if !IsAdmin(c) {
 		maskUpstreamCost(&log)
 	}
-	names := h.accountNames(c, []model.UsageLog{log})
-	c.JSON(http.StatusOK, gin.H{"data": usageListRow{UsageLog: log, ProviderAccountName: names[usageAccountIDOf(&log)]}})
+	names := h.resolveUsageNames(c, []model.UsageLog{log})
+	c.JSON(http.StatusOK, gin.H{"data": names.decorate(log)})
 }
 
-// usageListRow is a usage row with the name of the plan-pool account that
-// served it resolved (the row stores only the id). Embedding keeps every
-// UsageLog column at the top level, where the existing consumers read it.
+// usageListRow is a usage row with display names resolved for referenced IDs
+// (plan-pool account, API key, team, provider). Embedding keeps every UsageLog
+// column at the top level, where existing consumers read it.
 type usageListRow struct {
 	model.UsageLog
 	ProviderAccountName string `json:"provider_account_name,omitempty"`
+	APIKeyName          string `json:"api_key_name,omitempty"`
+	APIKeyPrefix        string `json:"api_key_prefix,omitempty"`
+	TeamName            string `json:"team_name,omitempty"`
+	ProviderName        string `json:"provider_name,omitempty"`
+}
+
+type usageKeyDisplay struct {
+	Name   string
+	Prefix string
+}
+
+type usageResolvedNames struct {
+	accounts  map[int64]string
+	keys      map[int64]usageKeyDisplay
+	teams     map[int64]string
+	providers map[int64]string
+}
+
+func (n *usageResolvedNames) decorate(log model.UsageLog) usageListRow {
+	row := usageListRow{
+		UsageLog:            log,
+		ProviderAccountName: n.accounts[usageAccountIDOf(&log)],
+	}
+	if log.APIKeyID != nil {
+		if kd, ok := n.keys[*log.APIKeyID]; ok {
+			row.APIKeyName = kd.Name
+			row.APIKeyPrefix = kd.Prefix
+		}
+	}
+	if log.TeamID != nil {
+		row.TeamName = n.teams[*log.TeamID]
+	}
+	if log.ProviderID != nil {
+		row.ProviderName = n.providers[*log.ProviderID]
+	}
+	return row
 }
 
 func usageAccountIDOf(log *model.UsageLog) int64 {
@@ -173,34 +228,108 @@ func usageAccountIDOf(log *model.UsageLog) int64 {
 	return *log.ProviderAccountID
 }
 
-// accountNames resolves the pool accounts referenced by rows to their names.
-// Best-effort: provider_accounts exists only once migration 000123 has run,
-// and a name is display sugar — its absence never fails the request.
-func (h *UsageHandler) accountNames(c *gin.Context, logs []model.UsageLog) map[int64]string {
-	ids := make([]int64, 0, len(logs))
-	seen := map[int64]bool{}
+// resolveUsageNames batch-resolves display names for accounts, API keys, teams,
+// and providers referenced by logs. Best-effort: missing tables (e.g. partial
+// unit-test schemas) never fail the usage query.
+func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) *usageResolvedNames {
+	res := &usageResolvedNames{}
+	if len(logs) == 0 {
+		return res
+	}
+	ctx := c.Request.Context()
+
+	accountIDs := make([]int64, 0, len(logs))
+	keyIDs := make([]int64, 0, len(logs))
+	teamIDs := make([]int64, 0, len(logs))
+	providerIDs := make([]int64, 0, len(logs))
+	seenAccount := map[int64]bool{}
+	seenKey := map[int64]bool{}
+	seenTeam := map[int64]bool{}
+	seenProvider := map[int64]bool{}
+
 	for i := range logs {
-		if id := usageAccountIDOf(&logs[i]); id > 0 && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
+		if id := usageAccountIDOf(&logs[i]); id > 0 && !seenAccount[id] {
+			seenAccount[id] = true
+			accountIDs = append(accountIDs, id)
+		}
+		if logs[i].APIKeyID != nil && *logs[i].APIKeyID > 0 && !seenKey[*logs[i].APIKeyID] {
+			seenKey[*logs[i].APIKeyID] = true
+			keyIDs = append(keyIDs, *logs[i].APIKeyID)
+		}
+		if logs[i].TeamID != nil && *logs[i].TeamID > 0 && !seenTeam[*logs[i].TeamID] {
+			seenTeam[*logs[i].TeamID] = true
+			teamIDs = append(teamIDs, *logs[i].TeamID)
+		}
+		if logs[i].ProviderID != nil && *logs[i].ProviderID > 0 && !seenProvider[*logs[i].ProviderID] {
+			seenProvider[*logs[i].ProviderID] = true
+			providerIDs = append(providerIDs, *logs[i].ProviderID)
 		}
 	}
-	if len(ids) == 0 {
-		return nil
+
+	if len(accountIDs) > 0 {
+		var rows []struct {
+			ID   int64
+			Name string
+		}
+		if err := h.db.WithContext(ctx).Table("provider_accounts").
+			Select("id, name").Where("id IN ?", accountIDs).Find(&rows).Error; err == nil {
+			res.accounts = make(map[int64]string, len(rows))
+			for _, r := range rows {
+				res.accounts[r.ID] = r.Name
+			}
+		}
 	}
-	var rows []struct {
-		ID   int64
-		Name string
+	if len(keyIDs) > 0 {
+		var rows []struct {
+			ID        int64
+			Name      string
+			KeyPrefix string
+		}
+		if err := h.db.WithContext(ctx).Table("api_keys").
+			Select("id, name, key_prefix").Where("id IN ?", keyIDs).Find(&rows).Error; err == nil {
+			res.keys = make(map[int64]usageKeyDisplay, len(rows))
+			for _, r := range rows {
+				res.keys[r.ID] = usageKeyDisplay{Name: r.Name, Prefix: r.KeyPrefix}
+			}
+		}
 	}
-	if err := h.db.WithContext(c.Request.Context()).Table("provider_accounts").
-		Select("id, name").Where("id IN ?", ids).Find(&rows).Error; err != nil {
-		return nil
+	if len(teamIDs) > 0 {
+		var rows []struct {
+			ID          int64
+			Name        string
+			DisplayName string
+		}
+		if err := h.db.WithContext(ctx).Table("teams").
+			Select("id, name, display_name").Where("id IN ?", teamIDs).Find(&rows).Error; err == nil {
+			res.teams = make(map[int64]string, len(rows))
+			for _, r := range rows {
+				if r.DisplayName != "" {
+					res.teams[r.ID] = r.DisplayName
+				} else {
+					res.teams[r.ID] = r.Name
+				}
+			}
+		}
 	}
-	out := make(map[int64]string, len(rows))
-	for _, r := range rows {
-		out[r.ID] = r.Name
+	if len(providerIDs) > 0 {
+		var rows []struct {
+			ID          int64
+			Name        string
+			DisplayName string
+		}
+		if err := h.db.WithContext(ctx).Table("providers").
+			Select("id, name, display_name").Where("id IN ?", providerIDs).Find(&rows).Error; err == nil {
+			res.providers = make(map[int64]string, len(rows))
+			for _, r := range rows {
+				if r.DisplayName != "" {
+					res.providers[r.ID] = r.DisplayName
+				} else {
+					res.providers[r.ID] = r.Name
+				}
+			}
+		}
 	}
-	return out
+	return res
 }
 
 // maskUpstreamCost hides platform upstream procurement cost from non-admin
@@ -221,15 +350,19 @@ func (h *UsageHandler) List(c *gin.Context) {
 	// pinned a pool connection for tens of seconds on every panel refresh.
 	// Give List the same default 30-day window as Stats — set once here so
 	// BOTH the list query and the COUNT below see identical filters.
-	if c.Query("start_date") == "" {
-		q := c.Request.URL.Query()
-		q.Set("start_date", time.Now().AddDate(0, 0, -30).Format("2006-01-02"))
-		c.Request.URL.RawQuery = q.Encode()
+	// An exact request/session id is selective on its own (indexed), and the
+	// lookup it serves must find its row however old: no default window then.
+	// The window is handed to the filters as a value, not written into the URL:
+	// gin caches c.Query() on first use, so a RawQuery rewrite here was never
+	// seen by applyUsageFilters and the default did not take effect.
+	defaultStart := ""
+	if c.Query("start_date") == "" && c.Query("request_id") == "" && c.Query("session_id") == "" {
+		defaultStart = time.Now().AddDate(0, 0, -30).Format("2006-01-02")
 	}
-	query := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).Order("usage_logs.created_at DESC"), c), c), c)
+	query := applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Order("usage_logs.created_at DESC"), c, defaultStart), c), c)
 
 	var total int64
-	applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c), c), c).Count(&total)
+	applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c, defaultStart), c), c).Count(&total)
 
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
@@ -248,13 +381,13 @@ func (h *UsageHandler) List(c *gin.Context) {
 	}
 	var rows []usageListRow
 	if logs != nil {
-		names := h.accountNames(c, logs)
+		names := h.resolveUsageNames(c, logs)
 		rows = make([]usageListRow, len(logs))
 		for i := range logs {
 			if !IsAdmin(c) {
 				maskUpstreamCost(&logs[i])
 			}
-			rows[i] = usageListRow{UsageLog: logs[i], ProviderAccountName: names[usageAccountIDOf(&logs[i])]}
+			rows[i] = names.decorate(logs[i])
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
