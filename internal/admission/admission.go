@@ -24,7 +24,8 @@ import (
 type AdmissionError struct {
 	Param  string
 	Reason string
-	// Detail carries the offending value for Reason=invalid_value.
+	// Detail carries the offending value for Reason=invalid_value, or the two
+	// differing efforts ("<lifted> vs reasoning_effort=<native>") for conflict.
 	Detail string
 }
 
@@ -34,6 +35,8 @@ func (e *AdmissionError) Error() string {
 		return fmt.Sprintf("beta token %q is not enabled on this gateway; remove the anthropic-beta header or contact the operator", e.Param)
 	case "invalid_value":
 		return fmt.Sprintf("invalid value %q for parameter %q: not an admitted value on this gateway; remove it or use an admitted value", e.Detail, e.Param)
+	case "conflict":
+		return fmt.Sprintf("parameter %q conflicts with \"reasoning_effort\": both are present with different values (%s); send only one or make them equal", e.Param, e.Detail)
 	default:
 		return fmt.Sprintf("unsupported parameter %q: not enabled on this gateway; remove it from the request", e.Param)
 	}
@@ -185,6 +188,27 @@ func ExtensionParam(ext *domain.ProtocolExtensions, envelopeKey string) (string,
 	return s, true
 }
 
+// EnvelopeReasoningEffort is the Params key under which an admitted
+// reasoning.effort rides after admission — the value LiftReasoningEffort
+// copies into the native reasoning_effort field. It has no wire name: it never
+// serializes on its own.
+const EnvelopeReasoningEffort = "openai.reasoning_effort"
+
+// LiftReasoningEffort copies an admitted reasoning.effort into the request's
+// native reasoning_effort field when the client sent no reasoning_effort. From
+// here on the request IS a reasoning_effort request for every consumer —
+// openai-wire serialization, the anthropic reverse mapping, budget, cache and
+// idempotency alike. A nil envelope or a client-sent reasoning_effort leaves
+// the request untouched.
+func LiftReasoningEffort(req *domain.OpenAIRequest, ext *domain.ProtocolExtensions) {
+	if req == nil || req.ReasoningEffort != "" {
+		return
+	}
+	if effort, ok := ExtensionParam(ext, EnvelopeReasoningEffort); ok {
+		req.ReasoningEffort = effort
+	}
+}
+
 // DialectWireName maps an envelope Params key back to its upstream wire name
 // for the serialization-side merge; ok=false for keys without a wire form.
 func DialectWireName(envelopeKey string) (string, bool) {
@@ -253,6 +277,17 @@ func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolEx
 				env.Params = make(map[string]json.RawMessage)
 			}
 			env.Params[rule.EnvelopeKey] = v
+			continue
+		}
+		// Responses-style reasoning object on the chat-completions surface.
+		// A null or scalar `reasoning` carries nothing: observe-dropped below
+		// like any unknown scalar.
+		if source == "openai" && k == "reasoning" && isStructuredJSON(v) {
+			carried, aerr := admitReasoningObject(env, top, v)
+			if aerr != nil {
+				return nil, aerr
+			}
+			env = carried
 			continue
 		}
 		if isStructuredJSON(v) {
@@ -338,6 +373,72 @@ func validateOutputConfig(param string, v json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// admitReasoningObject admits the Responses-style `reasoning` object on the
+// openai chat-completions surface. Clients increasingly send it there although
+// chat completions spells the same control `reasoning_effort`; the two efforts
+// are one parameter, so reasoning.effort is treated EXACTLY as
+// reasoning_effort:
+//   - envelope-ized into anthropic.output_config for anthropic upstreams (same
+//     rule as the native param: shared-enum values only), and
+//   - published under EnvelopeReasoningEffort for the handler to lift into the
+//     native field (LiftReasoningEffort).
+//
+// Conflict rule (OpenRouter-compatible): both sent and equal → pass; both sent
+// and different → reject. Any other subfield (summary, max_tokens, exclude,
+// enabled…) has no chat-completions equivalent and changes thinking volume or
+// spend, so it is rejected BY NAME rather than dropped.
+func admitReasoningObject(env *domain.ProtocolExtensions, top map[string]json.RawMessage, v json.RawMessage) (*domain.ProtocolExtensions, *AdmissionError) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(v, &fields); err != nil || fields == nil {
+		return nil, &AdmissionError{Param: "reasoning", Reason: "unsupported_parameter"}
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	// Sorted so a body with several unadmitted subfields always names the
+	// same one (map iteration order is random).
+	sort.Strings(keys)
+	for _, k := range keys {
+		if k != "effort" {
+			return nil, &AdmissionError{Param: "reasoning." + k, Reason: "unsupported_parameter"}
+		}
+	}
+	raw, ok := fields["effort"]
+	if !ok || isJSONNull(raw) {
+		return env, nil
+	}
+	var effort string
+	if err := json.Unmarshal(raw, &effort); err != nil {
+		return nil, &AdmissionError{Param: "reasoning.effort", Reason: "invalid_value", Detail: string(raw)}
+	}
+	if effort == "" {
+		return env, nil
+	}
+	if native, ok := top["reasoning_effort"]; ok {
+		var s string
+		if !isJSONNull(native) && json.Unmarshal(native, &s) == nil && s != "" && s != effort {
+			return nil, &AdmissionError{
+				Param:  "reasoning.effort",
+				Reason: "conflict",
+				Detail: fmt.Sprintf("%s vs reasoning_effort=%s", effort, s),
+			}
+		}
+	}
+	if env == nil {
+		env = &domain.ProtocolExtensions{SourceProtocol: "openai"}
+	}
+	if env.Params == nil {
+		env.Params = make(map[string]json.RawMessage)
+	}
+	env.Params[EnvelopeReasoningEffort] = raw
+	if allowedEfforts[effort] {
+		env = carryOutputConfigField(env, "openai", "effort", raw)
+	}
+	slog.Info("admission: reasoning.effort treated as reasoning_effort", "protocol", "openai", "effort", effort)
+	return env, nil
 }
 
 // OutputConfigForAnthropic rewrites an envelope-carried output_config object

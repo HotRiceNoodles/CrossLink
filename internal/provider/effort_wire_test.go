@@ -3,12 +3,14 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/crosslink/internal/admission"
 	"github.com/crosslink/internal/debug/upstream"
 	"github.com/crosslink/internal/domain"
 	"github.com/stretchr/testify/assert"
@@ -163,4 +165,48 @@ func TestAnthropicBetaHeader_Forwarded(t *testing.T) {
 	req2 := &domain.OpenAIRequest{Model: "m", MaxTokens: intPtr(8), Messages: []domain.OpenAIMessage{{Role: "user", Content: "hi"}}}
 	_, err = p2.Chat(context.Background(), req2, "k")
 	require.NoError(t, err)
+}
+
+// reasoning.effort ≡ reasoning_effort: the inbound chain (admission → lift)
+// lands on the openai wire as reasoning_effort. The Responses-style object
+// itself must never reach an openai-protocol upstream.
+func TestOpenAICompatible_ReasoningObjectLandsAsReasoningEffort(t *testing.T) {
+	t.Parallel()
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &got)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "c1", "object": "chat.completion", "model": "m",
+			"choices": []any{map[string]any{
+				"index": 0, "finish_reason": "stop",
+				"message": map[string]any{"role": "assistant", "content": "ok"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+		})
+	}))
+	defer server.Close()
+
+	// "high" takes the shared-enum lane (also envelope-ized for anthropic
+	// upstreams); "minimal" is openai-only and rides the lift key alone.
+	for _, effort := range []string{"high", "minimal"} {
+		body := []byte(`{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"` + effort + `"}}`)
+		env, err := admission.Admit("openai", body, "")
+		require.NoError(t, err)
+		var req domain.OpenAIRequest
+		require.NoError(t, json.Unmarshal(body, &req))
+		req.Extensions = env
+		admission.LiftReasoningEffort(&req, env)
+
+		p := NewOpenAICompatible("oc", server.URL, 10*time.Second)
+		_, err = p.Chat(context.Background(), &req, "k")
+		require.NoError(t, err)
+
+		assert.Equal(t, effort, got["reasoning_effort"], "effort %q: wire = %v", effort, got)
+		_, hasReasoning := got["reasoning"]
+		assert.False(t, hasReasoning, "reasoning object must not reach an openai-protocol upstream: %v", got)
+		_, hasOutputConfig := got["output_config"]
+		assert.False(t, hasOutputConfig, "anthropic output_config must not leak onto the openai wire: %v", got)
+	}
 }

@@ -3,8 +3,9 @@ package handler
 // Reverse-mapping acceptance (2026-11-26, checklist §9.2): the REAL chain —
 // admission (envelope-ization) → candidate eligibility (source-protocol
 // aware) → AnthropicProvider against an httptest upstream — proving the
-// user-visible outcome: an openai client's reasoning_effort reaches an
-// anthropic upstream as output_config.effort, on the wire.
+// user-visible outcome: an openai client's effort reaches an anthropic
+// upstream as output_config.effort, on the wire — whichever spelling the
+// client used (reasoning_effort, or the Responses-style reasoning.effort).
 
 import (
 	"context"
@@ -25,7 +26,22 @@ import (
 
 func TestReverseMapping_Acceptance_OpenAIToAnthropicWire(t *testing.T) {
 	t.Parallel()
-	body := `{"model":"m","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}`
+	cases := map[string]string{
+		// native chat-completions spelling
+		"reasoning_effort": `{"model":"m","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}`,
+		// Responses-style spelling (reasoning.effort), lifted at admission —
+		// same wire result as the native param.
+		"reasoning_object": `{"model":"m","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high"}}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			assertEffortReachesAnthropicWire(t, body)
+		})
+	}
+}
+
+func assertEffortReachesAnthropicWire(t *testing.T, body string) {
+	t.Helper()
 
 	// 1. Admission: envelope-ization (production runs this in the pre-cache
 	// middleware; the handler attaches the envelope to the request).
@@ -38,6 +54,8 @@ func TestReverseMapping_Acceptance_OpenAIToAnthropicWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Extensions = env
+	// The handler's step: lift reasoning.effort into the native field.
+	admission.LiftReasoningEffort(&req, env)
 
 	// 2. Eligibility on a real-ish anthropic route (opted in, 2026-10-21).
 	anthropicRow := &model.Provider{

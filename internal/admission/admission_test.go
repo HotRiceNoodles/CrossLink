@@ -2,6 +2,7 @@ package admission
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/crosslink/internal/domain"
@@ -232,5 +233,116 @@ func TestAdmit_OpenAIReverseMapping(t *testing.T) {
 		if _, ok := env2.Params["anthropic.output_config"]; ok {
 			t.Fatal("openai-only enum must not envelope-ize")
 		}
+	}
+}
+
+// TestAdmit_ReasoningObject: the Responses-style `reasoning` object on the
+// chat-completions surface is treated as reasoning_effort. Conflict rule is
+// OpenRouter's (only one sent → that value; both equal → pass; both different
+// → reject); other subfields are rejected by name, never dropped.
+func TestAdmit_ReasoningObject(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		body       string
+		wantErr    bool
+		wantParam  string
+		wantReason string
+		wantLifted string // published under EnvelopeReasoningEffort; "" = not published
+		wantOC     string // envelope-ized into anthropic.output_config; "" = not carried
+	}{
+		{"only reasoning.effort", `{"model":"g","reasoning":{"effort":"high"}}`, false, "", "", "high", "high"},
+		{"both sent and equal", `{"model":"g","reasoning_effort":"high","reasoning":{"effort":"high"}}`, false, "", "", "high", "high"},
+		{"both sent and different", `{"model":"g","reasoning_effort":"low","reasoning":{"effort":"high"}}`, true, "reasoning.effort", "conflict", "", ""},
+		{"openai-only value lifts but has no anthropic pair", `{"model":"g","reasoning":{"effort":"minimal"}}`, false, "", "", "minimal", ""},
+		{"unadmitted subfield is named", `{"model":"g","reasoning":{"effort":"high","summary":"auto"}}`, true, "reasoning.summary", "unsupported_parameter", "", ""},
+		{"several unadmitted subfields name the first sorted", `{"model":"g","reasoning":{"effort":"high","max_tokens":10,"exclude":true}}`, true, "reasoning.exclude", "unsupported_parameter", "", ""},
+		{"non-string effort", `{"model":"g","reasoning":{"effort":3}}`, true, "reasoning.effort", "invalid_value", "", ""},
+		{"array is not a reasoning config", `{"model":"g","reasoning":[1]}`, true, "reasoning", "unsupported_parameter", "", ""},
+		{"empty object carries nothing", `{"model":"g","reasoning":{}}`, false, "", "", "", ""},
+		{"null effort carries nothing", `{"model":"g","reasoning":{"effort":null}}`, false, "", "", "", ""},
+		{"native reasoning_effort alone publishes no lift", `{"model":"g","reasoning_effort":"low"}`, false, "", "", "", "low"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env, err := Admit("openai", []byte(tc.body), "")
+			if tc.wantErr {
+				ae, ok := err.(*AdmissionError)
+				if !ok {
+					t.Fatalf("expected *AdmissionError, got %v", err)
+				}
+				if ae.Param != tc.wantParam || ae.Reason != tc.wantReason {
+					t.Fatalf("param/reason = %q/%q, want %q/%q", ae.Param, ae.Reason, tc.wantParam, tc.wantReason)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected rejection: %v", err)
+			}
+			if got, _ := ExtensionParam(env, EnvelopeReasoningEffort); got != tc.wantLifted {
+				t.Fatalf("lifted effort = %q, want %q", got, tc.wantLifted)
+			}
+			var oc string
+			if env != nil {
+				var carried struct {
+					Effort string `json:"effort"`
+				}
+				if raw, ok := env.Params["anthropic.output_config"]; ok {
+					_ = json.Unmarshal(raw, &carried)
+					oc = carried.Effort
+				}
+			}
+			if oc != tc.wantOC {
+				t.Fatalf("anthropic.output_config.effort = %q, want %q", oc, tc.wantOC)
+			}
+		})
+	}
+
+	// The conflict names both values so the client knows what to align.
+	_, err := Admit("openai", []byte(`{"model":"g","reasoning_effort":"low","reasoning":{"effort":"high"}}`), "")
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	if !strings.Contains(msg, "high vs reasoning_effort=low") || !strings.Contains(msg, "send only one or make them equal") {
+		t.Fatalf("conflict message = %q", msg)
+	}
+
+	// A null reasoning carries nothing and is observe-dropped, not rejected.
+	if env, err := Admit("openai", []byte(`{"model":"g","reasoning":null}`), ""); err != nil || env != nil {
+		t.Fatalf("null reasoning must pass untouched, got env=%v err=%v", env, err)
+	}
+
+	// The anthropic surface does not know the object: still a structured unknown.
+	if _, err := Admit("anthropic", []byte(`{"model":"m","reasoning":{"effort":"high"}}`), ""); err == nil {
+		t.Fatal("reasoning object on the anthropic surface must stay rejected")
+	}
+}
+
+func TestLiftReasoningEffort(t *testing.T) {
+	t.Parallel()
+	env, err := Admit("openai", []byte(`{"model":"g","reasoning":{"effort":"high"}}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &domain.OpenAIRequest{}
+	LiftReasoningEffort(req, env)
+	if req.ReasoningEffort != "high" {
+		t.Fatalf("lifted into native field = %q, want high", req.ReasoningEffort)
+	}
+	// A client-sent reasoning_effort is never overwritten.
+	native := &domain.OpenAIRequest{ReasoningEffort: "low"}
+	LiftReasoningEffort(native, env)
+	if native.ReasoningEffort != "low" {
+		t.Fatalf("native reasoning_effort overwritten: %q", native.ReasoningEffort)
+	}
+	// No carry → untouched (and nil-safe).
+	plain := &domain.OpenAIRequest{}
+	LiftReasoningEffort(plain, nil)
+	LiftReasoningEffort(nil, env)
+	if plain.ReasoningEffort != "" {
+		t.Fatalf("request without carry changed: %q", plain.ReasoningEffort)
 	}
 }

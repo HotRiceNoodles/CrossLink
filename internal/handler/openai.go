@@ -195,6 +195,11 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 	} else if ext != nil {
 		req.Extensions = ext
 	}
+	// reasoning.effort ≡ reasoning_effort (admission rule): lift the admitted
+	// value into the native field, so everything downstream — wire
+	// serialization, routing, budget, cache — sees a plain reasoning_effort
+	// request.
+	admission.LiftReasoningEffort(&req, req.Extensions)
 
 	start := time.Now()
 
