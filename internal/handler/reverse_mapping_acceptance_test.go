@@ -2,10 +2,12 @@ package handler
 
 // Reverse-mapping acceptance (2026-11-26, checklist §9.2): the REAL chain —
 // admission (envelope-ization) → candidate eligibility (source-protocol
-// aware) → AnthropicProvider against an httptest upstream — proving the
-// user-visible outcome: an openai client's effort reaches an anthropic
-// upstream as output_config.effort, on the wire — whichever spelling the
-// client used (reasoning_effort, or the Responses-style reasoning.effort).
+// aware) → the per-candidate param gate → AnthropicProvider against an
+// httptest upstream — proving the user-visible outcome: an openai client's
+// effort reaches an anthropic upstream as output_config.effort, on the wire,
+// whichever spelling the client used (reasoning_effort, or the Responses-style
+// reasoning.effort). Since 2026-12-06 a 2026-10-21 upstream takes it by
+// version, with no allowed_extensions opt-in on the route.
 
 import (
 	"context"
@@ -35,6 +37,7 @@ func TestReverseMapping_Acceptance_OpenAIToAnthropicWire(t *testing.T) {
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			assertEffortReachesAnthropicWire(t, body)
 		})
 	}
@@ -57,20 +60,17 @@ func assertEffortReachesAnthropicWire(t *testing.T, body string) {
 	// The handler's step: lift reasoning.effort into the native field.
 	admission.LiftReasoningEffort(&req, env)
 
-	// 2. Eligibility on a real-ish anthropic route (opted in, 2026-10-21).
-	anthropicRow := &model.Provider{
+	// 2. Eligibility: a 2026-10-21 anthropic upstream takes output_config by
+	// version, with no opt-in on the route; a legacy-version one is gated.
+	legacyRow := &model.Provider{
 		AdapterType: "anthropic",
-		ExtraConfig: datatypes.JSON(`{"api_version":"2026-10-21"}`),
-	}
-	notOptedRow := &model.Provider{
-		AdapterType: "anthropic",
-		ExtraConfig: datatypes.JSON(`{"api_version":"2026-10-21"}`),
+		ExtraConfig: datatypes.JSON(`{"api_version":"2023-06-01"}`),
 	}
 	routes := []*router.RouteResult{
-		{ProviderRow: notOptedRow, ProviderModel: "m-legacy"}, // cross-protocol → gated
+		{ProviderRow: legacyRow, ProviderModel: "m-legacy"}, // cross-protocol → gated
 	}
 	if _, skips := service.FilterEffortEligibleRoutes(routes, req.Extensions); len(skips) != 1 {
-		t.Fatalf("non-opted anthropic route must be skipped (cross-protocol gate), skips=%v", skips)
+		t.Fatalf("legacy-version anthropic route must be skipped, skips=%v", skips)
 	}
 
 	// 3. Real adapter against an httptest upstream — capture the wire.
@@ -95,17 +95,22 @@ func assertEffortReachesAnthropicWire(t *testing.T, body string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opted := &router.RouteResult{
-		Provider:          p,
-		ProviderRow:       anthropicRow,
-		ProviderModel:     "m-up",
-		AllowedExtensions: []string{"output_config"},
+	// No AllowedExtensions: the version alone admits the field.
+	serving := &router.RouteResult{
+		Provider: p,
+		ProviderRow: &model.Provider{
+			AdapterType: "anthropic",
+			ExtraConfig: datatypes.JSON(`{"api_version":"2026-10-21"}`),
+		},
+		ProviderModel: "m-up",
 	}
-	eligible, skips := service.FilterEffortEligibleRoutes([]*router.RouteResult{opted}, req.Extensions)
+	eligible, skips := service.FilterEffortEligibleRoutes([]*router.RouteResult{serving}, req.Extensions)
 	if len(eligible) != 1 || len(skips) != 0 {
-		t.Fatalf("opted anthropic route must be eligible: %v %v", eligible, skips)
+		t.Fatalf("2026-10-21 anthropic route must be eligible without opt-in: %v %v", eligible, skips)
 	}
-	req.Model = opted.ProviderModel
+	// The engine closure's step: the per-candidate param gate must not strip it.
+	service.ApplyRouteRequestOverrides(&req, serving)
+	req.Model = serving.ProviderModel
 	if _, err := p.Chat(context.Background(), &req, "k"); err != nil {
 		t.Fatal(err)
 	}

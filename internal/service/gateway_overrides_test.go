@@ -101,3 +101,27 @@ func TestApplyRouteRequestOverrides(t *testing.T) {
 		assert.Equal(t, json.RawMessage(`true`), req.Extensions.Params["dialect.enable_thinking"])
 	})
 }
+
+// anthropic.output_config is not an opt-in dialect param: an upstream that can
+// take it forwards it by default (operator decisions 2026-12-06) — natively on
+// a 2026-10-21 anthropic upstream, translated on an OpenAI-wire adapter — so
+// the per-candidate gate must leave the envelope copy alone. The candidate
+// filter accepted the route on the same condition.
+func TestApplyRouteRequestOverrides_OutputConfigNotAnOptInParam(t *testing.T) {
+	t.Parallel()
+	// None of the routes carries allowed_extensions.
+	for _, tc := range []struct{ name, adapter, apiVersion string }{
+		{"anthropic by version", "anthropic", "2026-10-21"},
+		{"openai_compatible by translation", "openai_compatible", "v1"},
+		{"ollama by translation", "ollama", "v1"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := &domain.OpenAIRequest{Extensions: anthropicEffortEnvelope()}
+			ApplyRouteRequestOverrides(req, effortRoute(tc.adapter, tc.apiVersion))
+			assert.JSONEq(t, `{"effort":"high"}`, string(req.Extensions.Params["anthropic.output_config"]),
+				"output_config must survive the per-candidate gate")
+		})
+	}
+}

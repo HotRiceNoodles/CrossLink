@@ -25,9 +25,9 @@ import (
 //     but incompatible candidate cannot push a servable request into 429.
 
 // ErrNoEffortCompatibleRoute is the stable gateway 400 for a request whose
-// output_config.effort no expanded candidate can serve. Handlers map it to
-// identical body/error_type/log rows (checklist §6.1 "稳定的网关 400").
-var ErrNoEffortCompatibleRoute = errors.New("output_config is not enabled on any route for this model; enable allowed_extensions (output_config) on a route or remove output_config from the request")
+// output_config no expanded candidate can serve. Handlers map it to identical
+// body/error_type/log rows (checklist §6.1 "稳定的网关 400").
+var ErrNoEffortCompatibleRoute = errors.New("output_config cannot be forwarded to any route for this model: use an Anthropic upstream with api_version 2026-10-21 or an OpenAI-compatible upstream, or remove output_config from the request")
 
 // RequestCarriesEffort reports whether the admitted envelope carries
 // output_config (Phase-1: the effort subfield, shape-validated at admission).
@@ -40,13 +40,20 @@ func RequestCarriesEffort(ext *domain.ProtocolExtensions) bool {
 }
 
 // FilterEffortEligibleRoutes splits the expanded candidate chain into
-// effort-eligible routes plus recorded skips for the attempts timeline. A
-// request that carries no effort (nil envelope / no output_config) passes
-// through unchanged. Source-protocol awareness (reverse mapping,
-// 2026-11-26): an openai-NATIVE carry (reasoning_effort envelope-ized at
-// admission) does not gate openai-protocol routes — the param is native
-// there and pre-existing traffic must not regress; anthropic routes still
-// require opt-in + version caps (cross-protocol synthesis is the gated act).
+// output_config-eligible routes plus recorded skips for the attempts timeline.
+// A request that carries no output_config (nil envelope / none on it) passes
+// through unchanged.
+//
+// output_config forwards BY DEFAULT wherever the upstream can take it — no
+// per-route opt-in (operator decisions 2026-12-06, checklist §9.4/§9.5):
+//   - a native anthropic upstream on a version that accepts the field;
+//   - an OpenAI-wire adapter whose serialization translates it (effort →
+//     reasoning_effort, format → response_format), from either inbound
+//     protocol — the same wire params an openai-native client sends ungated.
+//
+// An openai-NATIVE carry (reasoning_effort envelope-ized at admission) is
+// additionally native on azure_openai (struct field); azure cannot carry the
+// anthropic-inbound translation. Every other route is skipped.
 func FilterEffortEligibleRoutes(routes []*router.RouteResult, ext *domain.ProtocolExtensions) ([]*router.RouteResult, []FallbackAttempt) {
 	if !RequestCarriesEffort(ext) {
 		return routes, nil
@@ -77,13 +84,6 @@ func routeProviderName(r *router.RouteResult) string {
 	return ""
 }
 
-// effortSkipReason returns the human-readable incompatibility of a candidate
-// that cannot serve an effort-carrying request; "" when eligible.
-//
-// Eligibility = route opt-in (allowed_extensions, the admin's verification of
-// the actual upstream combination — checklist "首发范围收敛") AND adapter
-// family capability (anthropic: registered version caps; openai_compatible:
-// reasoning_effort translation; everything else conservatively incompatible).
 // openaiWireAdapters are the adapter families that speak the OpenAI chat
 // wire natively — an openai-NATIVE effort carry (reasoning_effort envelope-
 // ized at admission) is a native param for them and must not gate, or the
@@ -96,43 +96,54 @@ var openaiWireAdapters = map[string]bool{
 	"ollama":            true,
 }
 
+// outputConfigTranslatingAdapters are the OpenAI-wire adapter families whose
+// serialization goes through the envelope-aware marshaler, i.e. that can
+// carry an anthropic-inbound output_config as reasoning_effort /
+// response_format. ollama registers the same OpenAICompatibleProvider;
+// azure_openai marshals the struct directly and cannot.
+var outputConfigTranslatingAdapters = map[string]bool{
+	"openai_compatible": true,
+	"ollama":            true,
+}
+
+// effortSkipReason returns the human-readable incompatibility of a candidate
+// that cannot serve an output_config-carrying request; "" when eligible.
 func effortSkipReason(r *router.RouteResult, openaiNative bool) string {
 	row := r.ProviderRow
-	if row != nil && openaiNative && openaiWireAdapters[row.AdapterType] {
-		// Reverse mapping: openai-native effort on its native wire — no
-		// cross-protocol act, no gate (pre-existing traffic).
-		return ""
-	}
-	if !routeAllowsOutputConfig(r) {
-		return "route has not opted in to output_config (allowed_extensions)"
-	}
 	if row == nil {
 		return "candidate carries no provider row: cannot verify output_config support"
 	}
-	switch row.AdapterType {
-	case "anthropic":
-		ver := providerAPIVersion(row)
-		if !provider.AnthropicVersionSupportsEffort(ver) {
-			return fmt.Sprintf("api_version %q does not accept output_config", ver)
-		}
+	if routeForwardsOutputConfig(r) {
 		return ""
-	case "openai_compatible":
-		// effort translates to reasoning_effort at serialization (registered
-		// openai wire param); model-level acceptance is the route opt-in's
-		// verification duty.
-		return ""
-	default:
-		return "adapter family " + row.AdapterType + " not verified for output_config"
 	}
+	if openaiNative && openaiWireAdapters[row.AdapterType] {
+		// openai-native effort on its native wire — no cross-protocol act,
+		// no gate (pre-existing traffic; the only lane azure_openai serves).
+		return ""
+	}
+	if row.AdapterType == "anthropic" {
+		// The version is the capability: an upstream that does not take the
+		// field must not receive it.
+		return fmt.Sprintf("api_version %q does not accept output_config", providerAPIVersion(row))
+	}
+	return "adapter family " + row.AdapterType + " does not forward output_config"
 }
 
-func routeAllowsOutputConfig(r *router.RouteResult) bool {
-	for _, w := range r.AllowedExtensions {
-		if w == "output_config" {
-			return true
-		}
+// routeForwardsOutputConfig reports whether the candidate forwards
+// output_config by default, with no per-route opt-in: a native anthropic
+// upstream on a version that accepts it, or an OpenAI-wire adapter whose
+// serialization translates it. Shared by the candidate filter and the
+// per-candidate param gate, which must agree or the field would be declared
+// eligible and then silently stripped before the wire.
+func routeForwardsOutputConfig(r *router.RouteResult) bool {
+	row := r.ProviderRow
+	if row == nil {
+		return false
 	}
-	return false
+	if outputConfigTranslatingAdapters[row.AdapterType] {
+		return true
+	}
+	return row.AdapterType == "anthropic" && provider.AnthropicVersionSupportsEffort(providerAPIVersion(row))
 }
 
 func providerAPIVersion(row *model.Provider) string {

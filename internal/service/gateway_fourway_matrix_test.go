@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/crosslink/internal/admission"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/translator"
+	"gorm.io/datatypes"
 )
 
 // M3b four-direction acceptance matrix: every inbound protocol × every
@@ -435,4 +438,136 @@ func TestFourWay_EnvelopeSurvivesTranslation(t *testing.T) {
 	if strings.Contains(string(b), "ProtocolExtensions") || strings.Contains(string(b), "anthropic-beta") {
 		t.Fatal("envelope must stay out of wire encodings")
 	}
+}
+
+// output_config forwards BY VERSION on a native anthropic upstream, with no
+// allowed_extensions opt-in (operator decision 2026-12-06): configuring the
+// version already says the upstream takes the field. Covers both gates — the
+// candidate filter and the per-candidate param gate — over the real
+// GatewayService loop, translator and adapter. A legacy-version mapping stays
+// gated: the opt-in does not substitute for the version.
+func TestFourWay_OutputConfig_ForwardedByVersionWithoutOptIn(t *testing.T) {
+	t.Parallel()
+	srv, cr, _ := anthropicUpstream(t, http.StatusOK)
+	reg := provider.NewRegistry()
+	for name, cfg := range map[string]string{
+		"an26": `{"api_version":"2026-10-21"}`,
+		"an23": `{"api_version":"2023-06-01"}`,
+	} {
+		anth, err := provider.NewAnthropicProvider(name, srv.URL, "k", []byte(cfg), 5*time.Second)
+		if err != nil {
+			t.Fatalf("provider: %v", err)
+		}
+		reg.Register(name, anth)
+	}
+	// Neither mapping carries allowed_extensions.
+	resolver := matrixResolver(reg,
+		model.ProviderModel{ModelName: "m-new", ProviderModel: "an-model", Weight: 1, Status: 1,
+			Provider: model.Provider{Name: "an26", Status: 1, ID: 3, AdapterType: "anthropic", ExtraConfig: datatypes.JSON(`{"api_version":"2026-10-21"}`)}},
+		model.ProviderModel{ModelName: "m-old", ProviderModel: "an-model", Weight: 1, Status: 1,
+			Provider: model.Provider{Name: "an23", Status: 1, ID: 4, AdapterType: "anthropic", ExtraConfig: datatypes.JSON(`{"api_version":"2023-06-01"}`)}},
+	)
+	svc := NewGatewayService(resolver, reg, nil, nil, nil)
+
+	effortReq := func(model string, stream bool) *domain.AnthropicRequest {
+		body := []byte(fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":%t,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"high"}}`, model, stream))
+		env, err := admission.Admit("anthropic", body, "")
+		if err != nil {
+			t.Fatalf("admission: %v", err)
+		}
+		var req domain.AnthropicRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatal(err)
+		}
+		req.Extensions = env
+		return &req
+	}
+	assertOnWire := func(lane string) {
+		t.Helper()
+		oc, ok := cr.last()["output_config"].(map[string]any)
+		if !ok || oc["effort"] != "high" {
+			t.Fatalf("%s: output_config must reach a 2026-10-21 upstream without opt-in, got %v", lane, cr.last())
+		}
+	}
+
+	if _, err := svc.Chat(context.Background(), effortReq("m-new", false), "", 0); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	assertOnWire("non-stream")
+
+	before := cr.count()
+	_, _ = svc.StreamChat(context.Background(), effortReq("m-new", true), func(_ context.Context, _ StreamEvent) bool { return true }, "", 0)
+	if cr.count() == before {
+		t.Fatal("stream request never reached the upstream")
+	}
+	assertOnWire("stream")
+
+	before = cr.count()
+	_, err := svc.Chat(context.Background(), effortReq("m-old", false), "", 0)
+	if !errors.Is(err, ErrNoEffortCompatibleRoute) {
+		t.Fatalf("legacy-version route must stay gated, got %v", err)
+	}
+	if cr.count() != before {
+		t.Fatal("a gated request must never reach the upstream")
+	}
+}
+
+// An anthropic-inbound output_config reaches an OpenAI-compatible upstream
+// TRANSLATED, by default — no allowed_extensions opt-in (operator decision
+// 2026-12-06): effort becomes reasoning_effort and format becomes the nested
+// response_format, the same wire params an openai-native client sends ungated.
+// Covers both gates (candidate filter + per-candidate param gate) over the
+// real GatewayService loop, translator and adapter.
+func TestFourWay_OutputConfig_TranslatedToOpenAIUpstreamWithoutOptIn(t *testing.T) {
+	t.Parallel()
+	srv, cr := openAIUpstream(t, http.StatusOK)
+	reg := provider.NewRegistry()
+	reg.Register("oa", provider.NewOpenAICompatible("oa", srv.URL, 5*time.Second))
+	// The mapping carries no allowed_extensions.
+	resolver := matrixResolver(reg, model.ProviderModel{
+		ModelName: "m-t", ProviderModel: "oa-model", Weight: 1, Status: 1,
+		Provider: model.Provider{Name: "oa", Status: 1, ID: 5, AdapterType: "openai_compatible"},
+	})
+	svc := NewGatewayService(resolver, reg, nil, nil, nil)
+
+	body := []byte(`{"model":"m-t","max_tokens":32,"messages":[{"role":"user","content":"hi"}],` +
+		`"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object"}}}}`)
+	env, err := admission.Admit("anthropic", body, "")
+	if err != nil {
+		t.Fatalf("admission: %v", err)
+	}
+	newReq := func(stream bool) *domain.AnthropicRequest {
+		var req domain.AnthropicRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Fatal(err)
+		}
+		req.Stream = stream
+		req.Extensions = env
+		return &req
+	}
+	assertOnWire := func(lane string) {
+		t.Helper()
+		last := cr.last()
+		if last["reasoning_effort"] != "high" {
+			t.Fatalf("%s: effort must arrive as reasoning_effort without opt-in, got %v", lane, last)
+		}
+		if rf, ok := last["response_format"].(map[string]any); !ok || rf["type"] != "json_schema" {
+			t.Fatalf("%s: format must arrive as response_format, got %v", lane, last)
+		}
+		if _, leaked := last["output_config"]; leaked {
+			t.Fatalf("%s: the anthropic field must not leak onto the OpenAI wire: %v", lane, last)
+		}
+	}
+
+	if _, err := svc.Chat(context.Background(), newReq(false), "", 0); err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	assertOnWire("non-stream")
+
+	before := cr.count()
+	_, _ = svc.StreamChat(context.Background(), newReq(true), func(_ context.Context, _ StreamEvent) bool { return true }, "", 0)
+	if cr.count() == before {
+		t.Fatal("stream request never reached the upstream")
+	}
+	assertOnWire("stream")
 }

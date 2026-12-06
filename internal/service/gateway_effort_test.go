@@ -11,8 +11,10 @@ import (
 	"gorm.io/datatypes"
 )
 
-// Phase-1 effort eligibility (2026-11-25 checklist §6.1): the candidate filter
-// that runs before the fallback engine and before the ceiling reservation.
+// output_config eligibility (2026-11-25 checklist §6.1, revised 2026-12-06):
+// the candidate filter that runs before the fallback engine and before the
+// ceiling reservation. output_config forwards wherever the upstream can take
+// it — no per-route opt-in.
 
 func effortRoute(adapter, apiVersion string, allowed ...string) *router.RouteResult {
 	row := &model.Provider{
@@ -51,31 +53,37 @@ func anthropicEffortEnvelope() *domain.ProtocolExtensions {
 func TestFilterEffortEligibleRoutes(t *testing.T) {
 	t.Parallel()
 	routes := []*router.RouteResult{
-		effortRoute("anthropic", "2026-10-21"),                                  // not opted in
-		effortRoute("anthropic", "2026-10-21", "output_config"),                 // eligible
-		effortRoute("anthropic", "2023-06-01", "output_config"),                 // legacy version
-		effortRoute("openai_compatible", "v1", "output_config"),                 // eligible (translation)
-		effortRoute("azure_openai", "v1", "output_config"),                      // unverified family
+		effortRoute("anthropic", "2026-10-21"),                                  // by version, no opt-in
+		effortRoute("anthropic", "2026-10-21", "output_config"),                 // ditto (an opt-in changes nothing)
+		effortRoute("anthropic", "2023-06-01", "output_config"),                 // legacy version: opt-in is no substitute
+		effortRoute("openai_compatible", "v1"),                                  // by translation, no opt-in
+		effortRoute("openai_compatible", "v1", "output_config"),                 // ditto
+		effortRoute("ollama", "v1"),                                             // by translation (same adapter type)
+		effortRoute("azure_openai", "v1", "output_config"),                      // marshals the struct only: cannot carry it
+		effortRoute("mock", "v1", "output_config"),                              // unverified family
 		{ProviderModel: "no-row", AllowedExtensions: []string{"output_config"}}, // no provider row
 	}
 	eligible, skips := FilterEffortEligibleRoutes(routes, anthropicEffortEnvelope())
-	if len(eligible) != 2 {
-		t.Fatalf("eligible = %d, want 2", len(eligible))
+	if len(eligible) != 5 {
+		t.Fatalf("eligible = %d, want 5 (2026-10-21 anthropic ×2 + openai-wire translators ×3)", len(eligible))
 	}
-	if eligible[0].ProviderRow.AdapterType != "anthropic" || eligible[1].ProviderRow.AdapterType != "openai_compatible" {
-		t.Fatalf("eligible set wrong: %v", eligible)
+	wantAdapters := []string{"anthropic", "anthropic", "openai_compatible", "openai_compatible", "ollama"}
+	for i, want := range wantAdapters {
+		if got := eligible[i].ProviderRow.AdapterType; got != want {
+			t.Fatalf("eligible[%d] = %s, want %s (eligible set: %v)", i, got, want, eligible)
+		}
 	}
 	if len(skips) != 4 {
 		t.Fatalf("skips = %d, want 4", len(skips))
 	}
 	wantReasons := []string{
-		"route has not opted in to output_config",
 		`api_version "2023-06-01" does not accept output_config`,
-		"adapter family azure_openai not verified",
+		"adapter family azure_openai does not forward output_config",
+		"adapter family mock does not forward output_config",
 		"cannot verify output_config support",
 	}
 	for i, want := range wantReasons {
-		if skips[i].Skipped != true || !errors.Is(skips[i].Error, skips[i].Error) {
+		if !skips[i].Skipped {
 			t.Fatalf("skip %d must be marked skipped", i)
 		}
 		if !containsStr(skips[i].Error.Error(), want) {
@@ -83,42 +91,47 @@ func TestFilterEffortEligibleRoutes(t *testing.T) {
 		}
 	}
 
-	// No-effort requests pass through untouched.
+	// A request without output_config passes through untouched.
 	same, noSkips := FilterEffortEligibleRoutes(routes, nil)
 	if len(same) != len(routes) || noSkips != nil {
-		t.Fatal("no-effort request must pass through unchanged")
+		t.Fatal("a request without output_config must pass through unchanged")
 	}
 }
 
-// Reverse mapping (2026-11-26): an openai-NATIVE carry (reasoning_effort
-// envelope-ized at admission) must not gate its native protocol — existing
-// openai traffic regresses nothing — while anthropic routes stay gated.
-func TestFilterEffortEligibleRoutes_OpenAINativeException(t *testing.T) {
+// An openai-NATIVE carry (reasoning_effort envelope-ized at admission) is a
+// native param on every OpenAI-wire adapter — azure_openai included, where
+// the struct field carries it — and still never gates that traffic.
+func TestFilterEffortEligibleRoutes_NativeCarry(t *testing.T) {
 	t.Parallel()
 	env := &domain.ProtocolExtensions{
 		SourceProtocol: "openai",
 		Params:         map[string]json.RawMessage{"anthropic.output_config": json.RawMessage(`{"effort":"high"}`)},
 	}
 	routes := []*router.RouteResult{
-		effortRoute("openai_compatible", "v1"), // native, NOT opted in → still eligible
-		effortRoute("openai_compatible", "v1", "output_config"),
-		effortRoute("azure_openai", "v1"),      // openai WIRE family (regression cover, 2026-11-28)
-		effortRoute("ollama", "v1"),            // ditto
-		effortRoute("anthropic", "2026-10-21"), // cross-protocol → still needs opt-in
-		effortRoute("anthropic", "2026-10-21", "output_config"),
+		effortRoute("openai_compatible", "v1"),                  // native wire
+		effortRoute("azure_openai", "v1"),                       // native wire (struct field)
+		effortRoute("ollama", "v1"),                             // native wire
+		effortRoute("anthropic", "2026-10-21"),                  // takes it by version
+		effortRoute("anthropic", "2023-06-01", "output_config"), // legacy version → gated
+		effortRoute("mock", "v1", "output_config"),              // unverified family → gated
 	}
 	eligible, skips := FilterEffortEligibleRoutes(routes, env)
-	if len(eligible) != 5 {
-		t.Fatalf("eligible = %d, want 5 (openai-wire family + opted anthropic)", len(eligible))
+	if len(eligible) != 4 {
+		t.Fatalf("eligible = %d, want 4 (openai-wire ×3 + 2026-10-21 anthropic)", len(eligible))
 	}
-	if len(skips) != 1 || !containsStr(skips[0].Error.Error(), "has not opted in") {
-		t.Fatalf("only the non-opted anthropic route may skip: %v", skips)
+	if len(skips) != 2 {
+		t.Fatalf("skips = %d, want 2", len(skips))
+	}
+	if !containsStr(skips[0].Error.Error(), "does not accept output_config") {
+		t.Fatalf("legacy-version anthropic route must be gated: %v", skips)
 	}
 }
 
 func TestFilterEffortEligibleRoutes_EmptyIsSentinelTerritory(t *testing.T) {
 	t.Parallel()
-	eligible, _ := FilterEffortEligibleRoutes([]*router.RouteResult{effortRoute("anthropic", "2026-10-21")}, anthropicEffortEnvelope())
+	// A legacy-version route is incompatible even when opted in.
+	legacy := []*router.RouteResult{effortRoute("anthropic", "2023-06-01", "output_config")}
+	eligible, _ := FilterEffortEligibleRoutes(legacy, anthropicEffortEnvelope())
 	if len(eligible) != 0 {
 		t.Fatal("sole incompatible candidate must filter to empty (caller maps to the stable 400)")
 	}

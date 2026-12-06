@@ -20,7 +20,10 @@ import (
 //
 // Dialect gating: a client-carried dialect param (envelope Params) is only
 // forwarded when the route opted in via allowed_extensions; an admin
-// request_overrides entry implies opt-in for that param.
+// request_overrides entry implies opt-in for that param. anthropic.output_config
+// is the exception — it is never an opt-in param: an upstream that can take
+// it forwards it by default (routeForwardsOutputConfig), so it is not
+// stripped here.
 func ApplyRouteRequestOverrides(req *domain.OpenAIRequest, route *router.RouteResult) {
 	if route == nil {
 		return
@@ -44,6 +47,13 @@ func ApplyRouteRequestOverrides(req *domain.OpenAIRequest, route *router.RouteRe
 	if req.Extensions != nil && len(req.Extensions.Params) > 0 {
 		allowed := routeExtensionSet(route)
 		for key := range req.Extensions.Params {
+			if key == "anthropic.output_config" && routeForwardsOutputConfig(route) {
+				// Forwarded by default on this upstream; the candidate filter
+				// already accepted the route on the same condition. Stripping
+				// it here would declare the route eligible and then drop the
+				// field before the wire — a silent no-op.
+				continue
+			}
 			wire, isDialect := admission.DialectWireName(key)
 			if !isDialect {
 				continue

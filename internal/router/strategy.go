@@ -141,9 +141,11 @@ var ModelOverrideFields = map[string]string{
 // registered admission dialect params a route may forward upstream.
 var DialectExtensionFields = map[string]bool{
 	"enable_thinking": true,
-	// Phase-1 effort admission (2026-11-25 checklist §6.1): anthropic-inbound
-	// output_config.effort, forwarded on opted-in routes — natively on
-	// anthropic upstreams, translated to reasoning_effort on openai upstreams.
+	// output_config stays in the table for backward compatibility only —
+	// existing rows carry it and the write validator must keep accepting
+	// them. It gates nothing anymore: output_config forwards by default
+	// wherever the upstream can take it (service.routeForwardsOutputConfig,
+	// 2026-12-06), and the admin UI no longer offers it.
 	"output_config": true,
 	// OpenAI's cache-routing hint (plan-pool KV-cache affinity,
 	// docs/design/coding-token-plan-pool.md §7.1): forwarded to
