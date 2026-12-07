@@ -109,9 +109,17 @@ CrossLink 充当你应用与任意 LLM 供应商之间的**万能转接头**：
 
 ### Docker Compose（推荐）
 
-首次部署先跑一次 `crosslink init`：交互式生成全部密钥（管理员密码、JWT
-secret、加密主钥、gateway auth key）写入 `.env`，compose 会自动读取——网关
-检测到默认凭据会拒绝启动，这一步不能省：
+最快的路径——一个脚本完成环境检查、镜像构建/拉取、一次性初始化和启动：
+
+```bash
+git clone https://github.com/HotRiceNoodles/CrossLink.git
+cd CrossLink
+bash scripts/install.sh
+```
+
+想手动走一遍？首次部署先跑一次 `crosslink init`：交互式生成全部密钥（管理员
+密码、JWT secret、加密主钥、gateway auth key）写入 `.env`，compose 会自动
+读取——网关检测到默认凭据会拒绝启动，这一步不能省：
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git

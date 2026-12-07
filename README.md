@@ -115,9 +115,19 @@ CrossLink is a **universal adapter** between your application and any LLM provid
 
 ### Docker Compose (Recommended)
 
-A one-time `crosslink init` generates every secret (admin password, JWT
-secret, encryption key, gateway auth key) into a `.env` the compose file
-reads — the gateway refuses to boot on default credentials, so don't skip it:
+The fastest path — one script does the checks, builds/pulls the images,
+runs the one-time init and brings the stack up:
+
+```bash
+git clone https://github.com/HotRiceNoodles/CrossLink.git
+cd CrossLink
+bash scripts/install.sh
+```
+
+Prefer doing it by hand? A one-time `crosslink init` generates every secret
+(admin password, JWT secret, encryption key, gateway auth key) into a `.env`
+the compose file reads — the gateway refuses to boot on default credentials,
+so don't skip it:
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git

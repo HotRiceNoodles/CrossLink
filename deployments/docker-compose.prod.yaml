@@ -63,11 +63,15 @@ services:
       start_period: 10s
 
   frontend:
+    # Same pattern as gateway: install.sh retags a prebuilt ghcr image (or a
+    # locally built one) to crosslink-frontend:local; the build block is the
+    # from-source fallback.
     build:
       context: ${FRONTEND_PATH:-..}
       dockerfile: ${FRONTEND_DOCKERFILE:-deployments/docker/Dockerfile.frontend}
       args:
         FRONTEND_REPO_REF: ${FRONTEND_REF:-main}
+    image: crosslink-frontend:local
     ports:
       - "80:80"
     depends_on:
