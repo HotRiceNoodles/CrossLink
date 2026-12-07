@@ -101,7 +101,7 @@ CrossLink 充当你应用与任意 LLM 供应商之间的**万能转接头**：
 
 ### 前置要求
 
-- Docker 与 Docker Compose；或 Go 1.22+ 源码编译
+- Docker 与 Docker Compose（非 root 用户先 `sudo usermod -aG docker $USER` 并重新登录，或命令前加 `sudo`）；或 Go 1.22+ 源码编译
 - Compose 之外运行时需要 PostgreSQL 14+（或 KingbaseES）与 Redis 7+
 
 > **数据库支持等级**：PostgreSQL 14+ 与 KingbaseES 为一级支持（迁移完整）。
@@ -109,17 +109,57 @@ CrossLink 充当你应用与任意 LLM 供应商之间的**万能转接头**：
 
 ### Docker Compose（推荐）
 
-前端（[CrossLink-UI-Standard](https://github.com/HotRiceNoodles/CrossLink-UI-Standard)）和后端自动从 GitHub 拉取并构建，一条命令启动全部服务：
+首次部署先跑一次 `crosslink init`：交互式生成全部密钥（管理员密码、JWT
+secret、加密主钥、gateway auth key）写入 `.env`，compose 会自动读取——网关
+检测到默认凭据会拒绝启动，这一步不能省：
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
-docker compose -f deployments/docker-compose.dev.yaml up --build
+
+# 1. 构建 gateway 镜像
+docker build -f deployments/docker/Dockerfile -t crosslink:local .
+
+# 2. 一次性初始化：交互式问答，生成 .env 并打印密钥
+docker run --rm -it crosslink:local init -out - > .env
+
+# 3. 启动全部服务（首次会构建前端）
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
 ```
 
 管理后台与 API 网关统一入口：`http://localhost`（端口 80）——下文示例可直接照抄。
+**务必备份 `.env`**：里面的加密主钥（ENCRYPTION_KEY）**一旦丢失无法恢复**。
 
-> **国内网络？** 使用 `docker compose -f deployments/docker-compose.cn.yaml up --build`，已预配置 Go 和 npm 国内镜像。
+> **国内网络？** clone 走加速镜像
+>（`git clone https://gh-proxy.com/https://github.com/HotRiceNoodles/CrossLink.git`），
+> 并使用 CN 版 Dockerfile 构建（预配置 Go/npm 国内镜像）：
+>
+> ```bash
+> docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
+> # 之后同上面第 2、3 步，第 3 步换用 CN 前端 Dockerfile：
+> export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
+> docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
+> ```
+>
+> 若拉取基础镜像（`golang`、`node`、`postgres` 等）超时，先在
+> `/etc/docker/daemon.json` 配置 registry mirror。
+
+> **还没有供应商 Key？** 开启零成本 Demo 模式（mock 供应商 + 内置 Demo Key
+> 驱动公开的 `/demo` 体验页）：
+>
+> ```bash
+> printf 'DEMO_ENABLED=true\nDEMO_API_KEY=cl-%s\n' "$(openssl rand -hex 24)" >> .env
+> docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
+> ```
+
+### 开发者快速开始
+
+在仓库里做开发？dev 变体直接从当前检出构建、无需 `.env`——但网关仍需通过
+环境变量提供真实凭据（见上文）：
+
+```bash
+docker compose -f deployments/docker-compose.dev.yaml up --build
+```
 
 ### 源码编译
 
@@ -148,8 +188,10 @@ curl http://localhost/v1/chat/completions \
   }'
 ```
 
-> **还没有供应商 Key？** 开启零成本 Demo 模式（`config.yaml` 中 `demo.enabled: true`）——
-> mock 供应商 + 内置 Demo Key 会驱动公开的 `/demo` 体验页，无需任何上游账号即可体验网关。
+> **还没有供应商 Key？** 按上文「Docker Compose」末尾的说明在 `.env` 中开启
+> Demo 模式（`DEMO_ENABLED=true` + `DEMO_API_KEY`）——mock 供应商（模型
+> `mock-sonnet` / `mock-gpt4`）会驱动公开的 `/demo` 体验页，无需任何上游账号
+> 即可体验网关。
 
 **OpenAI SDK（Python）**
 
@@ -313,10 +355,14 @@ providers:
 
 ## 部署
 
+首次部署走快速开始的 init 流程（见上文）；此后更新：
+
 ```bash
-docker compose -f deployments/docker-compose.prod.yaml up -d --build   # 生产环境
-docker compose -f deployments/docker-compose.cn.yaml up --build        # 国内网络加速（Go/npm 镜像）
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --build   # 生产环境
 ```
+
+国内网络构建时导出 `FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn`
+并用 `deployments/docker/Dockerfile.cn` 构建 gateway 镜像（Go/npm 国内镜像预配置）。
 
 同时内置：生产就绪的 Nginx 配置（TLS、安全头、SSE 流式支持）位于
 `deployments/nginx/`，Caddyfile 提供 HTTPS 自动签发，systemd unit 用于裸机部署，

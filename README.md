@@ -106,7 +106,7 @@ CrossLink is a **universal adapter** between your application and any LLM provid
 
 ### Prerequisites
 
-- Docker and Docker Compose, **or** Go 1.22+ to build from source
+- Docker and Docker Compose (non-root users: `sudo usermod -aG docker $USER` then re-login, or prefix the commands with `sudo`), **or** Go 1.22+ to build from source
 - PostgreSQL 14+ (or KingbaseES) and Redis 7+ when running outside Compose
 
 > **Database support:** PostgreSQL 14+ and KingbaseES are first-class, fully
@@ -115,18 +115,61 @@ CrossLink is a **universal adapter** between your application and any LLM provid
 
 ### Docker Compose (Recommended)
 
-Frontend ([CrossLink-UI-Standard](https://github.com/HotRiceNoodles/CrossLink-UI-Standard)) and backend are built together. One command starts everything:
+A one-time `crosslink init` generates every secret (admin password, JWT
+secret, encryption key, gateway auth key) into a `.env` the compose file
+reads — the gateway refuses to boot on default credentials, so don't skip it:
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
-docker compose -f deployments/docker-compose.dev.yaml up --build
+
+# 1. Build the gateway image
+docker build -f deployments/docker/Dockerfile -t crosslink:local .
+
+# 2. One-time init: interactive; writes .env, prints the generated secrets.
+docker run --rm -it crosslink:local init -out - > .env
+
+# 3. Start everything (builds the frontend on first run)
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
 ```
 
 The dashboard and the API gateway share one entry point at `http://localhost`
-(port 80) — all examples below use it as-is.
+(port 80) — all examples below use it as-is. Back up `.env`: it holds the
+master encryption key, which is **unrecoverable if lost**.
 
-> **China network?** Use `docker compose -f deployments/docker-compose.cn.yaml up --build` with Go and npm mirrors pre-configured.
+> **China network?** Clone through an accelerator
+> (`git clone https://gh-proxy.com/https://github.com/HotRiceNoodles/CrossLink.git`)
+> and build with the CN Dockerfiles (Go/npm mirrors pre-configured):
+>
+> ```bash
+> docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
+> # then steps 2 and 3 as above, with the CN frontend Dockerfile for step 3:
+> export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
+> docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
+> ```
+>
+> If pulls of base images (`golang`, `node`, `postgres`, ...) time out,
+> configure a registry mirror in `/etc/docker/daemon.json` first.
+
+> **No provider key yet?** Enable the zero-cost demo mode (mock providers +
+> built-in demo key drive the public `/demo` page):
+>
+> ```bash
+> printf 'DEMO_ENABLED=true\nDEMO_API_KEY=cl-%s\n' "$(openssl rand -hex 24)" >> .env
+> docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
+> ```
+
+### Developer quick start
+
+Working on the repo? The dev variant builds straight from the checkout with
+no `.env` — but note the gateway then still requires real credentials via
+environment (see above):
+
+```bash
+docker compose -f deployments/docker-compose.dev.yaml up --build
+```
+
+### Build from Source
 
 ### Build from Source
 
@@ -156,8 +199,9 @@ curl http://localhost/v1/chat/completions \
   }'
 ```
 
-> **No provider key yet?** Enable zero-cost demo mode (`demo.enabled: true` in
-> `config.yaml`) — a mock provider plus an embedded demo key power a public `/demo` try
+> **No provider key yet?** Enable zero-cost demo mode in `.env` as shown in the
+> Docker Compose section above (`DEMO_ENABLED=true` + `DEMO_API_KEY`) — mock
+> providers (models `mock-sonnet` / `mock-gpt4`) power a public `/demo` try
 > page, so you can exercise the gateway without any upstream account.
 
 **OpenAI SDK (Python)**
@@ -335,10 +379,16 @@ providers:
 
 ## Deployment
 
+First-time deployments go through the quick-start init flow (see above);
+subsequent updates:
+
 ```bash
-docker compose -f deployments/docker-compose.prod.yaml up -d --build   # Production
-docker compose -f deployments/docker-compose.cn.yaml up --build        # China network (Go/npm mirrors)
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --build   # Production
 ```
+
+On China networks, build the gateway image with `deployments/docker/Dockerfile.cn`
+and export `FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn`
+(Go/npm mirrors pre-configured).
 
 Also included: production-ready Nginx config (TLS, security headers, SSE streaming)
 at `deployments/nginx/`, a Caddyfile for automatic HTTPS, a systemd unit, and a

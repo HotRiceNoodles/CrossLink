@@ -1,13 +1,25 @@
+# Container log rotation: without a limit, long-running deployments fill the
+# host disk. Override per-service if you ship logs elsewhere.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   gateway:
     # Two mutually exclusive options:
     #   1) Pre-built image (recommended): replace the `build:` block with
     #      image: ghcr.io/hotricenoodles/crosslink:${CROSSLINK_VERSION:-latest}
     #   2) Build from source (default below): requires the full repo checkout.
+    # The local tag lets the README quick start run `crosslink init` from the
+    # same image: docker run --rm -it crosslink:local init -out - > .env
     build:
       context: ..
-      dockerfile: deployments/docker/Dockerfile
+      dockerfile: ${GATEWAY_DOCKERFILE:-deployments/docker/Dockerfile}
+    image: crosslink:local
     restart: unless-stopped
+    logging: *default-logging
     environment:
       - CL_DATABASE_HOST=postgres
       - CL_DATABASE_PORT=5432
@@ -21,6 +33,23 @@ services:
       - CL_GATEWAY_AUTH_KEY=${GATEWAY_AUTH_KEY:?Set GATEWAY_AUTH_KEY}
       - CL_ADMIN_JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET}
       - CL_ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      # Remaining install-manifest values (`crosslink init` writes .env with
+      # these short names). Blank env = unset for the app, so omitting them
+      # keeps the image defaults.
+      - CL_ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - CL_CRYPTO_MODE=${CRYPTO_MODE:-}
+      - CL_BILLING_CURRENCY=${BILLING_CURRENCY:-}
+      # Zero-cost demo mode (mock providers, no upstream keys needed).
+      - CL_DEMO_ENABLED=${DEMO_ENABLED:-}
+      - CL_DEMO_API_KEY=${DEMO_API_KEY:-}
+      # Provider seed: providers.yaml references ${DEEPSEEK_API_KEY} etc.;
+      # the app expands these at seed time.
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+    volumes:
+      # Settle journal (billing integrity) and other runtime state. The image
+      # pre-creates /app/data with the right owner; a fresh named volume
+      # inherits that ownership.
+      - gateway-data:/app/data
     depends_on:
       postgres:
         condition: service_healthy
@@ -45,10 +74,12 @@ services:
       gateway:
         condition: service_healthy
     restart: unless-stopped
+    logging: *default-logging
 
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${DB_USER:-crosslink}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
@@ -64,6 +95,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: >
       redis-server
       ${REDIS_PASSWORD:+--requirepass $REDIS_PASSWORD}
@@ -77,3 +109,4 @@ services:
 
 volumes:
   pgdata:
+  gateway-data:

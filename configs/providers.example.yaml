@@ -6,6 +6,14 @@ providers:
     base_url: https://api.deepseek.com/v1
     api_key: ${DEEPSEEK_API_KEY}
     models:
+      # Both public names route to the same upstream model: the native name
+      # and the Anthropic-style alias (so /v1/messages examples work too).
+      - model_name: deepseek-chat
+        provider_model: deepseek-chat
+        weight: 3
+        priority: 1
+        input_price: 0.0014
+        output_price: 0.0028
       - model_name: claude-sonnet-4-20250514
         provider_model: deepseek-chat
         weight: 3

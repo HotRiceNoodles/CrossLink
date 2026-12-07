@@ -17,6 +17,11 @@ RUN CGO_ENABLED=0 go build -ldflags "-s -w \
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata
 RUN adduser -D -H crosslink
+# Pre-create the writable data dir with the right owner: compose mounts a
+# named volume here (settle journal lives in data/settle-journal). A fresh
+# named volume inherits the image dir's ownership, so the non-root process
+# can create files on first boot.
+RUN mkdir -p /app/data && chown crosslink:crosslink /app/data
 COPY --from=builder /crosslink /usr/local/bin/crosslink
 COPY deployments/docker/config.yaml /app/configs/config.yaml
 COPY configs/providers.example.yaml /app/configs/providers.yaml

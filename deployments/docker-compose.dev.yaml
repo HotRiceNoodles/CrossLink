@@ -1,8 +1,27 @@
+# Dev variant: gateway + frontend + PostgreSQL + Redis in one command.
+# For first-time deployment prefer docker-compose.prod.yaml with a `crosslink
+# init`-generated .env — see the README quick start. This file is for working
+# on the repo: it builds from the checkout and needs no .env.
 services:
   gateway:
     build:
       context: ..
       dockerfile: deployments/docker/Dockerfile
+    restart: unless-stopped
+    # Optional ../.env (same file `crosslink init` writes for the prod
+    # variant). Blank values are treated as unset by the app.
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      - CL_ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - CL_ADMIN_JWT_SECRET=${JWT_SECRET:-}
+      - CL_GATEWAY_AUTH_KEY=${GATEWAY_AUTH_KEY:-}
+      - CL_DEMO_ENABLED=${DEMO_ENABLED:-}
+      - CL_DEMO_API_KEY=${DEMO_API_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+    volumes:
+      - gateway-data:/app/data
     depends_on:
       postgres:
         condition: service_healthy
@@ -47,3 +66,4 @@ services:
 
 volumes:
   pgdata:
+  gateway-data:

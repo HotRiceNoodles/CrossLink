@@ -10,31 +10,59 @@ CrossLink ships with several deployment variants. Pick the one that matches your
 
 ## Docker Compose
 
-### Dev — gateway + frontend + PostgreSQL + Redis in one command
+### Prod (first-time deployment — start here)
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
+docker build -f deployments/docker/Dockerfile -t crosslink:local .
+docker run --rm -it crosslink:local init -out - > .env   # one-time: generates all secrets
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
+```
+
+`crosslink init` is interactive (deployment shape, DB/Redis passwords, admin
+password, billing currency, crypto mode). For headless installs use
+`--non-interactive` with `INIT_*` env vars — see `internal/install`. The
+gateway refuses to boot on default credentials, so `.env` is not optional.
+Back it up: `ENCRYPTION_KEY` is unrecoverable if lost.
+
+The prod compose file is tuned for production: restart policies, log
+rotation, a dedicated gateway data volume, and fail-fast `${VAR:?}` wiring
+for every secret.
+
+Validate a generated `.env` (or an existing deployment's config) before
+booting:
+
+```bash
+docker run --rm crosslink:local -preflight
+```
+
+### China network
+
+Clone through an accelerator (`https://gh-proxy.com/https://github.com/...`)
+and point the prod compose at the CN Dockerfiles (Go proxy `goproxy.cn` and
+npm mirror `registry.npmmirror.com` pre-configured — avoids build failures on
+slow international pulls):
+
+```bash
+docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
+export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
+```
+
+If base-image pulls (`golang`, `node`, `postgres`, ...) time out, configure a
+registry mirror in `/etc/docker/daemon.json`.
+
+### Dev — gateway + frontend + PostgreSQL + Redis in one command
+
+For working on the repo: builds straight from the checkout, optionally reads
+`../.env`:
+
+```bash
 docker compose -f deployments/docker-compose.dev.yaml up --build
 ```
 
 Frontend dashboard and API gateway are available at `http://localhost` (port 80).
-
-### Prod
-
-```bash
-docker compose -f deployments/docker-compose.prod.yaml up -d --build
-```
-
-The prod compose file is tuned for production: resource limits, restart policies, and separated networks.
-
-### China network
-
-Use the CN variant with Go proxy (`goproxy.cn`) and npm mirror (`registry.npmmirror.com`) pre-configured — avoids Docker build failures on slow international pulls:
-
-```bash
-docker compose -f deployments/docker-compose.cn.yaml up --build
-```
 
 ## Build from source
 

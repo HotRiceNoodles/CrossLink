@@ -20,8 +20,14 @@ import (
 
 // buildAuth validates the bootstrap credentials (admin and the gateway root
 // key) and seeds admin user + permissions.
+//
+// Order matters: every fail-closed check runs BEFORE LoadAdminPassword
+// persists anything. LoadAdminPassword writes the config password's hash to
+// system_settings on first boot; running it first would persist a known
+// default (admin123) and then exit — leaving a boot loop where the operator
+// "fixes" CL_ADMIN_PASSWORD but the already-persisted hash keeps the default
+// password active.
 func buildAuth(db *gorm.DB, cfg *config.Config) {
-	admin.LoadAdminPassword(db, &cfg.Admin)
 	if cfg.Admin.IsDefaultJWTSecret() {
 		slog.Error("insecure JWT secret detected: change admin.jwt_secret in config or set CL_ADMIN_JWT_SECRET env var")
 		os.Exit(1)
@@ -38,6 +44,7 @@ func buildAuth(db *gorm.DB, cfg *config.Config) {
 		slog.Error("insecure default gateway auth key detected: change gateway.auth_key in config or set CL_GATEWAY_AUTH_KEY env var (empty disables this credential)")
 		os.Exit(1)
 	}
+	admin.LoadAdminPassword(db, &cfg.Admin)
 	ensureAdminUser(db, &cfg.Admin)
 	ensureDefaultOrganization(db)
 	syncAdminPermissions(db)

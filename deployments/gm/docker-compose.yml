@@ -39,6 +39,10 @@ services:
       - CL_REDIS_ADDR=redis:6379
     ports:
       - "8080:8080"
+    volumes:
+      # Settle journal / runtime state; the image pre-creates /app/data with
+      # the runtime user's ownership.
+      - gateway-data:/app/data
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,3 +72,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  gateway-data:
