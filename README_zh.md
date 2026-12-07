@@ -144,13 +144,17 @@ docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
 > 若拉取基础镜像（`golang`、`node`、`postgres` 等）超时，先在
 > `/etc/docker/daemon.json` 配置 registry mirror。
 
-> **还没有供应商 Key？** 开启零成本 Demo 模式（mock 供应商 + 内置 Demo Key
+> **还没有供应商 Key？** 开启零成本 Demo 模式（mock 供应商 + Demo Key
 > 驱动公开的 `/demo` 体验页）：
 >
 > ```bash
-> printf 'DEMO_ENABLED=true\nDEMO_API_KEY=cl-%s\n' "$(openssl rand -hex 24)" >> .env
+> echo "DEMO_ENABLED=true" >> .env
 > docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
 > ```
+>
+> Demo API Key 会自动生成并在启动日志中打印
+>（`docker compose logs gateway | grep 'demo api key'`）；也可在 `.env` 里
+> 设置 `DEMO_API_KEY` 固定为自己的值。
 
 ### 开发者快速开始
 
@@ -189,7 +193,7 @@ curl http://localhost/v1/chat/completions \
 ```
 
 > **还没有供应商 Key？** 按上文「Docker Compose」末尾的说明在 `.env` 中开启
-> Demo 模式（`DEMO_ENABLED=true` + `DEMO_API_KEY`）——mock 供应商（模型
+> Demo 模式（`DEMO_ENABLED=true`）——mock 供应商（模型
 > `mock-sonnet` / `mock-gpt4`）会驱动公开的 `/demo` 体验页，无需任何上游账号
 > 即可体验网关。
 

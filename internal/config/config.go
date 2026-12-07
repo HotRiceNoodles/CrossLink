@@ -711,9 +711,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("GM mode requires 16-byte encryption key (SM4), got %d bytes", len(encKey))
 		}
 	}
-	if c.Demo.Enabled && strings.TrimSpace(c.Demo.APIKey) == "" {
-		return fmt.Errorf("demo.enabled is true but demo.api_key is empty")
-	}
+	// Demo mode with no api_key is NOT an error: the app generates a demo key
+	// at boot when demo mode is enabled without one (persisted in
+	// system_settings, shown on the public /demo page). It is a mock-only
+	// public credential.
 	return nil
 }
 

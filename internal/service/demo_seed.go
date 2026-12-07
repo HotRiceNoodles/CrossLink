@@ -1,10 +1,13 @@
 package service
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/crosslink/internal/crypto"
 	"github.com/crosslink/internal/model"
@@ -15,8 +18,41 @@ import (
 // /demo try page JS), NOT generated — so do not call GenerateRawKey here.
 const (
 	demoProviderName = "mock-demo"
-	demoKeyPrefix    = "cl-demo" // first 7 chars of demoKeyLiteral
+	demoKeyPrefix    = "cl-demo" // first 7 chars of the demo key literal
+	demoKeySetting   = "demo_api_key"
 )
+
+// ResolveDemoKey returns the demo API key for this deployment: the one set in
+// config/env is honoured by the caller; when demo mode is enabled without one
+// it loads the persisted key from system_settings, generating and persisting
+// a fresh cl-demo-<48 hex> on first use. The demo key is a mock-only public
+// credential (AllowedModels bounds it to mock backends), so persisting it in
+// plaintext and logging it at INFO is by design — the self-hosting operator
+// has no other channel to learn an auto-generated key.
+func ResolveDemoKey(db *gorm.DB) string {
+	var setting model.SystemSetting
+	// Qualified column (not `key` = ?) — the bare word is a SQL keyword and
+	// the quoting differs per dialect; qualification works everywhere.
+	if err := db.Where("system_settings.key = ?", demoKeySetting).First(&setting).Error; err == nil {
+		if key := strings.TrimSpace(setting.Value); key != "" {
+			return key
+		}
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		// crypto/rand failing is an environment-level emergency; fall back to
+		// a constant rather than refusing the (mock-only) demo mode.
+		slog.Error("demo key generation failed; using placeholder", "error", err)
+		return "cl-demo-disabled"
+	}
+	key := "cl-demo-" + hex.EncodeToString(buf)
+	if err := db.Save(&model.SystemSetting{Key: demoKeySetting, Value: key}).Error; err != nil {
+		// Still return it: seeding this boot works; it just rotates on restart.
+		slog.Warn("demo key could not be persisted; it will change on restart", "error", err)
+	}
+	slog.Info("demo mode: generated demo api key (mock-only)", "key", key)
+	return key
+}
 
 var demoModels = []string{"mock-sonnet", "mock-gpt4"}
 
@@ -95,7 +131,10 @@ func EnsureDemoSeed(db *gorm.DB, driver, demoAPIKey string, cp crypto.CryptoProv
 			}
 		}
 
-		// API key + hash (idempotent by key_prefix)
+		// API key + hash (idempotent by key_prefix; the hash rotates when the
+		// configured/generated demo key changes, so updating DEMO_API_KEY in
+		// .env — or an auto-generated key after a wiped system_settings —
+		// takes effect instead of silently keeping the old hash)
 		var existingKey model.APIKey
 		err = tx.Where("key_prefix = ?", prefix).First(&existingKey).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -123,6 +162,19 @@ func EnsureDemoSeed(db *gorm.DB, driver, demoAPIKey string, cp crypto.CryptoProv
 			}
 		} else if err != nil {
 			return fmt.Errorf("demo seed: query api key: %w", err)
+		} else if existingKey.KeyHash != keyHash {
+			if err := tx.Model(&model.APIKey{}).Where("id = ?", existingKey.ID).
+				Update("key_hash", keyHash).Error; err != nil {
+				return fmt.Errorf("demo seed: rotate api key hash: %w", err)
+			}
+			if err := tx.Model(&model.APIKeyHash{}).Where("key_prefix = ?", prefix).
+				Updates(map[string]any{
+					"key_hash":  keyHash,
+					"hash_algo": hashAlgo,
+				}).Error; err != nil {
+				return fmt.Errorf("demo seed: rotate hash record: %w", err)
+			}
+			slog.Info("demo key rotated", "key_prefix", prefix)
 		}
 		return nil
 	})

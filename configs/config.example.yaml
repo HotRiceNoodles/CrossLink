@@ -100,8 +100,8 @@ gateway:
 # you intend a public demo.
 demo:
   enabled: false                              # Set true to enable demo mode + /demo page
-  api_key: "cl-demo-0000-0000-0000-0000"      # Mock-only key embedded in the /demo page.
-                                              # Must be set when enabled. Env: CL_DEMO_API_KEY
+  api_key: ""                                 # Optional; auto-generated at boot when
+                                              # empty (logged at startup). Env: CL_DEMO_API_KEY
 
 rate_limit:
   # Bootstrap defaults — editable at runtime via Settings (PUT /admin/api/system/config,

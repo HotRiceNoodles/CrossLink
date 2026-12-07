@@ -152,12 +152,16 @@ master encryption key, which is **unrecoverable if lost**.
 > configure a registry mirror in `/etc/docker/daemon.json` first.
 
 > **No provider key yet?** Enable the zero-cost demo mode (mock providers +
-> built-in demo key drive the public `/demo` page):
+> a demo key drive the public `/demo` page):
 >
 > ```bash
-> printf 'DEMO_ENABLED=true\nDEMO_API_KEY=cl-%s\n' "$(openssl rand -hex 24)" >> .env
+> echo "DEMO_ENABLED=true" >> .env
 > docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
 > ```
+>
+> The demo API key is generated automatically and logged at startup
+> (`docker compose logs gateway | grep 'demo api key'`); set `DEMO_API_KEY`
+> in `.env` to pin your own.
 
 ### Developer quick start
 
@@ -200,7 +204,7 @@ curl http://localhost/v1/chat/completions \
 ```
 
 > **No provider key yet?** Enable zero-cost demo mode in `.env` as shown in the
-> Docker Compose section above (`DEMO_ENABLED=true` + `DEMO_API_KEY`) — mock
+> Docker Compose section above (`DEMO_ENABLED=true`) — mock
 > providers (models `mock-sonnet` / `mock-gpt4`) power a public `/demo` try
 > page, so you can exercise the gateway without any upstream account.
 

@@ -18,6 +18,7 @@ import (
 
 	"bufio"
 	"net"
+	"strings"
 
 	"github.com/crosslink/internal/admin"
 	"github.com/crosslink/internal/apidoc"
@@ -92,11 +93,16 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		slog.Warn("failed to seed prompt templates", "error", err)
 	}
 
-	// Optional zero-cost demo mode: seed a mock provider + embedded demo key.
-	// Disabled by default; only enabled in the demo deployment. Errors are
-	// non-fatal (logged) — a refused seed never blocks startup.
+	// Optional zero-cost demo mode: seed a mock provider + demo key. An empty
+	// demo.api_key is auto-generated (persisted in system_settings, logged at
+	// INFO — it is a mock-only public credential). Disabled by default;
+	// errors are non-fatal (logged) — a refused seed never blocks startup.
 	if cfg.Demo.Enabled {
-		if err := service.EnsureDemoSeed(db, cfg.Database.Driver, cfg.Demo.APIKey, cryptoProvider); err != nil {
+		demoKey := cfg.Demo.APIKey
+		if strings.TrimSpace(demoKey) == "" {
+			demoKey = service.ResolveDemoKey(db)
+		}
+		if err := service.EnsureDemoSeed(db, cfg.Database.Driver, demoKey, cryptoProvider); err != nil {
 			slog.Warn("demo seed skipped", "error", err)
 		} else {
 			slog.Info("demo mode seeded", "provider", "mock-demo")
