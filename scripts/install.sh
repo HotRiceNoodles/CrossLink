@@ -114,7 +114,13 @@ else
     -e INIT_ADMIN_PASSWORD=... crosslink:local init -out - --non-interactive --shape docker > .env"
   fi
   say "generating .env via 'crosslink init' (interactive)"
-  docker run --rm -it crosslink:local init -out - > .env
+  # NOT `init -out - > .env`: docker's -t merges container stderr into the
+  # client's stdout stream, so the redirect would swallow every prompt into
+  # the file and leave a blank screen. Mount the working dir instead and let
+  # init write the manifest directly; --user keeps the file owned by you
+  # (SUDO_* so a sudo'd script still writes as the invoking user).
+  docker run --rm -it --user "${SUDO_UID:-$(id -u)}:${SUDO_GID:-$(id -g)}" \
+    -v "$(pwd)":/host crosslink:local init -out /host/.env
 fi
 
 # --- 6. start + health --------------------------------------------------------
