@@ -66,6 +66,17 @@ func (p *PostgresDialect) PartitionSupport() PartitionSupport {
 func (p *PostgresDialect) InitDB() (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(p.dsn()), gormRuntimeConfig())
 	if err != nil {
+		// 28P01 (bad password) after a redeploy almost always means the
+		// pgdata volume predates the current credentials: PostgreSQL applies
+		// POSTGRES_PASSWORD only when initializing an EMPTY volume. Say so —
+		// the bare SASL failure sends operators chasing the wrong cause.
+		if strings.Contains(err.Error(), "28P01") || strings.Contains(err.Error(), "password authentication failed") {
+			return nil, fmt.Errorf(`open database: %w
+hint: postgres rejected these credentials. If the database volume was created by an
+earlier install, it still authenticates with THAT install's password (POSTGRES_PASSWORD
+only applies when initializing an empty volume). Either restore the original DB_PASSWORD,
+or recreate the database volume (docker compose down -v -- WARNING: destroys all data)`, err)
+		}
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 

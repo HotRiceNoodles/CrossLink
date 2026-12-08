@@ -6,9 +6,11 @@
 > 行提示 + 报错)。修复:挂载工作目录 + `init -out /host/.env` 直接写文件,
 > `--user ${SUDO_UID:-$(id -u)}` 保证文件属主。已用伪 TTY 端到端验证:提示上屏、
 > .env 规范、交互输入的 admin 密码可登录。
-> 连带新发现(未修,记录为 P11):重跑 init 换 DB 密码后,旧 pgdata 卷仍是旧密码
-> 初始化的库 → gateway SASL 认证失败重启循环,报错不指向"卷与 .env 密码不匹配"。
-> 首装(空卷)不受影响。
+> 连带新发现 P11(已修,2026-12-08):重跑 init 换 DB 密码后,旧 pgdata 卷仍是旧密码
+> 初始化的库 → gateway SASL 认证失败重启循环。注意"删光容器和镜像"清不掉卷
+> (postgres 密码在卷里,需 `down -v` / `docker volume rm`)。修复:① postgres.go 在
+> 28P01 错误上附加 hint(卷沿用旧密码 / down -v 重建);② install.sh 在 init 提问前
+> 检测已有卷并预警"输入原安装的 DB 密码"。均已实测验证。
 
 > **修复状态(2026-12-07 第二轮)**:P5/P6/P7/P8/E1/E7 已修复并在服务器完成
 > 全新安装验证(build → init → up 一次成功,init 生成的密码可登录,种子用户名

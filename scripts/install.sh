@@ -108,6 +108,20 @@ fi
 if [ -f .env ]; then
   say ".env already exists — keeping it (delete it to re-run init)"
 else
+  # An existing database volume + a NEW manifest is the classic mismatch:
+  # PostgreSQL applies POSTGRES_PASSWORD only when initializing an EMPTY
+  # volume, so a changed DB password leaves the old one active and the
+  # gateway crash-loops on SASL auth. Warn BEFORE the TTY check and the
+  # questions — headless runs and interactive ones both need to see it —
+  # so the operator can type the ORIGINAL password (or plan to recreate
+  # the volume).
+  if docker volume ls --format '{{.Name}}' 2>/dev/null | grep -qx 'deployments_pgdata'; then
+    warn "an existing database volume (deployments_pgdata) was detected"
+    warn "PostgreSQL only applies the DB password on FIRST initialization of an empty volume."
+    warn "When asked for the database password, reuse the ORIGINAL install's password,"
+    warn "or the gateway will fail auth. To start over instead: docker compose --env-file .env \\"
+    warn "  -f deployments/docker-compose.prod.yaml down -v   (WARNING: destroys all data)"
+  fi
   if [ ! -t 0 ]; then
     die "no TTY for the interactive installer. Re-run from a terminal, or headless:
   docker run --rm -e INIT_DB_PASSWORD=... -e INIT_REDIS_PASSWORD=... \\
