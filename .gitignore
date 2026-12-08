@@ -32,3 +32,5 @@ RELEASE_NOTES.md
 
 # guard console: the placeholder IS tracked; real builds overwrite dist in place
 !internal/guardapp/console/dist/
+
+data/

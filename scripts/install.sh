@@ -50,7 +50,14 @@ fi
 
 port="${CL_SERVER_PORT:-80}"
 if ss -tln 2>/dev/null | awk '{print $4}' | grep -qE ":${port}\$"; then
-  die "port ${port} is already in use — export CL_SERVER_PORT=<other-port> and retry"
+  # Re-running over a live install: the port being held by OUR frontend is
+  # fine — compose up -d reconciles it. Anything else is a real conflict.
+  if [ -n "$(docker ps -q --filter name=deployments-frontend-1)" ] \
+     && docker port deployments-frontend-1 2>/dev/null | grep -qE "^${port}/"; then
+    say "port ${port} is held by the running CrossLink frontend — continuing"
+  else
+    die "port ${port} is already in use — export CL_SERVER_PORT=<other-port> and retry"
+  fi
 fi
 
 # --- 3. network variant ------------------------------------------------------
@@ -104,23 +111,77 @@ if [ "$fe_ok" -eq 0 ]; then
   docker build -f "${FRONTEND_DOCKERFILE:-deployments/docker/Dockerfile.frontend}" -t crosslink-frontend:local .
 fi
 
-# --- 5. one-time init ---------------------------------------------------------
+# --- 5. one-time init (or reuse) ----------------------------------------------
+pg_volume_exists() {
+  docker volume ls --format '{{.Name}}' 2>/dev/null | grep -qx 'deployments_pgdata'
+}
+
+# verify_db_auth: start a throwaway postgres on the EXISTING volume and try
+# the credentials from .env. A mismatch would otherwise only surface as a
+# gateway SASL crash loop several layers later.
+verify_db_auth() {
+  # Never attach a second postgres to a volume the running stack owns —
+  # two writers on one data dir corrupts it. If the stack is already up,
+  # those credentials are evidently working.
+  if [ -n "$(docker ps -q --filter name=deployments-postgres)" ]; then
+    say "stack already running with the existing volume — skipping credential probe"
+    return 0
+  fi
+  db_pw="$(sed -n 's/^DB_PASSWORD="\(.*\)"$/\1/p' .env | head -1)"
+  [ -z "$db_pw" ] && db_pw="$(sed -n 's/^DB_PASSWORD=\(.*\)$/\1/p' .env | head -1)"
+  say "verifying database credentials against the existing volume"
+  cid="$(docker run -d --rm \
+    -v deployments_pgdata:/var/lib/postgresql/data \
+    -e POSTGRES_PASSWORD=probe-placeholder postgres:16-alpine 2>/dev/null || true)"
+  [ -z "$cid" ] && { warn "could not start a probe postgres — skipping verification"; return 0; }
+  for _ in $(seq 1 30); do
+    docker exec "$cid" pg_isready -U crosslink >/dev/null 2>&1 && break
+    sleep 1
+  done
+  # Connect over the container's NON-loopback address: the official postgres
+  # image trusts unix sockets AND 127.0.0.1/::1, so only an eth0 connection
+  # actually exercises the password (scram) the gateway will use.
+  if docker exec -e PGPASSWORD="$db_pw" "$cid" \
+      sh -c 'psql -h "$(hostname -i)" -U crosslink -d crosslink -tc "SELECT 1"' >/dev/null 2>&1; then
+    docker rm -f "$cid" >/dev/null 2>&1
+    say "database credentials verified"
+    return 0
+  fi
+  docker rm -f "$cid" >/dev/null 2>&1
+  die "the DB_PASSWORD in .env does not match the existing database volume.
+  PostgreSQL keeps the password from the FIRST initialization. Restore the
+  original .env, or wipe the volume and reinstall:
+    docker volume rm deployments_pgdata   (WARNING: destroys all data)"
+}
+
 if [ -f .env ]; then
-  say ".env already exists — keeping it (delete it to re-run init)"
+  say ".env already exists — reusing it (delete it to re-run init)"
+  if pg_volume_exists; then
+    verify_db_auth
+  fi
 else
-  # An existing database volume + a NEW manifest is the classic mismatch:
-  # PostgreSQL applies POSTGRES_PASSWORD only when initializing an EMPTY
-  # volume, so a changed DB password leaves the old one active and the
-  # gateway crash-loops on SASL auth. Warn BEFORE the TTY check and the
-  # questions — headless runs and interactive ones both need to see it —
-  # so the operator can type the ORIGINAL password (or plan to recreate
-  # the volume).
-  if docker volume ls --format '{{.Name}}' 2>/dev/null | grep -qx 'deployments_pgdata'; then
-    warn "an existing database volume (deployments_pgdata) was detected"
-    warn "PostgreSQL only applies the DB password on FIRST initialization of an empty volume."
-    warn "When asked for the database password, reuse the ORIGINAL install's password,"
-    warn "or the gateway will fail auth. To start over instead: docker compose --env-file .env \\"
-    warn "  -f deployments/docker-compose.prod.yaml down -v   (WARNING: destroys all data)"
+  # .env missing but a database volume exists: the volume's password cannot
+  # be recovered (postgres stores only a hash), so the only paths are a
+  # confirmed wipe or an abort.
+  if pg_volume_exists; then
+    warn "an existing database volume (deployments_pgdata) was detected, but .env is missing"
+    warn "the original database password cannot be recovered from the volume"
+    if [ -t 0 ]; then
+      read -r -p "Wipe the volume and install fresh? ALL DATA WILL BE LOST [y/N] " ans
+      case "$ans" in
+        y|Y)
+          docker volume rm deployments_pgdata >/dev/null 2>&1 \
+            || die "failed to remove deployments_pgdata (is a container using it?)"
+          say "database volume wiped — starting fresh"
+          ;;
+        *)
+          die "aborted — restore the original .env, or remove the volume manually"
+          ;;
+      esac
+    else
+      die "no TTY, no .env, existing database volume — restore the original .env,
+  or re-run from a terminal to choose whether to wipe it"
+    fi
   fi
   if [ ! -t 0 ]; then
     die "no TTY for the interactive installer. Re-run from a terminal, or headless:
