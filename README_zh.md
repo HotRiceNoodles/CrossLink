@@ -129,7 +129,7 @@ cd CrossLink
 docker build -f deployments/docker/Dockerfile -t crosslink:local .
 
 # 2. 一次性初始化：交互式问答，生成 .env 并打印密钥
-docker run --rm -it crosslink:local init -out - > .env
+docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env
 
 # 3. 启动全部服务（首次会构建前端）
 docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d

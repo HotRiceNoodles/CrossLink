@@ -16,7 +16,7 @@ CrossLink ships with several deployment variants. Pick the one that matches your
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
 docker build -f deployments/docker/Dockerfile -t crosslink:local .
-docker run --rm -it crosslink:local init -out - > .env   # one-time: generates all secrets
+docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env   # one-time: generates all secrets
 docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
 ```
 

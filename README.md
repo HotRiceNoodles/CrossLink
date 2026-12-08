@@ -137,7 +137,7 @@ cd CrossLink
 docker build -f deployments/docker/Dockerfile -t crosslink:local .
 
 # 2. One-time init: interactive; writes .env, prints the generated secrets.
-docker run --rm -it crosslink:local init -out - > .env
+docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env
 
 # 3. Start everything (builds the frontend on first run)
 docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
