@@ -30,6 +30,9 @@ func (m *mockUserRepo) Create(_ context.Context, _ *model.User) error           
 func (m *mockUserRepo) Update(_ context.Context, _ *model.User) error              { return nil }
 func (m *mockUserRepo) Delete(_ context.Context, _ int64) error                    { return nil }
 func (m *mockUserRepo) CountByRoleName(_ context.Context, _ string) (int64, error) { return 1, nil }
+func (m *mockUserRepo) UpdateColumnsByID(_ context.Context, _ int64, _ map[string]any) error {
+	return nil
+}
 
 func TestKeyHandler_Transfer_SuccessAndGuards(t *testing.T) {
 	t.Parallel()

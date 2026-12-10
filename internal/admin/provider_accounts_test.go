@@ -20,7 +20,8 @@ import (
 	"github.com/crosslink/internal/repository"
 	"github.com/crosslink/internal/router"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
+	sqlite "github.com/glebarez/sqlite"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/datatypes"
@@ -469,7 +470,7 @@ func TestPlanPool_ViewsReflectRuntimeState(t *testing.T) {
 	assert.Equal(t, "已达到 5小时 的使用上限", byName["cooling"].Cooldown.Reason)
 	assert.Greater(t, byName["cooling"].Cooldown.RemainingSeconds, int64(7000))
 	assert.Equal(t, "auth_invalid", byName["auth"].Availability)
-	assert.Equal(t, accountSummary{Total: 5, Healthy: 1, SoftLimited: 1, CoolingDown: 1, AuthInvalid: 1}, list.Data.Summary)
+	assert.Equal(t, accountSummary{Total: 5, Healthy: 1, SoftLimited: 1, HardLimited: 1, CoolingDown: 1, AuthInvalid: 1}, list.Data.Summary)
 
 	// reset-cooldown: circuit, shared cooldown and row all cleared.
 	w = f.call(t, http.MethodPost, "/account/reset-cooldown", nil, idParams(fmt.Sprint(cooling.ID)))
@@ -480,6 +481,45 @@ func TestPlanPool_ViewsReflectRuntimeState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, row.CooldownUntil, "the persisted cooldown is cleared too")
 	assert.Equal(t, provider.CircuitOpen, f.health.CircuitState(provider.AccountHealthKey("pool", auth.ID), ""), "the sibling is untouched")
+}
+
+func TestPlanPool_ListAccounts_ReportsQuotaDegradedOnRedisFailure(t *testing.T) {
+	f := newPlanPoolFixture(t, testPlanExtra)
+	acct := createTestAccount(t, f, "acct-1", "sk-plan-deg-000001")
+
+	// Normal single-process mode (nil Redis): not degraded.
+	w := f.call(t, http.MethodGet, "/accounts", nil, idParams(""))
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp struct {
+		Data struct {
+			QuotaDegraded bool          `json:"quota_degraded"`
+			Accounts      []AccountView `json:"accounts"`
+		} `json:"data"`
+	}
+	decodeResponse(t, w, &resp)
+	assert.False(t, resp.Data.QuotaDegraded)
+
+	// Point quota tracker at an unreachable Redis port so UsageMany fails and falls back to in-process counts.
+	badRdb := redis.NewClient(&redis.Options{
+		Addr:         "127.0.0.1:1",
+		DialTimeout:  50 * time.Millisecond,
+		ReadTimeout:  50 * time.Millisecond,
+		WriteTimeout: 50 * time.Millisecond,
+		MaxRetries:   0,
+	})
+	t.Cleanup(func() { _ = badRdb.Close() })
+	degradedTracker := router.NewAccountQuotaTracker(badRdb)
+	// Record falls back to in-process memory when Redis is unreachable; verify the count is still surfaced!
+	_ = degradedTracker.Record(context.Background(), acct.ID, 7, 500)
+	f.h.SetPlanPool(f.accounts, degradedTracker, f.cooldowns)
+
+	w = f.call(t, http.MethodGet, "/accounts", nil, idParams(""))
+	require.Equal(t, http.StatusOK, w.Code)
+	decodeResponse(t, w, &resp)
+	assert.True(t, resp.Data.QuotaDegraded, "Redis failure must surface quota_degraded=true")
+	require.Len(t, resp.Data.Accounts, 1)
+	require.NotNil(t, resp.Data.Accounts[0].Quota)
+	assert.Equal(t, int64(7), resp.Data.Accounts[0].Quota.W5h.Requests, "in-process fallback count must still be surfaced")
 }
 
 func TestPlanPool_ResolvePoolCredential(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/crosslink/internal/captcha"
 	"github.com/crosslink/internal/config"
@@ -346,6 +347,9 @@ func JWTAuthMiddlewareWithRevocation(cfg config.AdminConfig, db *gorm.DB, cp cry
 
 		c.Set("user_id", claims.UserID)
 		c.Set("session_id", claims.ID) // jti: per-login session identity (B5 re-auth binding)
+		// Reported by /auth/permissions: the browser keeps a copy of this flag
+		// that outlives a reload and can go stale.
+		c.Set("force_password_change", forcePasswordChange)
 		// Session fingerprint for sensitive-op re-auth (B5): derived from the
 		// credential THIS middleware actually verified (tokenStr — cookie
 		// first, else the Authorization bearer), NEVER from an unverified
@@ -619,6 +623,16 @@ func isLegacyHash(hash string) bool {
 	return len(hash) == 64 && !strings.HasPrefix(hash, "$2")
 }
 
+// maxPasswordBytes is all bcrypt hashes; the rest of a longer password is
+// ignored, so it only looks longer.
+const maxPasswordBytes = 72
+
+// PasswordTooLong reports whether a password is longer than bcrypt hashes.
+// The guard binary's own change handler asks the same question.
+func PasswordTooLong(password string) bool {
+	return len(password) > maxPasswordBytes
+}
+
 const passwordCharset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*"
 
 func GenerateRandomPassword() (string, error) {
@@ -714,9 +728,10 @@ func GetPermissionsHandler(roleRepo *repository.RoleRepo, readiness *ReadinessCh
 		perms := license.EffectiveActions(dbActions)
 		c.JSON(http.StatusOK, gin.H{
 			"data": gin.H{
-				"permissions":  perms,
-				"tier":         license.G().CurrentTier(),
-				"setup_needed": readiness != nil && readiness.SetupNeeded(c.Request.Context()),
+				"permissions":           perms,
+				"tier":                  license.G().CurrentTier(),
+				"setup_needed":          readiness != nil && readiness.SetupNeeded(c.Request.Context()),
+				"force_password_change": c.GetBool("force_password_change"),
 			},
 		})
 	}
@@ -825,11 +840,20 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "passwords do not match")
 			return
 		}
-		if len(input.NewPassword) < 8 {
+		// Eight characters, not bytes: three CJK characters are three.
+		if utf8.RuneCountInString(input.NewPassword) < 8 {
 			if auditSvc != nil {
 				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", "", "", service.AuditDetail(map[string]any{"reason": "password_too_short"}))
 			}
 			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "password must be at least 8 characters")
+			return
+		}
+		// bcrypt hashes 72 bytes and refuses anything longer.
+		if PasswordTooLong(input.NewPassword) {
+			if auditSvc != nil {
+				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", "", "", service.AuditDetail(map[string]any{"reason": "password_too_long"}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrPasswordTooLong, "password must be at most 72 bytes")
 			return
 		}
 
@@ -843,11 +867,31 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 			return
 		}
 
+		// An account provisioned by SSO has no password: nothing to check the
+		// current one against, and none to change.
+		if user.PasswordHash == "" {
+			if auditSvc != nil {
+				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", fmt.Sprintf("%d", user.ID), user.Username, service.AuditDetail(map[string]any{"reason": "password_not_set"}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrPasswordNotSet, "this account signs in through SSO and has no password")
+			return
+		}
+
 		if !verifyPassword(input.CurrentPassword, user.PasswordHash) {
 			if auditSvc != nil {
 				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", fmt.Sprintf("%d", user.ID), user.Username, service.AuditDetail(map[string]any{"reason": "wrong_current_password"}))
 			}
 			errorResp(c, http.StatusForbidden, ErrIncorrectOldPassword, "current password is incorrect")
+			return
+		}
+
+		// A change must be a new password: the first-login one exists to retire
+		// the seeded password (config file, welcome mail).
+		if input.NewPassword == input.CurrentPassword {
+			if auditSvc != nil {
+				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", fmt.Sprintf("%d", user.ID), user.Username, service.AuditDetail(map[string]any{"reason": "password_unchanged"}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrPasswordUnchanged, "new password must be different from the current password")
 			return
 		}
 
@@ -866,7 +910,14 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 		// version moves on, so tokens issued before it stop validating
 		// (audit #15 / #24). The token minted below carries the new version.
 		user.TokenVersion++
-		if err := userRepo.Update(c.Request.Context(), user); err != nil {
+		// Only the password's own columns are written. Saving the whole row as
+		// it was read — half a second of bcrypt earlier — undid an edit made to
+		// the same user in the meantime: a disablement, a role change.
+		if err := userRepo.UpdateColumnsByID(c.Request.Context(), user.ID, map[string]any{
+			"password_hash":         string(hash),
+			"force_password_change": false,
+			"token_version":         gorm.Expr("token_version + 1"),
+		}); err != nil {
 			if auditSvc != nil {
 				auditSvc.LogFailure(c, "auth:change_forced_password", "auth", fmt.Sprintf("%d", user.ID), user.Username, service.AuditDetail(map[string]any{"reason": "update_failed", "error": err.Error()}))
 			}

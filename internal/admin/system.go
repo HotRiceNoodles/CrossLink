@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/debug"
@@ -215,8 +216,8 @@ func (h *SystemHandler) Info(c *gin.Context) {
 }
 
 func (h *SystemHandler) ChangePassword(c *gin.Context) {
-	// Only admin users can change the system admin password.
-	// Non-admin users should use ChangeForcedPasswordHandler for self-service.
+	// Only admin users reach this endpoint, to change their own account
+	// password. Non-admin users use ChangeForcedPasswordHandler instead.
 	if !IsAdmin(c) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "system:password_change", "setting", "admin_password", h.cfg.Username, service.AuditDetail(map[string]any{"reason": "insufficient_permissions"}))
@@ -225,23 +226,63 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	var req struct {
-		OldPassword string `json:"old_password" binding:"required"`
-		NewPassword string `json:"new_password" binding:"required,min=8,max=128"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
+	// Each refusal names its own reason. A binding tag used to answer every
+	// invalid request with "new password must be at least 8 characters".
+	refuse := func(reason, code, message string) {
 		if h.auditSvc != nil {
-			h.auditSvc.LogFailure(c, "system:password_change", "setting", "admin_password", h.cfg.Username, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+			h.auditSvc.LogFailure(c, "system:password_change", "setting", "admin_password", h.cfg.Username, service.AuditDetail(map[string]any{"reason": reason}))
 		}
-		errorResp(c, http.StatusBadRequest, ErrPasswordTooShort, "new password must be at least 8 characters")
+		errorResp(c, http.StatusBadRequest, code, message)
+	}
+	var req struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if c.ShouldBindJSON(&req) != nil {
+		refuse("invalid_request", ErrInvalidRequest, "invalid request")
+		return
+	}
+	if req.OldPassword == "" {
+		refuse("old_password_required", ErrOldPasswordRequired, "old password is required")
+		return
+	}
+	// Eight characters, not bytes: three CJK characters are three.
+	if utf8.RuneCountInString(req.NewPassword) < 8 {
+		refuse("password_too_short", ErrPasswordTooShort, "new password must be at least 8 characters")
+		return
+	}
+	// bcrypt hashes 72 bytes and refuses anything longer.
+	if PasswordTooLong(req.NewPassword) {
+		refuse("password_too_long", ErrPasswordTooLong, "password must be at most 72 bytes")
 		return
 	}
 
-	if !verifyPassword(req.OldPassword, h.cfg.PasswordHash) {
+	// The current password is the one that signs this account in: the
+	// users row. The hash cached at boot (system_settings) is only the
+	// seed — a later change such as the first-login forced change
+	// rewrites the row alone and leaves it stale.
+	var user model.User
+	if err := h.db.WithContext(c.Request.Context()).First(&user, GetUserID(c)).Error; err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "system:password_change", "setting", "admin_password", h.cfg.Username, service.AuditDetail(map[string]any{"reason": "user_not_found", "error": err.Error()}))
+		}
+		errorResp(c, http.StatusNotFound, ErrUserNotFound, "user not found")
+		return
+	}
+
+	if !verifyPassword(req.OldPassword, user.PasswordHash) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "system:password_change", "setting", "admin_password", h.cfg.Username, service.AuditDetail(map[string]any{"reason": "wrong_old_password"}))
 		}
 		errorResp(c, http.StatusForbidden, ErrIncorrectOldPassword, "old password is incorrect")
+		return
+	}
+
+	if req.NewPassword == req.OldPassword {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "system:password_change", "setting", "admin_password", h.cfg.Username, service.AuditDetail(map[string]any{"reason": "password_unchanged"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrPasswordUnchanged, "new password must be different from the current password")
 		return
 	}
 
@@ -259,13 +300,13 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 		if err := tx.Save(&model.SystemSetting{Key: "admin_password_hash", Value: hashStr}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&model.User{}).Where("username = ?", h.cfg.Username).Update("password_hash", hashStr).Error; err != nil {
+		if err := tx.Model(&model.User{}).Where("id = ?", user.ID).Update("password_hash", hashStr).Error; err != nil {
 			return err
 		}
 		// A password change ends every session issued before it — the current
 		// one included, so the caller signs in again with the new password
 		// (audit #15).
-		return tx.Model(&model.User{}).Where("username = ?", h.cfg.Username).
+		return tx.Model(&model.User{}).Where("id = ?", user.ID).
 			UpdateColumn("token_version", gorm.Expr("token_version + 1")).Error
 	})
 	if err != nil {
@@ -275,7 +316,6 @@ func (h *SystemHandler) ChangePassword(c *gin.Context) {
 		internalErr(c, err, "save password failed")
 		return
 	}
-	h.cfg.PasswordHash = hashStr
 
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "system:password_change", "setting", "admin_password", h.cfg.Username, nil)

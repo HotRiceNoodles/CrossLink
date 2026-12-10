@@ -476,8 +476,12 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	if len(cfg.Server.TrustedProxies) > 0 {
-		r.SetTrustedProxies(cfg.Server.TrustedProxies)
-		slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", cfg.Server.TrustedProxies)
+		if err := r.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+			// gin keeps its trusted set empty after a parse error: every client then looks like the proxy
+			slog.Error("server.trusted_proxies not applied: each entry must be an IP address or CIDR; X-Forwarded-For is ignored until it is fixed", "error", err, "proxies", cfg.Server.TrustedProxies)
+		} else {
+			slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", cfg.Server.TrustedProxies)
+		}
 	} else {
 		r.SetTrustedProxies(nil)
 	}
@@ -509,8 +513,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		c.JSON(http.StatusOK, gin.H{"status": "live"})
 	})
 
-	// Public OpenAPI spec — for Postman/codegen import. No auth (published docs).
-	r.GET("/openapi.json", handler.OpenAPIHandler)
+	// Public OpenAPI spec — for Postman/codegen import. No auth, so it is
+	// switched by apidocs.enabled: on for the deployments that publish their
+	// contract, off in the delivery packages.
+	registerAPIDocs(r, cfg.APIDocs.Enabled)
 
 	// Prometheus metrics endpoint (requires gateway auth key). With no key it
 	// refuses every request (fail closed) instead of answering unauthenticated
@@ -759,7 +765,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.GET("/usage/daily", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.DailyTrend)
 		adminGroup.GET("/usage/models", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.ModelDistribution)
 		adminGroup.GET("/usage/templates", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.TemplateStats)
+		adminGroup.GET("/usage/reconciliation", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.ReconciliationPreview)
 		adminGroup.GET("/usage/reconciliation/export", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.ReconciliationExport)
+		adminGroup.GET("/usage/sessions", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.Sessions)
 		adminGroup.GET("/usage/team-stats", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.TeamStats)
 		adminGroup.GET("/usage/:id", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.Get)
 		adminGroup.GET("/routing/stats", middleware.RequireAction(permCache, "routing:stats"), handlers.Routing.Stats)
@@ -855,7 +863,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		// First-run setup wizard persistence (system_settings KV rows).
 		adminGroup.POST("/system/setup/apply", middleware.RequireAction(permCache, "system:update"), handlers.Setup.Apply)
 		adminGroup.POST("/system/setup/skip", middleware.RequireAction(permCache, "system:update"), handlers.Setup.Skip)
-		adminGroup.POST("/system/password", middleware.RequireAction(permCache, "system:password"), handlers.System.ChangePassword)
+		// Verifying the old password makes this a password oracle for anyone
+		// holding an admin session — the same per-user budget as the self-service
+		// endpoint, which it shares through the key prefix.
+		adminGroup.POST("/system/password", middleware.AdminRateLimit(rdb, 10, time.Minute, "pwd:"), middleware.RequireAction(permCache, "system:password"), handlers.System.ChangePassword)
 		// Content-log toggle — community-core setting; the aggregate
 		// /system/settings endpoint stays in the Pro overlay.
 		adminGroup.GET("/system/content-log", middleware.RequireAction(permCache, "system:view"), handlers.System.GetContentLog)
@@ -1280,6 +1291,14 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	}
 
 	slog.Info("server exited")
+}
+
+// registerAPIDocs publishes the bundled OpenAPI spec at /openapi.json when
+// apidocs.enabled is on; switched off, the path is simply not routed (404).
+func registerAPIDocs(r *gin.Engine, enabled bool) {
+	if enabled {
+		r.GET("/openapi.json", handler.OpenAPIHandler)
+	}
 }
 
 func healthCheck(db *gorm.DB) gin.HandlerFunc {

@@ -27,6 +27,14 @@ func TestUsageModelDistribution_LeavesOutRowsWithoutModel(t *testing.T) {
 		row := noModel
 		require.NoError(t, db.Create(&row).Error)
 	}
+	// Empty-string model_requested (e.g. integrity_probe rows) must also be
+	// excluded from the per-model ranking while remaining in overall totals.
+	for i := 0; i < 5; i++ {
+		require.NoError(t, db.Create(&model.UsageLog{
+			RouteType: "integrity_probe", ModelRequested: "", ModelUsed: "",
+			StatusCode: 200, Currency: "CNY", CreatedAt: time.Now(),
+		}).Error)
+	}
 
 	w := doGet(t, "/admin/api/usage/models?days=7", h.ModelDistribution)
 	var resp struct {
@@ -36,6 +44,7 @@ func TestUsageModelDistribution_LeavesOutRowsWithoutModel(t *testing.T) {
 	require.Len(t, resp.Data, 2, "model-a and model-b only; body=%s", w.Body.String())
 	for _, m := range resp.Data {
 		assert.NotEqual(t, service.UsageNoModel, m.Model)
+		assert.NotEmpty(t, m.Model)
 	}
 
 	w = doGet(t, "/admin/api/usage/stats", h.Stats)
@@ -46,8 +55,8 @@ func TestUsageModelDistribution_LeavesOutRowsWithoutModel(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &totals))
-	assert.Equal(t, int64(25), totals.Data.TotalRequests, "5 fixture rows + 20 rejected requests")
-	assert.InDelta(t, 20.0/25.0, totals.Data.ErrorRate, 1e-9, "the rejected requests are still failures of the gateway")
+	assert.Equal(t, int64(30), totals.Data.TotalRequests, "5 fixture rows + 20 rejected + 5 probe rows")
+	assert.InDelta(t, 20.0/30.0, totals.Data.ErrorRate, 1e-9, "the rejected requests are still failures of the gateway")
 }
 
 // The list endpoint is the log: a row without a model stays reachable there,

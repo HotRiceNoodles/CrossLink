@@ -88,6 +88,7 @@ type accountSummary struct {
 	Total       int `json:"total"`
 	Healthy     int `json:"healthy"`
 	SoftLimited int `json:"soft_limited"`
+	HardLimited int `json:"hard_limited"`
 	CoolingDown int `json:"cooling_down"`
 	AuthInvalid int `json:"auth_invalid"`
 	Disabled    int `json:"disabled"`
@@ -164,12 +165,13 @@ func (h *ProviderHandler) ListAccounts(c *gin.Context) {
 		return
 	}
 	now := time.Now()
-	views, summary := h.accountViews(c.Request.Context(), p, accounts, now)
+	views, summary, quotaDegraded := h.accountViewsWithStatus(c.Request.Context(), p, accounts, now)
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"plan_mode":  provider.PlanEnabled(p.ExtraConfig),
-		"server_now": now.UTC(),
-		"summary":    summary,
-		"accounts":   views,
+		"plan_mode":      provider.PlanEnabled(p.ExtraConfig),
+		"server_now":     now.UTC(),
+		"quota_degraded": quotaDegraded,
+		"summary":        summary,
+		"accounts":       views,
 	}})
 }
 
@@ -177,14 +179,22 @@ func (h *ProviderHandler) ListAccounts(c *gin.Context) {
 // account. Reads of the runtime stores are best-effort: without them the view
 // falls back to the persisted state instead of failing the list.
 func (h *ProviderHandler) accountViews(ctx context.Context, p *model.Provider, accounts []model.ProviderAccount, now time.Time) ([]AccountView, accountSummary) {
+	views, summary, _ := h.accountViewsWithStatus(ctx, p, accounts, now)
+	return views, summary
+}
+
+func (h *ProviderHandler) accountViewsWithStatus(ctx context.Context, p *model.Provider, accounts []model.ProviderAccount, now time.Time) ([]AccountView, accountSummary, bool) {
 	ids := make([]int64, len(accounts))
 	for i := range accounts {
 		ids[i] = accounts[i].ID
 	}
 	var usages []router.AccountUsage
+	quotaDegraded := false
 	if h.accountQuota != nil {
-		if u, err := h.accountQuota.UsageMany(ctx, ids); err == nil {
-			usages = u
+		u, err := h.accountQuota.UsageMany(ctx, ids)
+		usages = u
+		if err != nil || h.accountQuota.Degraded() {
+			quotaDegraded = true
 		}
 	}
 	live := map[int64]time.Time{}
@@ -232,6 +242,8 @@ func (h *ProviderHandler) accountViews(ctx context.Context, p *model.Provider, a
 			summary.Healthy++
 		case "soft_limited":
 			summary.SoftLimited++
+		case "hard_limited":
+			summary.HardLimited++
 		case "cooling_down":
 			summary.CoolingDown++
 		case "auth_invalid":
@@ -240,7 +252,7 @@ func (h *ProviderHandler) accountViews(ctx context.Context, p *model.Provider, a
 			summary.Disabled++
 		}
 	}
-	return views, summary
+	return views, summary, quotaDegraded
 }
 
 // availabilityOf names why an account is out of rotation, in the console's

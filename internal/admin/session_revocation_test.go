@@ -204,7 +204,78 @@ func TestPasswordChange_RevokesOtherSessions(t *testing.T) {
 	assert.Equal(t, http.StatusOK, serveWith(e.router, resp.Data.Token).Code)
 }
 
-// The platform admin changing the account password from Settings ends every
+// The change-password page posts to the self-service endpoint for every role.
+// A member's session reaches it through the real middleware, the change
+// succeeds, and the token minted with it — sent as the cookie too — is what
+// continues the session; the earlier one is revoked.
+func TestPasswordChange_MemberSessionIsRotated(t *testing.T) {
+	t.Parallel()
+	e := newRevocationEnv(t)
+	require.NoError(t, e.db.AutoMigrate(&model.TeamMember{}, &model.OrgMember{}))
+	memberRole := model.Role{Name: model.RoleMember}
+	require.NoError(t, e.db.Create(&memberRole).Error)
+	hash, err := bcrypt.GenerateFromPassword([]byte("old-pass-1234"), bcrypt.MinCost)
+	require.NoError(t, err)
+	member := &model.User{Username: "bob", PasswordHash: string(hash), DisplayName: "bob", RoleID: memberRole.ID, Status: 1}
+	require.NoError(t, e.db.Create(member).Error)
+	session, err := GenerateToken(member, model.RoleMember, 0, 0, "", revocationTestCfg, e.cp)
+	require.NoError(t, err)
+
+	e.router.POST("/admin/api/auth/change-forced-password",
+		JWTAuthMiddlewareWithRevocation(revocationTestCfg, e.db, e.cp, e.rdb),
+		ChangeForcedPasswordHandler(repository.NewUserRepo(e.db), repository.NewRoleRepo(e.db), repository.NewOrgRepo(e.db), repository.NewTeamRepo(e.db), revocationTestCfg, nil, e.cp))
+
+	c, w := newTestContext(t, http.MethodPost, "/admin/api/auth/change-forced-password", map[string]any{
+		"current_password": "old-pass-1234", "new_password": "new-pass-5678", "confirm_password": "new-pass-5678",
+	})
+	c.Request.Header.Set("Authorization", "Bearer "+session)
+	e.router.ServeHTTP(w, c.Request)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var resp struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.NotEmpty(t, resp.Data.Token)
+	assert.Contains(t, w.Header().Get("Set-Cookie"), "admin_token=")
+
+	assert.Equal(t, http.StatusUnauthorized, serveWith(e.router, session).Code, "the session that made the change is revoked")
+	assert.Equal(t, http.StatusOK, serveWith(e.router, resp.Data.Token).Code, "the token returned with the change continues the session")
+}
+
+// The pages decide whether a password change is still due from this response,
+// so it has to say. The flag is not in the token: the answer follows the row.
+func TestPermissions_ReportWhetherAChangeIsDue(t *testing.T) {
+	t.Parallel()
+	e := newRevocationEnv(t)
+	require.NoError(t, e.db.AutoMigrate(&model.RolePermission{}))
+	e.router.GET("/admin/api/auth/permissions",
+		JWTAuthMiddlewareWithRevocation(revocationTestCfg, e.db, e.cp, e.rdb),
+		GetPermissionsHandler(repository.NewRoleRepo(e.db), nil))
+
+	due := func() bool {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/permissions", nil)
+		req.Header.Set("Authorization", "Bearer "+e.session)
+		e.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp struct {
+			Data struct {
+				Due bool `json:"force_password_change"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp.Data.Due
+	}
+
+	assert.False(t, due())
+	require.NoError(t, e.db.Model(&model.User{}).Where("id = ?", e.user.ID).Update("force_password_change", true).Error)
+	assert.True(t, due())
+}
+
+// An API client changing the password through /system/password ends every
 // session too — the current one included: that endpoint mints no new token,
 // so the caller signs in again with the new password.
 func TestSystemChangePassword_RevokesSessions(t *testing.T) {

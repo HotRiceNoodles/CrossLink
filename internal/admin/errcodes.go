@@ -47,6 +47,9 @@ const (
 	ErrOldPasswordRequired    = "old_password_required"
 	ErrIncorrectOldPassword   = "incorrect_old_password"
 	ErrPasswordTooShort       = "password_too_short"
+	ErrPasswordTooLong        = "password_too_long"
+	ErrPasswordUnchanged      = "password_unchanged"
+	ErrPasswordNotSet         = "password_not_set"
 
 	// SSRF allowlist (B5)
 	ErrSsrfAllowlistInvalid = "ssrf_allowlist_invalid"

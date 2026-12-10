@@ -173,9 +173,16 @@ func (h *RoutingHandler) Stats(c *gin.Context) {
 		})
 	}
 
-	// 2. Actual traffic from usage_logs grouped by provider_id. The table is
-	// indexed on model_requested, provider_id, created_at — single-model + time
-	// window is a bounded scan, acceptable for an admin analytics endpoint.
+	// 2. Actual traffic from usage_logs grouped by provider_id.
+	// Supports optional start_date/end_date (calendar days in statsLoc; falls
+	// back to rolling days when start_date is absent), plus team_id, api_key_id,
+	// status, and exclude_test filters. Non-admin callers are team-scoped and
+	// see customer-billable cost so neither cross-team traffic nor upstream
+	// pricing is leaked.
+	costExpr := "COALESCE(SUM(cost), 0)"
+	if !IsAdmin(c) {
+		costExpr = "COALESCE(SUM(" + usageBillableSQL + "), 0)"
+	}
 	q := h.db.WithContext(ctx).
 		Table("usage_logs").
 		Select(`provider_id,
@@ -183,13 +190,49 @@ func (h *RoutingHandler) Stats(c *gin.Context) {
 			SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors,
 			AVG(latency_ms) AS avg_latency_ms,
 			SUM(input_tokens + output_tokens) AS tokens,
-			SUM(cost) AS cost`).
-		Where("model_requested = ? AND created_at >= ?", modelName, since).
-		Where("provider_id IS NOT NULL").
-		Group("provider_id")
-	if orgID != 0 {
-		q = q.Where("org_id = ?", orgID)
+			`+costExpr+` AS cost`).
+		Where("usage_logs.model_requested = ?", modelName).
+		Where("usage_logs.provider_id IS NOT NULL")
+
+	startDate := c.Query("start_date")
+	endDate := c.Query("end_date")
+	hasCustomStart := false
+	if startDate != "" {
+		if t, err := time.ParseInLocation("2006-01-02", startDate, statsLoc); err == nil {
+			q = q.Where("usage_logs.created_at >= ?", t)
+			hasCustomStart = true
+		}
 	}
+	if !hasCustomStart {
+		q = q.Where("usage_logs.created_at >= ?", since)
+	}
+	if endDate != "" {
+		if t, err := time.ParseInLocation("2006-01-02", endDate, statsLoc); err == nil {
+			q = q.Where("usage_logs.created_at < ?", t.AddDate(0, 0, 1))
+		}
+	}
+	if teamID := c.Query("team_id"); teamID != "" {
+		q = q.Where("usage_logs.team_id = ?", teamID)
+	}
+	if apiKeyID := c.Query("api_key_id"); apiKeyID != "" {
+		q = q.Where("usage_logs.api_key_id = ?", apiKeyID)
+	}
+	if status := c.Query("status"); status != "" {
+		switch status {
+		case "2xx":
+			q = q.Where("usage_logs.status_code >= 200 AND usage_logs.status_code < 300")
+		case "4xx":
+			q = q.Where("usage_logs.status_code >= 400 AND usage_logs.status_code < 500")
+		case "5xx":
+			q = q.Where("usage_logs.status_code >= 500")
+		case "429":
+			q = q.Where("usage_logs.status_code = 429")
+		}
+	}
+	if c.Query("exclude_test") == "true" {
+		q = q.Where("usage_logs.route_type NOT IN ?", []string{"test", "playground", "integrity_probe"})
+	}
+	q = applyOrgScope(applyTeamScope(q, c), c).Group("provider_id")
 	var actuals []usageActualRow
 	if err := q.Scan(&actuals).Error; err != nil {
 		internalErr(c, err, "query usage stats failed")
@@ -213,10 +256,17 @@ func (h *RoutingHandler) Stats(c *gin.Context) {
 	for _, a := range actual {
 		totalReq += a.Requests
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"model":          modelName,
 		"days":           days,
 		"total_requests": totalReq,
 		"providers":      rows,
-	})
+	}
+	if hasCustomStart {
+		resp["start_date"] = startDate
+	}
+	if endDate != "" {
+		resp["end_date"] = endDate
+	}
+	c.JSON(http.StatusOK, resp)
 }

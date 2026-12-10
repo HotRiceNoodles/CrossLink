@@ -27,6 +27,7 @@ type planPoolUsageRow struct {
 }
 
 type planOverflowRow struct {
+	OriginProviderID *int64 `gorm:"column:origin_provider_id"`
 	ModelRequested   string
 	OverflowRequests int64
 	OverflowCost     float64
@@ -130,13 +131,15 @@ func (h *UsageHandler) PlanSummary(c *gin.Context) {
 	}
 
 	// Overflow rows carry the pay-as-you-go provider's id, so they are read
-	// without the provider filter and attributed by model below.
+	// without the provider filter. Newer rows record plan_overflow_from_provider_id
+	// for exact attribution even when multiple pools share a model; legacy rows
+	// (NULL) fall back to model-based attribution below.
 	var overflowRows []planOverflowRow
 	if err := filtered().
 		Where("usage_logs.plan_overflow = ?", true).
-		Select("usage_logs.model_requested as model_requested, COUNT(*) as overflow_requests, " +
+		Select("usage_logs.plan_overflow_from_provider_id as origin_provider_id, usage_logs.model_requested as model_requested, COUNT(*) as overflow_requests, " +
 			"COALESCE(SUM(" + usageBillableSQL + "), 0) as overflow_cost").
-		Group("usage_logs.model_requested").Scan(&overflowRows).Error; err != nil {
+		Group("usage_logs.plan_overflow_from_provider_id, usage_logs.model_requested").Scan(&overflowRows).Error; err != nil {
 		internalErr(c, err, "plan pool summary failed")
 		return
 	}
@@ -156,11 +159,20 @@ func (h *UsageHandler) PlanSummary(c *gin.Context) {
 		v.InputTokens += r.InputTokens
 	}
 	if onlyProvider != "" {
-		id := parseID(onlyProvider)
-		if views[id] == nil {
+		if id := parseID(onlyProvider); id > 0 && views[id] == nil {
 			views[id] = &planPoolView{ProviderID: id}
 		}
+	} else {
+		// Ensure pools with 0 in-plan traffic but exact attributed overflow still
+		// appear in the summary once accounts/names are loaded below.
+		for _, o := range overflowRows {
+			if o.OriginProviderID != nil && *o.OriginProviderID > 0 && views[*o.OriginProviderID] == nil {
+				views[*o.OriginProviderID] = &planPoolView{ProviderID: *o.OriginProviderID}
+			}
+		}
 	}
+
+	isAdmin := IsAdmin(c)
 
 	// Which pool serves which model: the live, concrete mappings.
 	poolIDs := make([]int64, 0, len(views))
@@ -198,6 +210,8 @@ func (h *UsageHandler) PlanSummary(c *gin.Context) {
 			}
 		}
 		// Persisted account state and the monthly fee bookkeeping.
+		// MonthlyFee is platform procurement bookkeeping (not customer-billable),
+		// so it is exposed to admin callers only.
 		var accounts []planPoolAccountRow
 		if err := h.db.WithContext(c.Request.Context()).Table("provider_accounts").
 			Select("provider_id, status, cooldown_until, quota_config").
@@ -214,14 +228,32 @@ func (h *UsageHandler) PlanSummary(c *gin.Context) {
 				if a.CooldownFmt != nil && a.CooldownFmt.After(now) {
 					v.Accounts.CoolingDown++
 				}
-				var quota model.AccountQuotaConfig
-				if json.Unmarshal(a.QuotaConfig, &quota) == nil {
-					v.MonthlyFee += quota.MonthlyFee
+				if isAdmin {
+					var quota model.AccountQuotaConfig
+					if json.Unmarshal(a.QuotaConfig, &quota) == nil {
+						v.MonthlyFee += quota.MonthlyFee
+					}
 				}
 			}
 		}
 	}
+	// A provider explicitly selected via provider_id that has neither pool
+	// accounts nor pool-account traffic in the window is not a plan pool (e.g.
+	// a pay-as-you-go provider): drop it before attributing overflow rows so
+	// pay-as-you-go traffic is never misattributed to it as a pool overflow.
+	for id, v := range views {
+		if v.Requests == 0 && v.Accounts.Total == 0 {
+			delete(views, id)
+		}
+	}
 	for _, o := range overflowRows {
+		if o.OriginProviderID != nil && *o.OriginProviderID > 0 {
+			if v := views[*o.OriginProviderID]; v != nil {
+				v.OverflowRequests += o.OverflowRequests
+				v.OverflowCost += o.OverflowCost
+			}
+			continue
+		}
 		for _, pid := range modelPools[o.ModelRequested] {
 			if v := views[pid]; v != nil {
 				v.OverflowRequests += o.OverflowRequests

@@ -105,6 +105,11 @@ func applyUsageFiltersSince(query *gorm.DB, c *gin.Context, defaultStart string)
 	if rt := c.Query("route_type"); rt != "" {
 		query = query.Where("usage_logs.route_type = ?", rt)
 	}
+	// Optional production-traffic filter: excludes synthetic test, playground, and
+	// integrity-probe rows when exact "true" is passed (same contract as has_fallback).
+	if c.Query("exclude_test") == "true" {
+		query = query.Where("usage_logs.route_type NOT IN ?", []string{"test", "playground", "integrity_probe"})
+	}
 	return query
 }
 
@@ -332,8 +337,20 @@ func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) 
 	return res
 }
 
-// maskUpstreamCost hides platform upstream procurement cost from non-admin
-// (team-scoped) callers by presenting the customer-billable basis consistently.
+// defaultUsageWindowStart returns the fallback 30-day calendar start date in
+// statsLoc for List, Stats, and ExportCSV when no explicit start_date is given.
+// An exact request_id or session_id lookup is indexed and selective on its own,
+// so it bypasses the default window and can find rows however old.
+func defaultUsageWindowStart(c *gin.Context) string {
+	if c.Query("start_date") != "" || strings.TrimSpace(c.Query("request_id")) != "" || strings.TrimSpace(c.Query("session_id")) != "" {
+		return ""
+	}
+	return time.Now().In(statsLoc).AddDate(0, 0, -30).Format("2006-01-02")
+}
+
+// maskUpstreamCost hides platform upstream procurement cost and upstream-basis
+// cache discount from non-admin (team-scoped) callers by presenting the
+// customer-billable basis consistently.
 func maskUpstreamCost(log *model.UsageLog) {
 	if log == nil {
 		return
@@ -343,6 +360,7 @@ func maskUpstreamCost(log *model.UsageLog) {
 	} else {
 		log.BillableCost = log.Cost
 	}
+	log.CacheDiscount = nil
 }
 
 func (h *UsageHandler) List(c *gin.Context) {
@@ -355,11 +373,10 @@ func (h *UsageHandler) List(c *gin.Context) {
 	// The window is handed to the filters as a value, not written into the URL:
 	// gin caches c.Query() on first use, so a RawQuery rewrite here was never
 	// seen by applyUsageFilters and the default did not take effect.
-	defaultStart := ""
-	if c.Query("start_date") == "" && c.Query("request_id") == "" && c.Query("session_id") == "" {
-		defaultStart = time.Now().AddDate(0, 0, -30).Format("2006-01-02")
-	}
-	query := applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Order("usage_logs.created_at DESC"), c, defaultStart), c), c)
+	defaultStart := defaultUsageWindowStart(c)
+	// Secondary sort key (id DESC) keeps offset pagination deterministic when
+	// multiple rows share the exact same created_at timestamp.
+	query := applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Order("usage_logs.created_at DESC, usage_logs.id DESC"), c, defaultStart), c), c)
 
 	var total int64
 	applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c, defaultStart), c), c).Count(&total)
@@ -474,12 +491,9 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	// leftover LIMIT). Session{NewDB:true} is NOT used deliberately: it
 	// would also drop the Model, tenant scoping, time filters and request
 	// context bound here. Each consumer builds a fresh query.
+	defaultStart := defaultUsageWindowStart(c)
 	newQuery := func() *gorm.DB {
-		q := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c), c), c)
-		if c.Query("start_date") == "" {
-			q = q.Where("created_at >= ?", time.Now().AddDate(0, 0, -30))
-		}
-		return q
+		return applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c, defaultStart), c), c)
 	}
 
 	// Determine primary currency (independent query — pollutes nothing).
@@ -548,6 +562,12 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		stats.TotalCost = costResult.Total
 	} else {
 		stats.TotalCost = costResult.TotalBillable
+		// Cache discounts are calculated on the upstream cost basis (list price − upstream cost);
+		// clear them for non-admin callers so upstream pricing/markup is never leaked.
+		stats.CacheDiscount = 0
+		stats.CacheDiscountRows = 0
+		stats.CacheHitDiscount = 0
+		stats.CacheHitDiscountRows = 0
 	}
 	stats.Currency = primaryCurrency
 
@@ -681,6 +701,7 @@ func (h *UsageHandler) DailyTrend(c *gin.Context) {
 		}
 		if !isAdmin {
 			s.Cost = s.BillableCost
+			s.CacheDiscount = 0
 		}
 		results = append(results, s)
 	}
@@ -778,20 +799,44 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 	if d, err := strconv.Atoi(c.Query("days")); err == nil && d > 0 {
 		days = d
 	}
-	var results []ModelDist
+	limit := 10
+	if l, err := strconv.Atoi(c.Query("limit")); err == nil && l > 0 {
+		if l > 100 {
+			l = 100
+		}
+		limit = l
+	}
+	page := 1
+	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
+		page = p
+	}
+	offset := (page - 1) * limit
+	since := time.Now().AddDate(0, 0, -days)
 
-	// A request rejected before a model was known is a failure of the call,
-	// not of a model: its row stays in the totals and in the log, and out of
-	// this ranking even when such rows outnumber every real model.
-	if err := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
-		Model(&model.UsageLog{}), c), c), c).
-		Where("model_requested <> ?", service.UsageNoModel).
-		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM("+usageBillableSQL+"), 0) as billable_cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, "+
-			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, "+cacheDiscountSumSQL+" as cache_discount").
-		Where("created_at >= ?", time.Now().AddDate(0, 0, -days)).
+	base := func() *gorm.DB {
+		return applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
+			Model(&model.UsageLog{}), c), c), c).
+			Where("model_requested <> ? AND model_requested <> ''", service.UsageNoModel).
+			Where("created_at >= ?", since)
+	}
+
+	var total int64
+	if err := base().Distinct("model_requested").Count(&total).Error; err != nil {
+		internalErr(c, err, "model distribution count failed")
+		return
+	}
+
+	var results []ModelDist
+	// A request rejected before a model was known (sentinel "-") or an internal
+	// probe row with no model name ("") is not a real model: keep it in totals
+	// and logs, and out of this per-model ranking.
+	if err := base().
+		Select("model_requested as model, COUNT(*) as count, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost, COALESCE(SUM(" + usageBillableSQL + "), 0) as billable_cost, COALESCE(SUM(CASE WHEN status_code = 200 THEN image_count END), 0) as image_count, " +
+			"COALESCE(SUM(input_tokens), 0) as input_tokens, COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens, COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens, COUNT(CASE WHEN cache_read_tokens > 0 THEN 1 END) as cache_requests, " + cacheDiscountSumSQL + " as cache_discount").
 		Group("model_requested").
-		Order("count DESC").
-		Limit(10).
+		Order("count DESC, model_requested ASC").
+		Offset(offset).
+		Limit(limit).
 		Scan(&results).Error; err != nil {
 		internalErr(c, err, "model distribution failed")
 		return
@@ -800,12 +845,20 @@ func (h *UsageHandler) ModelDistribution(c *gin.Context) {
 	if !IsAdmin(c) {
 		for i := range results {
 			results[i].Cost = results[i].BillableCost
+			results[i].CacheDiscount = 0
 		}
 	}
 	if results == nil {
 		results = []ModelDist{}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": results})
+	c.JSON(http.StatusOK, gin.H{
+		"data": results,
+		"pagination": gin.H{
+			"total":     total,
+			"page":      page,
+			"page_size": limit,
+		},
+	})
 }
 
 type TeamStat struct {
@@ -828,26 +881,48 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	if d, err := strconv.Atoi(c.Query("days")); err == nil && d > 0 {
 		days = d
 	}
+	limit := 10
+	if l, err := strconv.Atoi(c.Query("limit")); err == nil && l > 0 {
+		if l > 100 {
+			l = 100
+		}
+		limit = l
+	}
+	page := 1
+	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
+		page = p
+	}
+	offset := (page - 1) * limit
 
 	// Single-currency design: no detection, no row filtering.
 	primaryCurrency := settings.PlatformCurrency()
 
 	// Filters run on usage_logs ALONE, as a subquery. applyTeamScope /
 	// applyOrgScope emit UNQUALIFIED column names, and the teams join shares
-	// org_id with usage_logs: the old single joined query died on "ambiguous
-	// column name" in every dialect, and the unchecked Scan turned that into an
-	// empty team list (since the endpoint was written — the usage page's team
-	// tab and team filter were fed by it).
-	windowed := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
-		Model(&model.UsageLog{}), c), c), c).
-		Select("team_id", "input_tokens", "output_tokens", "cost", "billable_cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount", "cache_hit")
-	if days > 0 {
-		windowed = windowed.Where("created_at >= ?", time.Now().AddDate(0, 0, -days))
+	// org_id with usage_logs.
+	since := time.Now().AddDate(0, 0, -days)
+	buildWindowed := func() *gorm.DB {
+		w := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
+			Model(&model.UsageLog{}), c), c), c).
+			Select("team_id", "input_tokens", "output_tokens", "cost", "billable_cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount", "cache_hit")
+		if days > 0 {
+			w = w.Where("created_at >= ?", since)
+		}
+		return w
+	}
+
+	var total int64
+	if err := h.db.WithContext(c.Request.Context()).
+		Table("(?) AS u", buildWindowed()).
+		Select("COUNT(DISTINCT COALESCE(u.team_id, 0))").
+		Scan(&total).Error; err != nil {
+		internalErr(c, err, "team stats count failed")
+		return
 	}
 
 	var results []TeamStat
 	if err := h.db.WithContext(c.Request.Context()).
-		Table("(?) AS u", windowed).
+		Table("(?) AS u", buildWindowed()).
 		// Ungrouped rows (team_id NULL → 0) carry an empty team_name; the
 		// client localizes them as the default group ("默认分组") — a known
 		// bucket of users outside any team, not missing data ("Unknown").
@@ -858,8 +933,9 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 			"COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens, COUNT(CASE WHEN u.cache_read_tokens > 0 THEN 1 END) AS cache_requests, COALESCE(SUM(CASE WHEN u.cache_hit = FALSE THEN u.cache_discount END), 0) AS cache_discount").
 		Joins("LEFT JOIN teams ON teams.id = u.team_id").
 		Group("u.team_id, teams.display_name").
-		Order("total_billable_cost DESC").
-		Limit(10).
+		Order("total_billable_cost DESC, COALESCE(u.team_id, 0) ASC").
+		Offset(offset).
+		Limit(limit).
 		Scan(&results).Error; err != nil {
 		internalErr(c, err, "team stats failed")
 		return
@@ -868,12 +944,21 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	if !IsAdmin(c) {
 		for i := range results {
 			results[i].TotalCost = results[i].TotalBillableCost
+			results[i].CacheDiscount = 0
 		}
 	}
 	if results == nil {
 		results = []TeamStat{}
 	}
-	c.JSON(http.StatusOK, gin.H{"data": results, "currency": primaryCurrency})
+	c.JSON(http.StatusOK, gin.H{
+		"data":     results,
+		"currency": primaryCurrency,
+		"pagination": gin.H{
+			"total":     total,
+			"page":      page,
+			"page_size": limit,
+		},
+	})
 }
 
 // --- Reconciliation Export ---
@@ -932,16 +1017,17 @@ func (h *UsageHandler) KeyUsageSummary(c *gin.Context) {
 }
 
 type reconciliationRow struct {
-	KeyName      string  `json:"key_name"`
-	KeyPrefix    string  `json:"key_prefix"`
-	ModelUsed    string  `json:"model_used"`
-	Requests     int64   `json:"requests"`
-	InputTokens  int64   `json:"input_tokens"`
-	OutputTokens int64   `json:"output_tokens"`
-	ImageCount   int64   `json:"image_count"`
-	UpstreamCost float64 `json:"upstream_cost"`
-	BillableCost float64 `json:"billable_cost"`
-	Profit       float64 `json:"profit"`
+	APIKeyID     *int64   `json:"api_key_id,omitempty"`
+	KeyName      string   `json:"key_name"`
+	KeyPrefix    string   `json:"key_prefix"`
+	ModelUsed    string   `json:"model_used"`
+	Requests     int64    `json:"requests"`
+	InputTokens  int64    `json:"input_tokens"`
+	OutputTokens int64    `json:"output_tokens"`
+	ImageCount   int64    `json:"image_count"`
+	UpstreamCost *float64 `json:"upstream_cost,omitempty"`
+	BillableCost float64  `json:"billable_cost"`
+	Profit       *float64 `json:"profit,omitempty"`
 	// Prompt-cache token sums (subsets of input_tokens); both are subsets of
 	// InputTokens, so a reader reconciles them against it, not against it plus.
 	CacheReadTokens     int64 `json:"cache_read_tokens"`
@@ -953,19 +1039,52 @@ type reconciliationRow struct {
 	CacheDiscount *float64 `json:"cache_discount"`
 }
 
-// ReconciliationExport exports per-Key+Model aggregated usage as CSV for
-// customer billing reconciliation. Uses /usage/reconciliation/export path
-// to avoid conflicting with the Enterprise-gated /usage/export.
-func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
+type reconciliationScanRow struct {
+	APIKeyID            *int64
+	KeyName             string
+	KeyPrefix           string
+	ModelUsed           string
+	Requests            int64
+	InputTokens         int64
+	OutputTokens        int64
+	ImageCount          int64
+	UpstreamCost        float64
+	BillableCost        float64
+	Profit              float64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	CacheDiscount       *float64
+}
+
+type reconciliationQueryResult struct {
+	rows      []reconciliationScanRow
+	startDate string
+	endDate   string
+	days      int
+	keyIDStr  string
+}
+
+// queryReconciliation runs the shared per-Key+Model aggregation used by both
+// ReconciliationPreview (JSON, no export audit log) and ReconciliationExport
+// (CSV, audited). Supports explicit start_date/end_date calendar dates in
+// statsLoc (capped at reconciliationMaxDays) as well as legacy rolling days.
+func (h *UsageHandler) queryReconciliation(c *gin.Context) (*reconciliationQueryResult, error) {
 	days := 30
 	if d, err := strconv.Atoi(c.Query("days")); err == nil && d > 0 {
+		if d > reconciliationMaxDays {
+			d = reconciliationMaxDays
+		}
 		days = d
 	}
 	keyIDStr := c.Query("key_id")
+	if keyIDStr == "" {
+		keyIDStr = c.Query("api_key_id")
+	}
 
 	q := h.db.WithContext(c.Request.Context()).
 		Table("usage_logs AS u").
-		Select(`k.name AS key_name, COALESCE(k.key_prefix, '') AS key_prefix,
+		Select(`u.api_key_id AS api_key_id,
+			COALESCE(k.name, '') AS key_name, COALESCE(k.key_prefix, '') AS key_prefix,
 			u.model_used,
 			COUNT(*) AS requests,
 			COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
@@ -977,15 +1096,41 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 			COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens,
 			COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens,
 			SUM(u.cache_discount) AS cache_discount`).
-		Joins("LEFT JOIN api_keys k ON k.id = u.api_key_id").
-		Where("u.created_at >= ?", time.Now().AddDate(0, 0, -days))
+		Joins("LEFT JOIN api_keys k ON k.id = u.api_key_id")
 
-	// Tenant scope — the same rule as every other usage query (see
-	// applyTeamScope / applyOrgScope), which this export used to skip: any
-	// member/viewer could export every team's rows (audit #12). The
-	// conditions must be qualified because the LEFT JOIN exposes api_keys'
-	// team_id / org_id columns too. Rows without an org (pre-attribution
-	// history) are therefore visible to the platform admin only.
+	var startLabel, endLabel string
+	startParam := c.Query("start_date")
+	endParam := c.Query("end_date")
+	if startParam != "" {
+		if st, err := time.ParseInLocation("2006-01-02", startParam, statsLoc); err == nil {
+			nowLocal := time.Now().In(statsLoc)
+			var et time.Time
+			if endParam != "" {
+				if parsedEnd, err := time.ParseInLocation("2006-01-02", endParam, statsLoc); err == nil {
+					et = parsedEnd
+				}
+			}
+			if et.IsZero() {
+				et = time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, statsLoc)
+			}
+			if et.Before(st) {
+				et = st
+			}
+			if int(et.Sub(st).Hours()/24)+1 > reconciliationMaxDays {
+				st = et.AddDate(0, 0, -(reconciliationMaxDays - 1))
+			}
+			q = q.Where("u.created_at >= ? AND u.created_at < ?", st, et.AddDate(0, 0, 1))
+			startLabel = st.Format("2006-01-02")
+			endLabel = et.Format("2006-01-02")
+			days = int(et.Sub(st).Hours()/24) + 1
+		}
+	}
+	if startLabel == "" {
+		q = q.Where("u.created_at >= ?", time.Now().AddDate(0, 0, -days))
+		startLabel = time.Now().AddDate(0, 0, -days).Format("2006-01-02")
+		endLabel = time.Now().Format("2006-01-02")
+	}
+
 	if !IsAdmin(c) {
 		if tid := GetTeamID(c); tid > 0 {
 			q = q.Where("u.team_id = ?", tid)
@@ -996,17 +1141,113 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 	if orgID := GetOrgID(c); orgID != 0 {
 		q = q.Where("u.org_id = ?", orgID)
 	}
-
 	if keyIDStr != "" {
-		// No ownership lookup needed: usage rows of another team's key
-		// already fail the team condition above.
 		q = q.Where("u.api_key_id = ?", keyIDStr)
 	}
+	if teamID := c.Query("team_id"); teamID != "" {
+		q = q.Where("u.team_id = ?", teamID)
+	}
+	if modelName := c.Query("model"); modelName != "" {
+		q = q.Where("u.model_requested = ?", modelName)
+	}
+	if c.Query("exclude_test") == "true" {
+		q = q.Where("u.route_type NOT IN ?", []string{"test", "playground", "integrity_probe"})
+	}
 
-	var rows []reconciliationRow
-	if err := q.Group("k.name, k.key_prefix, u.model_used").
+	var rows []reconciliationScanRow
+	if err := q.Group("u.api_key_id, k.name, k.key_prefix, u.model_used").
 		Order("billable_cost DESC").
 		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	return &reconciliationQueryResult{
+		rows:      rows,
+		startDate: startLabel,
+		endDate:   endLabel,
+		days:      days,
+		keyIDStr:  keyIDStr,
+	}, nil
+}
+
+// csvSafe quotes CSV fields containing delimiters/quotes/newlines and neutralizes
+// leading spreadsheet formula characters (=, +, -, @) to prevent CSV injection.
+// Shared across Community (ReconciliationExport) and Commercial overlays (ExportCSV,
+// audit export, datalens export).
+func csvSafe(s string) string {
+	if s == "" {
+		return ""
+	}
+	needsQuote := strings.ContainsAny(s, `,"`+"\n\r") || strings.HasPrefix(s, "\t") || strings.HasPrefix(s, "\r")
+	if !needsQuote && (strings.HasPrefix(s, "=") || strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "@")) {
+		s = "'" + s
+		needsQuote = true
+	}
+	s = strings.ReplaceAll(s, `"`, `""`)
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	if needsQuote {
+		return `"` + s + `"`
+	}
+	return s
+}
+
+const reconciliationMaxDays = 366
+
+// ReconciliationPreview GET /admin/api/usage/reconciliation returns the
+// reconciliation table as structured JSON without writing an export audit entry.
+func (h *UsageHandler) ReconciliationPreview(c *gin.Context) {
+	res, err := h.queryReconciliation(c)
+	if err != nil {
+		internalErr(c, err, "reconciliation preview failed")
+		return
+	}
+	isAdmin := IsAdmin(c)
+	out := make([]reconciliationRow, 0, len(res.rows))
+	for _, r := range res.rows {
+		item := reconciliationRow{
+			APIKeyID:            r.APIKeyID,
+			KeyName:             r.KeyName,
+			KeyPrefix:           r.KeyPrefix,
+			ModelUsed:           r.ModelUsed,
+			Requests:            r.Requests,
+			InputTokens:         r.InputTokens,
+			OutputTokens:        r.OutputTokens,
+			ImageCount:          r.ImageCount,
+			BillableCost:        r.BillableCost,
+			CacheReadTokens:     r.CacheReadTokens,
+			CacheCreationTokens: r.CacheCreationTokens,
+		}
+		if isAdmin {
+			up := r.UpstreamCost
+			item.UpstreamCost = &up
+			if r.BillableCost > 0 {
+				pr := r.Profit
+				item.Profit = &pr
+			}
+			item.CacheDiscount = r.CacheDiscount
+		}
+		out = append(out, item)
+	}
+	costBasis := "billable"
+	if isAdmin {
+		costBasis = "dual"
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{
+		"start_date": res.startDate,
+		"end_date":   res.endDate,
+		"currency":   settings.PlatformCurrency(),
+		"cost_basis": costBasis,
+		"rows":       out,
+	}})
+}
+
+// ReconciliationExport exports per-Key+Model aggregated usage as CSV for
+// customer billing reconciliation. Uses /usage/reconciliation/export path
+// to avoid conflicting with the Enterprise-gated /usage/export.
+func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
+	res, err := h.queryReconciliation(c)
+	if err != nil {
 		internalErr(c, err, "reconciliation export failed")
 		return
 	}
@@ -1014,32 +1255,206 @@ func (h *UsageHandler) ReconciliationExport(c *gin.Context) {
 	// Build CSV with UTF-8 BOM for Excel compatibility.
 	var buf bytes.Buffer
 	buf.Write([]byte{0xEF, 0xBB, 0xBF}) // UTF-8 BOM
-	startDate := time.Now().AddDate(0, 0, -days).Format("2006-01-02")
-	endDate := time.Now().Format("2006-01-02")
-	buf.WriteString(fmt.Sprintf("# 日期范围: %s ~ %s\n", startDate, endDate))
+	fmt.Fprintf(&buf, "# 日期范围: %s ~ %s\n", res.startDate, res.endDate)
 	// The cache columns are appended AFTER the historical ones so parsers that
 	// read by position keep working.
 	buf.WriteString("Key名称,Key前缀,模型,请求数,Input Tokens,Output Tokens,图片数,上游成本,计费成本,利润,币种,缓存读取Token,缓存写入Token,缓存折扣额\n")
-	for _, r := range rows {
+	isAdmin := IsAdmin(c)
+	for _, r := range res.rows {
+		// Keep all 14 CSV columns in position so position-based parsers (including
+		// the console preview) remain intact; mask upstream-basis cells for non-admin
+		// callers so upstream procurement cost, profit, and cache discount are not leaked.
+		upstreamCost := ""
 		profit := "-"
-		if r.BillableCost > 0 {
-			profit = strconv.FormatFloat(r.Profit, 'f', 4, 64)
-		}
 		cacheDiscount := ""
-		if r.CacheDiscount != nil {
-			cacheDiscount = strconv.FormatFloat(*r.CacheDiscount, 'f', 4, 64)
+		if isAdmin {
+			upstreamCost = strconv.FormatFloat(r.UpstreamCost, 'f', 4, 64)
+			if r.BillableCost > 0 {
+				profit = strconv.FormatFloat(r.Profit, 'f', 4, 64)
+			}
+			if r.CacheDiscount != nil {
+				cacheDiscount = strconv.FormatFloat(*r.CacheDiscount, 'f', 4, 64)
+			}
 		}
-		fmt.Fprintf(&buf, "%s,%s,%s,%d,%d,%d,%d,%.4f,%.4f,%s,%s,%d,%d,%s\n",
-			r.KeyName, r.KeyPrefix, r.ModelUsed, r.Requests,
+		fmt.Fprintf(&buf, "%s,%s,%s,%d,%d,%d,%d,%s,%.4f,%s,%s,%d,%d,%s\n",
+			csvSafe(r.KeyName), csvSafe(r.KeyPrefix), csvSafe(r.ModelUsed), r.Requests,
 			r.InputTokens, r.OutputTokens, r.ImageCount,
-			r.UpstreamCost, r.BillableCost, profit, settings.PlatformCurrency(),
+			upstreamCost, r.BillableCost, profit, csvSafe(settings.PlatformCurrency()),
 			r.CacheReadTokens, r.CacheCreationTokens, cacheDiscount)
 	}
 
 	c.Header("Content-Type", "text/csv; charset=utf-8")
-	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"reconciliation-%s.csv\"", endDate))
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"reconciliation-%s.csv\"", res.endDate))
 	if h.auditSvc != nil {
-		h.auditSvc.LogFromContext(c, "usage:export_reconciliation", "usage", "", fmt.Sprintf("reconciliation-%s.csv", endDate), service.AuditDetail(map[string]any{"days": days, "key_id": keyIDStr, "rows": len(rows)}))
+		h.auditSvc.LogFromContext(c, "usage:export_reconciliation", "usage", "", fmt.Sprintf("reconciliation-%s.csv", res.endDate), service.AuditDetail(map[string]any{"days": res.days, "start_date": res.startDate, "end_date": res.endDate, "key_id": res.keyIDStr, "rows": len(res.rows)}))
 	}
 	c.Data(http.StatusOK, "text/csv; charset=utf-8", buf.Bytes())
+}
+
+// --- Sessions server-side aggregation ---
+
+type usageSessionRow struct {
+	SessionID    string  `json:"session_id"`
+	FirstAt      string  `json:"first_at"`
+	LastAt       string  `json:"last_at"`
+	Requests     int64   `json:"requests"`
+	Errors       int64   `json:"errors"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	TotalTokens  int64   `json:"total_tokens"`
+	Cost         float64 `json:"cost"`
+	BillableCost float64 `json:"billable_cost"`
+	APIKeyID     *int64  `json:"api_key_id,omitempty"`
+	APIKeyName   string  `json:"api_key_name,omitempty"`
+	TeamID       *int64  `json:"team_id,omitempty"`
+	TeamName     string  `json:"team_name,omitempty"`
+	Currency     string  `json:"currency"`
+}
+
+// Sessions GET /admin/api/usage/sessions aggregates usage logs server-side by
+// session_id with full pagination and sorting so high-volume workspaces are no
+// longer capped at client-side merging of 2,000 rows.
+func (h *UsageHandler) Sessions(c *gin.Context) {
+	defaultStart := defaultUsageWindowStart(c)
+	base := func() *gorm.DB {
+		return applyOrgScope(applyTeamScope(applyUsageFiltersSince(h.db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c, defaultStart), c), c)
+	}
+
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize < 1 || pageSize > 100 {
+		pageSize = 20
+	}
+	offset := (page - 1) * pageSize
+
+	var totalSessions int64
+	if err := base().
+		Where("usage_logs.session_id IS NOT NULL AND usage_logs.session_id <> ''").
+		Distinct("usage_logs.session_id").
+		Count(&totalSessions).Error; err != nil {
+		internalErr(c, err, "usage sessions count failed")
+		return
+	}
+
+	var withoutSession int64
+	if err := base().
+		Where("usage_logs.session_id IS NULL OR usage_logs.session_id = ''").
+		Count(&withoutSession).Error; err != nil {
+		internalErr(c, err, "usage sessions without-id count failed")
+		return
+	}
+
+	orderBy := "last_at DESC, session_id ASC"
+	switch c.Query("sort") {
+	case "cost":
+		if IsAdmin(c) {
+			orderBy = "cost DESC, last_at DESC"
+		} else {
+			orderBy = "billable_cost DESC, last_at DESC"
+		}
+	case "billable_cost":
+		orderBy = "billable_cost DESC, last_at DESC"
+	case "requests":
+		orderBy = "requests DESC, last_at DESC"
+	case "tokens":
+		orderBy = "total_tokens DESC, last_at DESC"
+	}
+
+	var rows []usageSessionRow
+	if err := base().
+		Where("usage_logs.session_id IS NOT NULL AND usage_logs.session_id <> ''").
+		Select("usage_logs.session_id AS session_id, " +
+			"MIN(usage_logs.created_at) AS first_at, " +
+			"MAX(usage_logs.created_at) AS last_at, " +
+			"COUNT(*) AS requests, " +
+			"COUNT(CASE WHEN usage_logs.status_code >= 400 THEN 1 END) AS errors, " +
+			"COALESCE(SUM(usage_logs.input_tokens), 0) AS input_tokens, " +
+			"COALESCE(SUM(usage_logs.output_tokens), 0) AS output_tokens, " +
+			"COALESCE(SUM(usage_logs.input_tokens + usage_logs.output_tokens), 0) AS total_tokens, " +
+			"COALESCE(SUM(usage_logs.cost), 0) AS cost, " +
+			"COALESCE(SUM(" + usageBillableSQL + "), 0) AS billable_cost, " +
+			"MAX(usage_logs.api_key_id) AS api_key_id, " +
+			"MAX(usage_logs.team_id) AS team_id").
+		Group("usage_logs.session_id").
+		Order(orderBy).
+		Offset(offset).
+		Limit(pageSize).
+		Scan(&rows).Error; err != nil {
+		internalErr(c, err, "usage sessions query failed")
+		return
+	}
+
+	// Best-effort resolve display names for keys and teams.
+	keyIDs := make([]int64, 0, len(rows))
+	teamIDs := make([]int64, 0, len(rows))
+	seenK, seenT := map[int64]bool{}, map[int64]bool{}
+	for i := range rows {
+		if rows[i].APIKeyID != nil && *rows[i].APIKeyID > 0 && !seenK[*rows[i].APIKeyID] {
+			seenK[*rows[i].APIKeyID] = true
+			keyIDs = append(keyIDs, *rows[i].APIKeyID)
+		}
+		if rows[i].TeamID != nil && *rows[i].TeamID > 0 && !seenT[*rows[i].TeamID] {
+			seenT[*rows[i].TeamID] = true
+			teamIDs = append(teamIDs, *rows[i].TeamID)
+		}
+	}
+	keyNames := map[int64]string{}
+	if len(keyIDs) > 0 {
+		var ks []struct {
+			ID   int64
+			Name string
+		}
+		if h.db.WithContext(c.Request.Context()).Table("api_keys").Select("id, name").Where("id IN ?", keyIDs).Find(&ks).Error == nil {
+			for _, k := range ks {
+				keyNames[k.ID] = k.Name
+			}
+		}
+	}
+	teamNames := map[int64]string{}
+	if len(teamIDs) > 0 {
+		var ts []struct {
+			ID          int64
+			Name        string
+			DisplayName string
+		}
+		if h.db.WithContext(c.Request.Context()).Table("teams").Select("id, name, display_name").Where("id IN ?", teamIDs).Find(&ts).Error == nil {
+			for _, tm := range ts {
+				if tm.DisplayName != "" {
+					teamNames[tm.ID] = tm.DisplayName
+				} else {
+					teamNames[tm.ID] = tm.Name
+				}
+			}
+		}
+	}
+
+	isAdmin := IsAdmin(c)
+	cur := settings.PlatformCurrency()
+	for i := range rows {
+		rows[i].Currency = cur
+		if !isAdmin {
+			rows[i].Cost = rows[i].BillableCost
+		}
+		if rows[i].APIKeyID != nil {
+			rows[i].APIKeyName = keyNames[*rows[i].APIKeyID]
+		}
+		if rows[i].TeamID != nil {
+			rows[i].TeamName = teamNames[*rows[i].TeamID]
+		}
+	}
+	if rows == nil {
+		rows = []usageSessionRow{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data":                  rows,
+		"without_session_count": withoutSession,
+		"pagination": gin.H{
+			"total":     totalSessions,
+			"page":      page,
+			"page_size": pageSize,
+		},
+	})
 }
