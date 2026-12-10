@@ -78,9 +78,10 @@ type ChatResult struct {
 	// coding-token-plan-pool.md §8.5): the account that served the request (0
 	// = the provider's own key), whether the request left an exhausted pool
 	// for pay-as-you-go, and whether KV-cache affinity picked the account.
-	ProviderAccountID int64
-	PlanOverflow      bool
-	AffinityHit       bool
+	ProviderAccountID          int64
+	PlanOverflow               bool
+	PlanOverflowFromProviderID int64
+	AffinityHit                bool
 }
 
 func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest, sessionID string, orgID int64) (*ChatResult, error) {
@@ -183,7 +184,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 	if result.FinalError != nil {
 		route := LastAttemptRoute(result, routes)
 		if route != nil {
-			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts, PlanOverflow: result.PlanOverflow}
+			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts, PlanOverflow: result.PlanOverflow, PlanOverflowFromProviderID: result.PlanOverflowFromProviderID}
 		}
 		return nil, fmt.Errorf("all providers failed for model %s: %w", req.Model, result.FinalError)
 	}
@@ -217,26 +218,27 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		s.latencySvc.RecordLatency(ctx, providerName, latency)
 	}
 	return &ChatResult{
-		Response:              anthropicResp,
-		InputTokens:           openaiResp.Usage.PromptTokens,
-		OutputTokens:          openaiResp.Usage.CompletionTokens,
-		LatencyMs:             latency,
-		ProviderName:          providerName,
-		ProviderID:            route.ProviderRow.ID,
-		ModelUsed:             route.ProviderModel,
-		InputPrice:            route.InputPrice,
-		OutputPrice:           route.OutputPrice,
-		Attempts:              result.Attempts,
-		FallbackCount:         result.FallbackCount,
-		RetryCount:            totalRetries,
-		ReasoningTokens:       extractReasoningTokens(openaiResp.Usage.CompletionTokensDetails),
-		CacheReadTokens:       domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
-		CacheCreationTokens:   openaiResp.Usage.CacheCreationTokens,
-		CacheCreation1hTokens: cacheCreation1hTokens(openaiResp.Usage.AnthropicCacheCreation),
-		CachePricing:          CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
-		ProviderAccountID:     route.AccountID,
-		PlanOverflow:          result.PlanOverflow,
-		AffinityHit:           route.AffinityHit,
+		Response:                   anthropicResp,
+		InputTokens:                openaiResp.Usage.PromptTokens,
+		OutputTokens:               openaiResp.Usage.CompletionTokens,
+		LatencyMs:                  latency,
+		ProviderName:               providerName,
+		ProviderID:                 route.ProviderRow.ID,
+		ModelUsed:                  route.ProviderModel,
+		InputPrice:                 route.InputPrice,
+		OutputPrice:                route.OutputPrice,
+		Attempts:                   result.Attempts,
+		FallbackCount:              result.FallbackCount,
+		RetryCount:                 totalRetries,
+		ReasoningTokens:            extractReasoningTokens(openaiResp.Usage.CompletionTokensDetails),
+		CacheReadTokens:            domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
+		CacheCreationTokens:        openaiResp.Usage.CacheCreationTokens,
+		CacheCreation1hTokens:      cacheCreation1hTokens(openaiResp.Usage.AnthropicCacheCreation),
+		CachePricing:               CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
+		ProviderAccountID:          route.AccountID,
+		PlanOverflow:               result.PlanOverflow,
+		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
+		AffinityHit:                route.AffinityHit,
 	}, nil
 }
 
@@ -359,7 +361,7 @@ func (s *GatewayService) StreamChatWithConnect(ctx context.Context, req *domain.
 	if result.FinalError != nil {
 		route := LastAttemptRoute(result, routes)
 		if route != nil {
-			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts, PlanOverflow: result.PlanOverflow}
+			return nil, &RouteError{Route: route, Inner: result.FinalError, Model: req.Model, FallbackCount: result.FallbackCount, RetryCount: totalRetries, Attempts: result.Attempts, PlanOverflow: result.PlanOverflow, PlanOverflowFromProviderID: result.PlanOverflowFromProviderID}
 		}
 		return nil, fmt.Errorf("all providers failed for model %s: %w", req.Model, result.FinalError)
 	}
@@ -423,26 +425,27 @@ loop:
 	}
 	SettlePlanAccount(ctx, route, st.InputTokens()+st.OutputTokens())
 	return &StreamResult{
-		InputTokens:           st.InputTokens(),
-		OutputTokens:          st.OutputTokens(),
-		UsageFromUpstr:        st.UsageSeen(),
-		LatencyMs:             latency,
-		ProviderName:          providerName,
-		ProviderID:            route.ProviderRow.ID,
-		ModelUsed:             route.ProviderModel,
-		InputPrice:            route.InputPrice,
-		OutputPrice:           route.OutputPrice,
-		Attempts:              result.Attempts,
-		FallbackCount:         result.FallbackCount,
-		RetryCount:            totalRetries,
-		ReasoningTokens:       st.ReasoningTokens(),
-		CacheReadTokens:       st.CacheReadTokens(),
-		CacheCreationTokens:   st.CacheCreationTokens(),
-		CacheCreation1hTokens: st.CacheCreation1hTokens(),
-		CachePricing:          CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
-		ProviderAccountID:     route.AccountID,
-		PlanOverflow:          result.PlanOverflow,
-		AffinityHit:           route.AffinityHit,
+		InputTokens:                st.InputTokens(),
+		OutputTokens:               st.OutputTokens(),
+		UsageFromUpstr:             st.UsageSeen(),
+		LatencyMs:                  latency,
+		ProviderName:               providerName,
+		ProviderID:                 route.ProviderRow.ID,
+		ModelUsed:                  route.ProviderModel,
+		InputPrice:                 route.InputPrice,
+		OutputPrice:                route.OutputPrice,
+		Attempts:                   result.Attempts,
+		FallbackCount:              result.FallbackCount,
+		RetryCount:                 totalRetries,
+		ReasoningTokens:            st.ReasoningTokens(),
+		CacheReadTokens:            st.CacheReadTokens(),
+		CacheCreationTokens:        st.CacheCreationTokens(),
+		CacheCreation1hTokens:      st.CacheCreation1hTokens(),
+		CachePricing:               CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
+		ProviderAccountID:          route.AccountID,
+		PlanOverflow:               result.PlanOverflow,
+		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
+		AffinityHit:                route.AffinityHit,
 	}, nil
 }
 
@@ -491,9 +494,10 @@ type StreamResult struct {
 	// requests, so the usage row needs the timeline beyond the error path.
 	Attempts []FallbackAttempt
 	// Plan-pool attribution of the serving route; see ChatResult.
-	ProviderAccountID int64
-	PlanOverflow      bool
-	AffinityHit       bool
+	ProviderAccountID          int64
+	PlanOverflow               bool
+	PlanOverflowFromProviderID int64
+	AffinityHit                bool
 }
 
 // cacheCreation1hTokens reads the 1-hour share of an Anthropic TTL split.
@@ -515,7 +519,8 @@ type RouteError struct {
 	Attempts []FallbackAttempt
 	// PlanOverflow: the request started in a plan pool and had been let into
 	// pay-as-you-go territory before it failed.
-	PlanOverflow bool
+	PlanOverflow               bool
+	PlanOverflowFromProviderID int64
 }
 
 func (e *RouteError) Error() string {

@@ -263,6 +263,13 @@ func atoi64(s string) int64 {
 	return n
 }
 
+// Degraded reports whether Redis-backed quota tracking is currently fallen back
+// to per-replica in-process counters due to a recent Redis error. Returns false
+// when no Redis client is configured (single-process mode).
+func (t *AccountQuotaTracker) Degraded() bool {
+	return t != nil && t.rdb != nil && time.Now().UnixNano() < t.degradedUntil.Load()
+}
+
 // useMemory reports whether this call should skip Redis: no client, or a
 // recent failure whose retry gap has not elapsed.
 func (t *AccountQuotaTracker) useMemory() bool {

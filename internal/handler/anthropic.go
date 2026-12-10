@@ -126,13 +126,14 @@ func (h *AnthropicHandler) logFailure(c *gin.Context, model string, statusCode i
 			teamID = *key.TeamID
 		}
 	}
-	var providerID, accountID int64
+	var providerID, accountID, overflowFromProviderID int64
 	var affinityHit, planOverflow bool
 	var routeErr *service.RouteError
 	if errors.As(gatewayErr, &routeErr) && routeErr.Route != nil {
 		providerID = routeErr.Route.ProviderRow.ID
 		accountID, affinityHit = routeErr.Route.AccountID, routeErr.Route.AffinityHit
 		planOverflow = routeErr.PlanOverflow
+		overflowFromProviderID = routeErr.PlanOverflowFromProviderID
 	}
 	var fallbackCount int
 	var retryCount int
@@ -150,30 +151,31 @@ func (h *AnthropicHandler) logFailure(c *gin.Context, model string, statusCode i
 	}
 	c.Set("usage_logged", true)
 	submitUsageEntry(h.usageSvc, &service.UsageEntry{
-		GinRequestID:       c.GetString("request_id"),
-		RouteType:          "anthropic",
-		ModelRequested:     model,
-		ProviderID:         providerID,
-		ProviderAccountID:  accountID,
-		PlanOverflow:       planOverflow,
-		AffinityHit:        affinityHit,
-		APIKeyID:           keyID,
-		TeamID:             teamID,
-		OrgID:              orgID,
-		StatusCode:         statusCode,
-		ErrorType:          failureErrorType(gatewayErr),
-		ErrorMessage:       det.Message,
-		UpstreamStatus:     det.UpstreamStatus,
-		UpstreamErrorCode:  det.Code,
-		UpstreamErrorType:  det.Type,
-		UpstreamErrorParam: det.Param,
-		ErrorStage:         det.Stage,
-		Attempts:           attempts,
-		LatencyMs:          time.Since(start).Milliseconds(),
-		FallbackCount:      fallbackCount,
-		RetryCount:         retryCount,
-		TemplateID:         templateID,
-		PriceMultiplier:    priceMult,
+		GinRequestID:               c.GetString("request_id"),
+		RouteType:                  "anthropic",
+		ModelRequested:             model,
+		ProviderID:                 providerID,
+		ProviderAccountID:          accountID,
+		PlanOverflow:               planOverflow,
+		PlanOverflowFromProviderID: overflowFromProviderID,
+		AffinityHit:                affinityHit,
+		APIKeyID:                   keyID,
+		TeamID:                     teamID,
+		OrgID:                      orgID,
+		StatusCode:                 statusCode,
+		ErrorType:                  failureErrorType(gatewayErr),
+		ErrorMessage:               det.Message,
+		UpstreamStatus:             det.UpstreamStatus,
+		UpstreamErrorCode:          det.Code,
+		UpstreamErrorType:          det.Type,
+		UpstreamErrorParam:         det.Param,
+		ErrorStage:                 det.Stage,
+		Attempts:                   attempts,
+		LatencyMs:                  time.Since(start).Milliseconds(),
+		FallbackCount:              fallbackCount,
+		RetryCount:                 retryCount,
+		TemplateID:                 templateID,
+		PriceMultiplier:            priceMult,
 	})
 }
 
@@ -589,23 +591,24 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
-		GinRequestID:      c.GetString("request_id"),
-		RouteType:         "anthropic",
-		ModelRequested:    req.Model,
-		ModelUsed:         result.ModelUsed,
-		ProviderID:        result.ProviderID,
-		ProviderAccountID: result.ProviderAccountID,
-		PlanOverflow:      result.PlanOverflow,
-		AffinityHit:       result.AffinityHit,
-		APIKeyID:          apiKeyID,
-		TeamID:            teamID,
-		OrgID:             orgID,
-		InputTokens:       result.InputTokens,
-		OutputTokens:      result.OutputTokens,
-		InputPrice:        result.InputPrice,
-		OutputPrice:       result.OutputPrice,
-		LatencyMs:         result.LatencyMs,
-		StatusCode:        http.StatusOK,
+		GinRequestID:               c.GetString("request_id"),
+		RouteType:                  "anthropic",
+		ModelRequested:             req.Model,
+		ModelUsed:                  result.ModelUsed,
+		ProviderID:                 result.ProviderID,
+		ProviderAccountID:          result.ProviderAccountID,
+		PlanOverflow:               result.PlanOverflow,
+		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
+		AffinityHit:                result.AffinityHit,
+		APIKeyID:                   apiKeyID,
+		TeamID:                     teamID,
+		OrgID:                      orgID,
+		InputTokens:                result.InputTokens,
+		OutputTokens:               result.OutputTokens,
+		InputPrice:                 result.InputPrice,
+		OutputPrice:                result.OutputPrice,
+		LatencyMs:                  result.LatencyMs,
+		StatusCode:                 http.StatusOK,
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:        attemptsJSON(result.Attempts),
 		FallbackCount:   result.FallbackCount,
@@ -1101,24 +1104,25 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	c.Set("cost", cc.Cost)
 
 	entry := &service.UsageEntry{
-		GinRequestID:      c.GetString("request_id"),
-		RouteType:         "anthropic",
-		ModelRequested:    req.Model,
-		ModelUsed:         result.ModelUsed,
-		ProviderID:        result.ProviderID,
-		ProviderAccountID: result.ProviderAccountID,
-		PlanOverflow:      result.PlanOverflow,
-		AffinityHit:       result.AffinityHit,
-		APIKeyID:          apiKeyID,
-		TeamID:            teamID,
-		OrgID:             orgID,
-		InputTokens:       result.InputTokens,
-		OutputTokens:      result.OutputTokens,
-		InputPrice:        result.InputPrice,
-		OutputPrice:       result.OutputPrice,
-		LatencyMs:         result.LatencyMs,
-		FirstTokenMs:      firstTokenMsValue(start, firstTokenAt),
-		StatusCode:        http.StatusOK,
+		GinRequestID:               c.GetString("request_id"),
+		RouteType:                  "anthropic",
+		ModelRequested:             req.Model,
+		ModelUsed:                  result.ModelUsed,
+		ProviderID:                 result.ProviderID,
+		ProviderAccountID:          result.ProviderAccountID,
+		PlanOverflow:               result.PlanOverflow,
+		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
+		AffinityHit:                result.AffinityHit,
+		APIKeyID:                   apiKeyID,
+		TeamID:                     teamID,
+		OrgID:                      orgID,
+		InputTokens:                result.InputTokens,
+		OutputTokens:               result.OutputTokens,
+		InputPrice:                 result.InputPrice,
+		OutputPrice:                result.OutputPrice,
+		LatencyMs:                  result.LatencyMs,
+		FirstTokenMs:               firstTokenMsValue(start, firstTokenAt),
+		StatusCode:                 http.StatusOK,
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:        attemptsJSON(result.Attempts),
 		FallbackCount:   result.FallbackCount,

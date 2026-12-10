@@ -65,9 +65,11 @@ type FallbackResult struct {
 	FallbackCount int   // 0 = first attempt succeeded
 	FinalError    error // non-nil if all failed
 	// PlanOverflow: the request began on a plan-pool account and was served
-	// by a pay-as-you-go candidate. FallbackCount on a pool chain counts real
-	// attempts only (skipped accounts are not attempts).
-	PlanOverflow bool
+	// by a pay-as-you-go candidate. PlanOverflowFromProviderID names that
+	// originating plan-pool provider (0 if unknown). FallbackCount on a pool
+	// chain counts real attempts only (skipped accounts are not attempts).
+	PlanOverflow               bool
+	PlanOverflowFromProviderID int64
 	// OverflowBlocked: the chain ran out of plan accounts and the overflow
 	// into pay-as-you-go was refused by the budget gate. FinalError is the
 	// gate's *OverflowBlockedError.

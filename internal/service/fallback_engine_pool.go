@@ -198,12 +198,13 @@ func (b *poolAttemptBudget) charge(route *router.RouteResult, cost attemptCost) 
 // ── what the loops carry ──
 
 type poolLoopState struct {
-	ctx            context.Context
-	budget         *poolAttemptBudget
-	totalSegments  int
-	startedInPool  bool
-	overflowOpened bool
-	realAttempts   int
+	ctx                  context.Context
+	budget               *poolAttemptBudget
+	totalSegments        int
+	startedInPool        bool
+	originPoolProviderID int64
+	overflowOpened       bool
+	realAttempts         int
 	// Time slice of the provider segment currently open: segment is the index
 	// of the route that opened it, -1 = none.
 	segment       int
@@ -211,13 +212,30 @@ type poolLoopState struct {
 	segmentCancel context.CancelFunc
 }
 
+// originPlanPoolProviderID returns the provider ID of the first plan-pool
+// candidate when a chain starts in a plan pool (0 if the chain does not start
+// in a pool or the route carries no ProviderRow).
+func originPlanPoolProviderID(routes []*router.RouteResult) int64 {
+	for _, r := range routes {
+		if r == nil {
+			continue
+		}
+		if r.IsPlanPool && r.ProviderRow != nil {
+			return r.ProviderRow.ID
+		}
+		return 0
+	}
+	return 0
+}
+
 func newPoolLoopState(ctx context.Context, routes []*router.RouteResult, maxRetries int) *poolLoopState {
 	return &poolLoopState{
-		ctx:           ctx,
-		budget:        newPoolAttemptBudget(routes, maxRetries),
-		totalSegments: countProviderSegments(routes),
-		startedInPool: ChainStartsInPlanPool(routes),
-		segment:       -1,
+		ctx:                  ctx,
+		budget:               newPoolAttemptBudget(routes, maxRetries),
+		totalSegments:        countProviderSegments(routes),
+		startedInPool:        ChainStartsInPlanPool(routes),
+		originPoolProviderID: originPlanPoolProviderID(routes),
+		segment:              -1,
 	}
 }
 
@@ -258,6 +276,9 @@ func (st *poolLoopState) attemptFlag() int {
 func (st *poolLoopState) fail(result *FallbackResult, err error) {
 	result.FinalError = err
 	result.PlanOverflow = st.overflowOpened
+	if result.PlanOverflow {
+		result.PlanOverflowFromProviderID = st.originPoolProviderID
+	}
 }
 
 type poolStep int8
@@ -452,6 +473,9 @@ func recordPoolSuccess(result *FallbackResult, route *router.RouteResult, latenc
 	result.Route = route
 	result.FallbackCount = st.realAttempts - 1
 	result.PlanOverflow = st.startedInPool && !route.IsPlanPool
+	if result.PlanOverflow {
+		result.PlanOverflowFromProviderID = st.originPoolProviderID
+	}
 }
 
 // poolWaitBeforeNext applies the mapping's retry delay, but only when the

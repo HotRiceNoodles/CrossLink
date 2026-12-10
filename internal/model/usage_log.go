@@ -64,10 +64,14 @@ type UsageLog struct {
 	// PlanOverflow marks a request that started in a plan pool and was served
 	// by a pay-as-you-go fallback (the pool was exhausted); AffinityHit marks a
 	// request routed to its sticky account (KV-cache account affinity).
-	PlanOverflow       bool   `gorm:"not null;default:false" json:"plan_overflow"`
-	AffinityHit        bool   `gorm:"not null;default:false" json:"affinity_hit"`
-	GuardrailTriggered bool   `gorm:"not null;default:false" json:"guardrail_triggered"`
-	GuardrailRule      string `gorm:"size:255" json:"guardrail_rule,omitempty"`
+	PlanOverflow bool `gorm:"not null;default:false" json:"plan_overflow"`
+	// PlanOverflowFromProviderID records the originating plan-pool provider when
+	// PlanOverflow is true, so multi-pool models attribute overflow accurately
+	// without double-counting across every pool that maps the model.
+	PlanOverflowFromProviderID *int64 `gorm:"column:plan_overflow_from_provider_id" json:"plan_overflow_from_provider_id,omitempty"`
+	AffinityHit                bool   `gorm:"not null;default:false" json:"affinity_hit"`
+	GuardrailTriggered         bool   `gorm:"not null;default:false" json:"guardrail_triggered"`
+	GuardrailRule              string `gorm:"size:255" json:"guardrail_rule,omitempty"`
 	// GuardrailTruncated marks partial-coverage checks: content exceeded the
 	// 500K-rune inspection limit and only its prefix was inspected.
 	GuardrailTruncated bool           `gorm:"not null;default:false" json:"guardrail_truncated"`
