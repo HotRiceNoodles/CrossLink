@@ -173,6 +173,7 @@ func Preflight(cfg *Config) *PreflightReport {
 
 	// ---- Connection topology (needed to start, not one-time) ----
 	checks = append(checks, preflightConnectivity(cfg)...)
+	checks = append(checks, preflightCredentials(cfg)...)
 
 	// Errors first, then warns, then ok — the reader sees what to fix on top.
 	sort.SliceStable(checks, func(i, j int) bool {
@@ -243,6 +244,40 @@ func preflightConnectivity(cfg *Config) []PreflightCheck {
 		return []PreflightCheck{ck("CL_DATABASE_DRIVER", "Database", PreflightError,
 			fmt.Sprintf("unsupported driver %q", cfg.Database.Driver))}
 	}
+}
+
+// preflightCredentials reports whether the connection passwords are set. An
+// empty one is a warning, not an error: a Redis that only the compose network
+// reaches, or a database authenticating by other means, starts and runs — but
+// no install manifest produced by `crosslink init` leaves one empty, so it is
+// said out loud instead of passing in silence. The value itself is never
+// reported. SQLite has no password and gets no line.
+func preflightCredentials(cfg *Config) []PreflightCheck {
+	ck := func(param, label, msg, fix string, ok bool) PreflightCheck {
+		sev := PreflightWarn
+		if ok {
+			sev = PreflightOK
+		}
+		return PreflightCheck{Param: param, Label: label, Severity: sev, Message: msg, Fix: fix, InstallOK: ok}
+	}
+	var checks []PreflightCheck
+	if cfg.Database.Driver != "sqlite" {
+		if strings.TrimSpace(cfg.Database.Password) == "" {
+			checks = append(checks, ck("CL_DATABASE_PASSWORD", "Database password",
+				"not set — the server will connect without a password",
+				"set it in the install manifest (.env) unless the database authenticates by other means", false))
+		} else {
+			checks = append(checks, ck("CL_DATABASE_PASSWORD", "Database password", "set", "", true))
+		}
+	}
+	if strings.TrimSpace(cfg.Redis.Password) == "" {
+		checks = append(checks, ck("CL_REDIS_PASSWORD", "Redis password",
+			"not set — Redis is used without authentication",
+			"acceptable only on a network just the stack shares; otherwise set it in the install manifest (.env)", false))
+	} else {
+		checks = append(checks, ck("CL_REDIS_PASSWORD", "Redis password", "set", "", true))
+	}
+	return checks
 }
 
 // PreflightFormatText renders the report as the human-readable checklist.

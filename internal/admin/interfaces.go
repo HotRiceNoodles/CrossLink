@@ -16,6 +16,9 @@ type UserRepository interface {
 	ListAll(ctx context.Context) ([]model.User, error)
 	Create(ctx context.Context, user *model.User) error
 	Update(ctx context.Context, user *model.User) error
+	// UpdateColumnsByID writes only the named columns. Update saves the whole
+	// row as it was read, which undoes an edit made to the same user in the meantime.
+	UpdateColumnsByID(ctx context.Context, id int64, cols map[string]any) error
 	Delete(ctx context.Context, id int64) error
 	CountByRoleName(ctx context.Context, roleName string) (int64, error)
 }

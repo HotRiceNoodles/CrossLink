@@ -151,16 +151,78 @@ func TestBuild_NormalizesCaseAndSpace(t *testing.T) {
 	}
 }
 
-// Values are quoted so passwords with spaces or # survive dotenv parsing.
+// Values are quoted so passwords with spaces, # or = survive dotenv and
+// EnvironmentFile parsing, for either shape.
 func TestBuild_QuotesValues(t *testing.T) {
-	a := dockerAnswers()
-	a.DBPassword = `p@ss w#rd \`
-	r, err := Build(a)
-	if err != nil {
-		t.Fatalf("build: %v", err)
+	for _, dep := range []Deployment{DeploymentDocker, DeploymentBare} {
+		a := dockerAnswers()
+		a.Deployment = dep
+		a.DBPassword = "p@ss w#rd =x,1"
+		a.RedisPassword = " spaces at both ends "
+		r, err := Build(a)
+		if err != nil {
+			t.Fatalf("build %s: %v", dep, err)
+		}
+		dbName, redisName := "DB_PASSWORD", "REDIS_PASSWORD"
+		if dep == DeploymentBare {
+			dbName, redisName = "CL_DATABASE_PASSWORD", "CL_REDIS_PASSWORD"
+		}
+		for _, want := range []string{dbName + `="p@ss w#rd =x,1"`, redisName + `=" spaces at both ends "`} {
+			if !strings.Contains(r.Manifest, "\n"+want+"\n") {
+				t.Fatalf("%s: %q not written verbatim:\n%s", dep, want, r.Manifest)
+			}
+		}
 	}
-	if !strings.Contains(r.Manifest, `DB_PASSWORD="p@ss w#rd \\"`) {
-		t.Fatalf("password not quoted/escaped:\n%s", r.Manifest)
+}
+
+// A character the manifest's parsers treat as syntax cannot be written down
+// verbatim, so it is refused with a message naming the field — never mangled
+// into a password the database will then not accept.
+func TestBuild_RejectsSyntaxCharacters(t *testing.T) {
+	for _, bad := range []string{`"`, `'`, `$`, `\`, "\n", "\t", "\r", "\x7f"} {
+		for name, set := range map[string]func(*Answers, string){
+			"database password": func(a *Answers, v string) { a.DBPassword = v },
+			"redis password":    func(a *Answers, v string) { a.RedisPassword = v },
+			"admin password":    func(a *Answers, v string) { a.AdminPassword = v },
+		} {
+			for _, dep := range []Deployment{DeploymentDocker, DeploymentBare} {
+				a := dockerAnswers()
+				a.Deployment = dep
+				set(&a, "pw"+bad+"pw")
+				_, err := Build(a)
+				if err == nil || !strings.Contains(err.Error(), name) {
+					t.Fatalf("%s password %q: want a refusal naming the %s, got %v", dep, bad, name, err)
+				}
+			}
+		}
+	}
+	// Every other printable character is carried as-is.
+	for _, fine := range []string{" ", "#", "=", ",", ";", "!", "%", "&", "(", ")", "+", "/", ":", "?", "@", "[", "]", "^", "_", "`", "{", "|", "}", "~", "密", "碼"} {
+		a := dockerAnswers()
+		a.DBPassword = "x" + fine + "y"
+		r, err := Build(a)
+		if err != nil {
+			t.Fatalf("%q must be accepted: %v", fine, err)
+		}
+		if !strings.Contains(r.Manifest, `DB_PASSWORD="x`+fine+`y"`) {
+			t.Fatalf("%q not written verbatim:\n%s", fine, r.Manifest)
+		}
+	}
+}
+
+// A password supplied through the environment is used exactly as given —
+// spaces at either end belong to it; only the line ending a `$(cat file)`
+// leaves behind is dropped. Other answers are words and are trimmed.
+func TestAnswersFromEnv_PasswordIsNotTrimmed(t *testing.T) {
+	ask := AnswersFromEnv(map[Field]string{
+		FieldDBPassword: " pw with spaces \r\n",
+		FieldCurrency:   "  USD  ",
+	})
+	if v, err := ask(FieldDBPassword, "", "", true); err != nil || v != " pw with spaces " {
+		t.Fatalf("db password = %q (%v), want the value with its spaces and without the line ending", v, err)
+	}
+	if v, err := ask(FieldCurrency, "", "", false); err != nil || v != "USD" {
+		t.Fatalf("currency = %q (%v), want USD", v, err)
 	}
 }
 
@@ -387,6 +449,9 @@ func TestDispatch_ClaimsOnlyOneShotModes(t *testing.T) {
 		{"serve"},
 		{"initializer"}, // prefix of "init" must not match
 		{"", "init"},    // init must be the FIRST argument
+		{"version"},     // the build/version probes are flags, like -preflight
+		{"-versioned"},
+		{"-healthchecks"},
 	} {
 		if Dispatch(args) {
 			t.Fatalf("Dispatch(%v) claimed the mode; it should let the server start", args)

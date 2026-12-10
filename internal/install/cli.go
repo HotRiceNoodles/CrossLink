@@ -6,18 +6,24 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/crosslink/internal/config"
+	"github.com/crosslink/internal/version"
 )
 
 // Dispatch is the shared front-end for the crosslink binary's one-shot
-// install-time modes. Both the community and the commercial main call it, so
-// the behaviour cannot drift between the two builds:
+// modes. Both the community and the commercial main call it, so the
+// behaviour cannot drift between the two builds:
 //
 //	-preflight [-preflight-json]   check the install-time configuration, exit
 //	init [flags]                   interactive installer, exit
+//	-version                       print what the binary is, exit
+//	-healthcheck                   ask the server in this container for /livez, exit
 //
 // It returns false when args do not select one of these modes, and the caller
 // proceeds to start the server. When it returns true the process is about to
@@ -39,8 +45,56 @@ func Dispatch(args []string) bool {
 	case "init":
 		InitCommand(args[1:])
 		return true
+	case "-version", "--version":
+		VersionCommand(os.Stdout)
+		return true
+	case "-healthcheck", "--healthcheck":
+		os.Exit(HealthcheckCommand())
+		return true
 	}
 	return false
+}
+
+// VersionCommand prints what the binary is: the release version, the source
+// revision and the build date injected at link time, with the platform and
+// the toolchain. It needs no configuration, no database and no running server
+// — in a container image without a shell it is the only way to answer "which
+// build is this".
+func VersionCommand(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "crosslink %s commit=%s built=%s %s/%s go=%s\n", // best-effort banner
+		version.Version, version.Commit, version.Date, runtime.GOOS, runtime.GOARCH, runtime.Version())
+}
+
+// HealthcheckCommand is the probe for a container that has no shell: instead
+// of `wget http://127.0.0.1:8080/livez` it asks the server already running in
+// this container for /livez — process liveness, the endpoint a liveness probe
+// must use — and exits 0 only on HTTP 200. The port comes from the
+// configuration loaded without validation, as preflight loads it; no database
+// connection is opened.
+func HealthcheckCommand() int {
+	port := 8080
+	if cfg, err := config.LoadUnvalidated(""); err == nil && cfg != nil && cfg.Server.Port > 0 {
+		port = cfg.Server.Port
+	}
+	return probeLivez(fmt.Sprintf("http://127.0.0.1:%d/livez", port), 3*time.Second)
+}
+
+// probeLivez returns 0 when url answers 200 within timeout, 1 otherwise.
+func probeLivez(url string, timeout time.Duration) int {
+	// No proxy from the environment: the server is this container's own.
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get(url)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: %s not serving: %v\n", url, err)
+		return 1
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck: %s answered %s\n", url, resp.Status)
+		return 1
+	}
+	return 0
 }
 
 // PreflightCommand loads the configuration, runs the install-time checks,
@@ -139,7 +193,7 @@ type terminalAsker struct {
 }
 
 func (t terminalAsker) ask(field Field, prompt, def string, secret bool) (string, error) {
-	if v := strings.TrimSpace(t.env[field]); v != "" {
+	if v := envAnswer(t.env, field, secret); v != "" {
 		def = v
 	}
 	switch {

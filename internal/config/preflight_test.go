@@ -165,6 +165,40 @@ func TestPreflight_ReportsAllErrorsSorted(t *testing.T) {
 	}
 }
 
+// Connection passwords left empty are what the passwordless development
+// compose files run with, so they are a warning — said out loud, never an
+// error — and the report still passes. The value is never printed, and SQLite
+// has no password to report on.
+func TestPreflight_EmptyConnectionPasswordsWarn(t *testing.T) {
+	cfg := goodConfig()
+	r := Preflight(cfg)
+	for _, p := range []string{"CL_DATABASE_PASSWORD", "CL_REDIS_PASSWORD"} {
+		if c := findCheck(r, p); c == nil || c.Severity != PreflightWarn || c.InstallOK {
+			t.Fatalf("%s = %+v, want a warning", p, c)
+		}
+	}
+	if !r.Pass || PreflightExit(r) != 0 {
+		t.Fatalf("empty connection passwords must not block the start:\n%s", PreflightFormatText(r))
+	}
+
+	cfg.Database.Password = "db-s3cret"
+	cfg.Redis.Password = "redis-s3cret"
+	r = Preflight(cfg)
+	for _, p := range []string{"CL_DATABASE_PASSWORD", "CL_REDIS_PASSWORD"} {
+		if c := findCheck(r, p); c == nil || c.Severity != PreflightOK {
+			t.Fatalf("%s = %+v, want ok", p, c)
+		}
+	}
+	if text := PreflightFormatText(r); strings.Contains(text, "s3cret") {
+		t.Fatalf("the report printed a password:\n%s", text)
+	}
+
+	cfg.Database = DatabaseConfig{Driver: "sqlite", SQLitePath: "/data/x.db"}
+	if c := findCheck(Preflight(cfg), "CL_DATABASE_PASSWORD"); c != nil {
+		t.Fatalf("sqlite has no database password, got %+v", c)
+	}
+}
+
 func TestPreflight_NilConfig(t *testing.T) {
 	r := Preflight(nil)
 	if r.Pass || len(r.Checks) != 1 || r.Checks[0].Severity != PreflightError {

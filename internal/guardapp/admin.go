@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/crosslink/internal/admin"
 	"github.com/crosslink/internal/middleware"
@@ -95,7 +96,8 @@ var dummyHash = func() []byte {
 	return h
 }()
 
-// loginThrottle 进程内登录防爆破：窗口内连续失败 N 次锁 username。无 Redis
+// loginThrottle 进程内防爆破计数：登录按 username、改密按用户 id，窗口内连续
+// 失败 N 次即锁。无 Redis
 // 依赖（guard 可无 Redis 运行）；多节点各锁各的，爆破成本线性放大。
 type loginThrottle struct {
 	mu     sync.Mutex
@@ -105,6 +107,10 @@ type loginThrottle struct {
 }
 
 var logins = &loginThrottle{fails: make(map[string][]time.Time), limit: 5, window: time.Minute}
+
+// passwordChanges 与登录节流同款：改密要验当前密码，持有会话即可在线猜解；
+// guard 无 Redis，进程内按用户计数（网关版对该端点限 10 次/分钟）。
+var passwordChanges = &loginThrottle{fails: make(map[string][]time.Time), limit: 5, window: time.Minute}
 
 func (t *loginThrottle) locked(username string) bool {
 	t.mu.Lock()
@@ -212,16 +218,36 @@ func (a *App) handleChangeForcedPassword(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"code": "user_not_found", "message": "user not found"}})
 		return
 	}
+	// 持有会话即可反复猜当前密码：按用户节流（网关版对该端点限 10 次/分钟）。
+	throttleKey := strconv.FormatInt(userID, 10)
+	if passwordChanges.locked(throttleKey) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": gin.H{"code": "too_many_attempts",
+			"message": "too many wrong current passwords, retry in a minute"}})
+		return
+	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(input.CurrentPassword)) != nil {
+		passwordChanges.recordFailure(throttleKey)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"code": "invalid_current_password", "message": "current password is incorrect"}})
 		return
 	}
+	passwordChanges.reset(throttleKey)
 	if input.NewPassword != input.ConfirmPassword {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "invalid_request", "message": "passwords do not match"}})
 		return
 	}
-	if len(input.NewPassword) < 8 {
+	// 8 按字符数：3 个汉字是 3 个，不是 9 字节。
+	if utf8.RuneCountInString(input.NewPassword) < 8 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "invalid_request", "message": "password must be at least 8 characters"}})
+		return
+	}
+	// bcrypt 只哈希 72 字节，更长的原先落成 500。
+	if admin.PasswordTooLong(input.NewPassword) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "invalid_request", "message": "password must be at most 72 bytes"}})
+		return
+	}
+	// 改密必须换新密码，否则首登把种子密码原样再输一遍即可解锁（与网关版一致）。
+	if input.NewPassword == input.CurrentPassword {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"code": "invalid_request", "message": "new password must be different from the current password"}})
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(input.NewPassword), bcryptCost)

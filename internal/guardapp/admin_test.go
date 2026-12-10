@@ -36,6 +36,9 @@ func newTestAdminAPI(t *testing.T) (*gin.Engine, *App, *gorm.DB) {
 		logins.mu.Lock()
 		logins.fails = make(map[string][]time.Time)
 		logins.mu.Unlock()
+		passwordChanges.mu.Lock()
+		passwordChanges.fails = make(map[string][]time.Time)
+		passwordChanges.mu.Unlock()
 	})
 	cp, err := crypto.NewProvider("standard")
 	if err != nil {
@@ -199,6 +202,39 @@ func TestAdminLoginAndForcePasswordChange(t *testing.T) {
 	fresh := jsonStr(t, w.Body.Bytes(), "token")
 	if w := doJSON(t, r, http.MethodGet, "/admin/api/guardrails", fresh, ""); w.Code != http.StatusOK {
 		t.Fatalf("token from a fresh login after the change: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// 路径 1b：改密端点的入参闸门——同密码、超 72 字节、不足 8 个字符（按字符数，
+// 3 个汉字是 3 个）一律 400 且账号不动；当前密码连错 5 次后即使密码正确也 429。
+// 与网关版同一套口径：首登把种子密码原样再输一遍不能解锁。
+func TestAdminChangePasswordGuards(t *testing.T) {
+	r, _, _ := newTestAdminAPI(t)
+	tok := loginAs(t, r, "admin", bootstrapPassword)
+
+	for _, tc := range []struct{ name, body string }{
+		{"same password", `{"current_password":"` + bootstrapPassword + `","new_password":"` + bootstrapPassword + `","confirm_password":"` + bootstrapPassword + `"}`},
+		{"73 bytes", `{"current_password":"` + bootstrapPassword + `","new_password":"` + strings.Repeat("a", 73) + `","confirm_password":"` + strings.Repeat("a", 73) + `"}`},
+		{"3 CJK characters", `{"current_password":"` + bootstrapPassword + `","new_password":"密密密","confirm_password":"密密密"}`},
+	} {
+		if w := doJSON(t, r, http.MethodPost, "/admin/api/auth/change-forced-password", tok, tc.body); w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: %d %s", tc.name, w.Code, w.Body.String())
+		}
+	}
+	// 账号未动：首登闸门仍在
+	if w := doJSON(t, r, http.MethodGet, "/admin/api/guardrails", tok, ""); w.Code != http.StatusForbidden {
+		t.Fatalf("a refused change must leave the first-login gate on: %d %s", w.Code, w.Body.String())
+	}
+
+	// 节流：当前密码连错 5 次 → 第 6 次密码正确也 429
+	for i := 0; i < 5; i++ {
+		doJSON(t, r, http.MethodPost, "/admin/api/auth/change-forced-password", tok,
+			`{"current_password":"wrong","new_password":"NewPass-789","confirm_password":"NewPass-789"}`)
+	}
+	w := doJSON(t, r, http.MethodPost, "/admin/api/auth/change-forced-password", tok,
+		`{"current_password":"`+bootstrapPassword+`","new_password":"NewPass-789","confirm_password":"NewPass-789"}`)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("lockout: %d %s", w.Code, w.Body.String())
 	}
 }
 

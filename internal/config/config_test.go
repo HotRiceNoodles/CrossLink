@@ -6,6 +6,52 @@ import (
 	"testing"
 )
 
+// The API docs switch defaults to on (the deployments that already serve the
+// spec keep doing so), CL_APIDOCS_ENABLED is honored env-only, a set-but-empty
+// variable leaves the default alone, and a value that is not a boolean fails
+// Load instead of being guessed at.
+func TestLoad_APIDocsSwitch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.APIDocs.Enabled {
+		t.Error("apidocs.enabled default = false, want true")
+	}
+
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"true", true},
+		{"1", true},
+		{"false", false},
+		{"0", false},
+		{"", true},
+	} {
+		t.Run("CL_APIDOCS_ENABLED="+tc.value, func(t *testing.T) {
+			t.Setenv("CL_APIDOCS_ENABLED", tc.value)
+			cfg, err := Load(dir)
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.APIDocs.Enabled != tc.want {
+				t.Fatalf("apidocs.enabled = %v, want %v", cfg.APIDocs.Enabled, tc.want)
+			}
+		})
+	}
+
+	t.Setenv("CL_APIDOCS_ENABLED", "off")
+	if _, err := Load(dir); err == nil {
+		t.Fatal("CL_APIDOCS_ENABLED=off must fail Load with a decode error, not be guessed at")
+	}
+}
+
 func TestLoad_Defaults(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")

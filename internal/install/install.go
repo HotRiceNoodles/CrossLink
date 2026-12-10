@@ -111,6 +111,15 @@ func (a Answers) validate() error {
 	if strings.TrimSpace(a.RedisPassword) == "" {
 		return fmt.Errorf("redis password is required")
 	}
+	for _, pw := range []struct{ name, value string }{
+		{"database password", a.DBPassword},
+		{"redis password", a.RedisPassword},
+		{"admin password", a.AdminPassword},
+	} {
+		if err := checkPasswordChars(pw.name, pw.value); err != nil {
+			return err
+		}
+	}
 	if cur := config.NormalizeCurrencyCode(a.Currency); cur != "" && !config.ValidCurrencyCode(cur) {
 		return fmt.Errorf("currency must be a 3-letter ISO 4217 code such as CNY, USD or EUR (or empty to choose in the wizard), got %q", a.Currency)
 	}
@@ -122,11 +131,34 @@ func (a Answers) validate() error {
 	return nil
 }
 
+// unsafePasswordChars are what both consumers of the manifest treat as syntax:
+// Compose's dotenv parser (quoting, `$` interpolation, backslash escapes) and
+// systemd's EnvironmentFile (quoting, backslash escapes). Which escape sequence
+// survives differs between their versions, so a password carrying one of these
+// is refused here rather than written down in a form some parser may silently
+// change — the failure would only surface as "cannot connect to the database".
+const unsafePasswordChars = `"'$\`
+
+// checkPasswordChars reports the first character of an operator-supplied
+// password that cannot be carried into the manifest verbatim.
+func checkPasswordChars(name, value string) error {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s contains a control character (U+%04X); use printable characters", name, r)
+		}
+		if strings.ContainsRune(unsafePasswordChars, r) {
+			return fmt.Errorf("%s contains %q, which the manifest's parsers treat as syntax; choose a password without quotes, $ or backslash", name, string(r))
+		}
+	}
+	return nil
+}
+
 // quoteEnv renders a value for a dotenv / EnvironmentFile line. systemd's
-// EnvironmentFile and compose both accept double-quoted values, so quoting
-// unconditionally keeps passwords containing spaces or # intact.
+// EnvironmentFile and compose both take a double-quoted value literally as far
+// as spaces, `#` and `=` go, so quoting unconditionally keeps those intact.
+// The characters a quote cannot protect are refused by validate, not escaped.
 func quoteEnv(v string) string {
-	return `"` + strings.ReplaceAll(v, `\`, `\\`) + `"`
+	return `"` + v + `"`
 }
 
 // Result is what the installer produced.
@@ -393,10 +425,22 @@ func Run(ask Ask, out io.Writer, manifestPath string, overwrite bool, deployment
 // no default; Build rejects them empty with a clear message rather than the
 // installer inventing one.
 func AnswersFromEnv(values map[Field]string) Ask {
-	return func(field Field, _, def string, _ bool) (string, error) {
-		if v := strings.TrimSpace(values[field]); v != "" {
+	return func(field Field, _, def string, secret bool) (string, error) {
+		if v := envAnswer(values, field, secret); v != "" {
 			return v, nil
 		}
 		return def, nil
 	}
+}
+
+// envAnswer is what an INIT_* variable supplies for a field. A password is
+// taken as given — spaces at either end may be part of it — minus the line
+// ending a `$(cat file)` leaves behind; any other answer is a word, not a
+// secret, and is trimmed.
+func envAnswer(values map[Field]string, field Field, secret bool) string {
+	v := values[field]
+	if secret {
+		return strings.TrimRight(v, "\r\n")
+	}
+	return strings.TrimSpace(v)
 }

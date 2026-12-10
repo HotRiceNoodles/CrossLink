@@ -37,6 +37,7 @@ const migCacheCreationDn = migDir + "000111_usage_cache_creation.down.sql"
 // Plan-pool attribution columns (sqlite chain 000123, coding-token-plan-pool
 // design): usage_logs.provider_account_id / plan_overflow / affinity_hit.
 const migPlanPoolUp = migDir + "000123_provider_account_pool.up.sql"
+const migOverflowOriginUp = migDir + "000125_usage_plan_overflow_origin.up.sql"
 const migPlanPoolDn = migDir + "000123_provider_account_pool.down.sql"
 
 func applyChain(t *testing.T, db *gorm.DB, files ...string) {
@@ -165,7 +166,7 @@ func insertAndReadBack(t *testing.T, db *gorm.DB, label string) {
 // the current model writes and reads back EVERY field.
 func TestFreshInstallFullChainModelWriteAllFields(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp, migOverflowOriginUp)
 	// Parity columns must come from 000004 only — the duplicate-column guard
 	// for this migration class.
 	if !hasUsageColumn(t, db, "billable_cost") || !hasUsageColumn(t, db, "attempts") || !hasUsageColumn(t, db, "context_snapshot") {
@@ -187,7 +188,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 	} else {
 		t.Logf("pre-upgrade write fails as expected: %v", err)
 	}
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp, migOverflowOriginUp)
 	insertAndReadBack(t, db, "deployed upgrade 000003+000004+000007")
 }
 
@@ -197,7 +198,7 @@ func TestDeployedUpgradeFullChainModelWrite(t *testing.T) {
 // parity-column DATA (column-drop semantics), which is asserted explicitly.
 func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 	db := parityMigrationDB(t)
-	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
+	applyChain(t, db, migInit, migAllowedIPs, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp, migOverflowOriginUp)
 	insertAndReadBack(t, db, "before rollback")
 
 	// The tail rolls back first, one version at a time.
@@ -227,7 +228,7 @@ func TestFullChainDownAndReUpgradeModelWrite(t *testing.T) {
 		t.Fatal("000003 down left guardrail_truncated behind")
 	}
 
-	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp)
+	applyChain(t, db, migTruncatedUp, migParityUp, migEventIDUp, migCacheCreationUp, migResponsesObsUp, migCacheDiscountUp, migCacheCreation1hUp, migPlanPoolUp, migOverflowOriginUp)
 	if err := db.Exec("DELETE FROM usage_logs").Error; err != nil {
 		t.Fatal(err)
 	}

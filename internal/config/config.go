@@ -41,6 +41,7 @@ type Config struct {
 	GuardrailTuning GuardrailTuningConfig `mapstructure:"guardrail_tuning"`
 	Images          ImagesConfig          `mapstructure:"images"`
 	Billing         BillingConfig         `mapstructure:"billing"`
+	APIDocs         APIDocsConfig         `mapstructure:"apidocs"`
 }
 
 // BillingConfig declares the deployment's single settlement currency. This is
@@ -51,6 +52,15 @@ type Config struct {
 type BillingConfig struct {
 	// Currency is an ISO 4217-style code (CNY, USD, EUR, JPY, ...); "" = undecided.
 	Currency string `mapstructure:"currency"`
+}
+
+// APIDocsConfig switches the unauthenticated API documentation endpoints: the
+// OpenAPI spec at /openapi.json and, in commercial builds, the Swagger UI.
+// Enabled by default for the deployments that already serve them; a value
+// that is not a boolean makes Load fail rather than being guessed at, and a
+// set-but-empty variable leaves the default in place.
+type APIDocsConfig struct {
+	Enabled bool `mapstructure:"enabled"`
 }
 
 // ArtifactMode: "passthrough" (default — upstream URL verbatim) | "proxy"
@@ -789,11 +799,14 @@ func load(configPath string, validate bool) (*Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 
-	// A set-but-blank CL_GATEWAY_INTERNAL_ALLOW_CIDRS would otherwise clobber
-	// the YAML value at the viper layer (AutomaticEnv applies to keys that
-	// exist in the config file too); treat blank as unset for this process.
-	if raw := os.Getenv("CL_GATEWAY_INTERNAL_ALLOW_CIDRS"); strings.TrimSpace(raw) == "" {
-		_ = os.Unsetenv("CL_GATEWAY_INTERNAL_ALLOW_CIDRS")
+	// A set-but-blank CL_GATEWAY_INTERNAL_ALLOW_CIDRS or CL_SERVER_TRUSTED_PROXIES
+	// would otherwise clobber the YAML value at the viper layer (AutomaticEnv
+	// applies to keys that exist in the config file too); treat blank as unset
+	// for this process.
+	for _, name := range []string{"CL_GATEWAY_INTERNAL_ALLOW_CIDRS", "CL_SERVER_TRUSTED_PROXIES"} {
+		if strings.TrimSpace(os.Getenv(name)) == "" {
+			_ = os.Unsetenv(name)
+		}
 	}
 
 	setDefaults(v)
@@ -822,14 +835,16 @@ func load(configPath string, validate bool) (*Config, error) {
 	// InternalAllowCIDRsFromEnv records which static layer supplied the value
 	// (B5 reports the provenance and computes the reset fallback with it).
 	if raw := strings.TrimSpace(os.Getenv("CL_GATEWAY_INTERNAL_ALLOW_CIDRS")); raw != "" {
-		cidrs := make([]string, 0, 4)
-		for _, part := range strings.Split(raw, ",") {
-			if part = strings.TrimSpace(part); part != "" {
-				cidrs = append(cidrs, part)
-			}
-		}
-		cfg.Gateway.InternalAllowCIDRs = cidrs
+		cfg.Gateway.InternalAllowCIDRs = commaList(raw)
 		cfg.Gateway.InternalAllowCIDRsFromEnv = true
+	}
+	// server.trusted_proxies: same viper limitation, plus the key has no
+	// default, so AutomaticEnv never resolves CL_SERVER_TRUSTED_PROXIES in an
+	// env-only deployment — which is every offline package. The gateway then
+	// trusted no proxy and saw the entry container as the client of every
+	// request (login limiter and audit logs alike). Same precedence as above.
+	if raw := strings.TrimSpace(os.Getenv("CL_SERVER_TRUSTED_PROXIES")); raw != "" {
+		cfg.Server.TrustedProxies = commaList(raw)
 	}
 	if validate {
 		if err := cfg.Validate(); err != nil {
@@ -837,6 +852,18 @@ func load(configPath string, validate bool) (*Config, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+// commaList splits a comma-separated env value the way operators write it
+// ("a, b ,"): entries are trimmed and empty ones dropped.
+func commaList(raw string) []string {
+	items := make([]string, 0, 4)
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			items = append(items, part)
+		}
+	}
+	return items
 }
 
 func setDefaults(v *viper.Viper) {
@@ -984,6 +1011,9 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
+	// Registered so CL_APIDOCS_ENABLED is honored env-only; on for the deployments
+	// that already publish the spec, off in every delivery package template.
+	v.SetDefault("apidocs.enabled", true)
 
 	v.SetDefault("cache.enabled", true)
 	v.SetDefault("cache.default_ttl", "5m")

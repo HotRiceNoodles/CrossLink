@@ -313,3 +313,11 @@ mcp:
 # API 都无法再修改;更换币种必须重新部署。
 # billing:
 #   currency: CNY
+<<<<<<< HEAD
+=======
+
+# API 文档端点(无鉴权):/openapi.json(社区与商业构建)及 Swagger 界面(商业构建,企业版)。
+# 默认开启以兼容已有部署;离线交付包一律关闭——不要向没人要求文档的安装实例公开接口契约。
+# apidocs:
+#   enabled: true
+>>>>>>> 999077b1a941f6a1cbcd7552b61dd4907fb7c2dc

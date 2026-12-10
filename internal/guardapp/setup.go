@@ -305,8 +305,12 @@ func (a *App) newRouter() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	if len(a.Cfg.Server.TrustedProxies) > 0 {
-		r.SetTrustedProxies(a.Cfg.Server.TrustedProxies)
-		slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", a.Cfg.Server.TrustedProxies)
+		if err := r.SetTrustedProxies(a.Cfg.Server.TrustedProxies); err != nil {
+			// gin keeps its trusted set empty after a parse error: every client then looks like the proxy
+			slog.Error("server.trusted_proxies not applied: each entry must be an IP address or CIDR; X-Forwarded-For is ignored until it is fixed", "error", err, "proxies", a.Cfg.Server.TrustedProxies)
+		} else {
+			slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", a.Cfg.Server.TrustedProxies)
+		}
 	} else {
 		r.SetTrustedProxies(nil)
 	}
