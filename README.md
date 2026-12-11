@@ -77,6 +77,9 @@ CrossLink is a **universal adapter** between your application and any LLM provid
   weight, deviation, error rate, and latency per provider.
 - **Self-healing dispatch counters** — Per-(provider, model) concurrency/RPM limits via
   Redis Lua with a TTL heartbeat; a crashed process can't leave a provider stuck "busy".
+- **Measured 3000-connection concurrency** — 3000 simultaneous streaming users at 100%
+  success on a 2C/1.6GB box with just 306MiB of gateway memory; circuit breakers stop
+  upstream overload from cascading. → [Benchmark](#performance)
 - **GM national crypto + air-gapped ready** — SM2/SM3/SM4 mode (including HMAC-SM3 JWT
   signing) and a self-hosted slider CAPTCHA. No reCAPTCHA/hCaptcha dependency — deploys
   fully offline for 信创 compliance. → [Deployment](docs/deployment.md)
@@ -333,6 +336,32 @@ state machine, the fallback engine's timeout budgeting, and the 5-phase graceful
 - **Graceful Shutdown**: 5-phase drain: in-flight SSE streams → HTTP shutdown → worker flush →
   background goroutine cancellation → DB cleanup
 - **One-Command Deploy**: Docker Compose spins up gateway, frontend, PostgreSQL, and Redis in one command
+
+---
+
+## Performance
+
+Measured on a real deployment (2026-12; 2 vCPU / 1.6GB cloud box running the
+full Docker Compose stack — gateway, nginx, PostgreSQL, Redis):
+
+**Default config** (nginx `worker_connections=1024`):
+
+| Simultaneous streaming users | Success | Gateway peak |
+|---|---|---|
+| 500 | 100% | — |
+| 800 | 100% | 65% of one core / 140MiB |
+| 1000 | 98.7% | ceiling: nginx connection count |
+
+**With nginx tuned** (`worker_connections=16384` + `backlog=8192`, gateway limit 20000):
+
+| Simultaneous streaming users | Success | Gateway peak |
+|---|---|---|
+| 2000 | 100% | — |
+| 3000 | 100% | 95% of one core / 306MiB |
+| 5000 | 97.9% | ceiling: gateway auth layer (Redis/DB lookups) |
+
+\* Latency figures at high levels include the load generator itself (thousands
+of threads over the public internet) — treat them as relative only.
 
 ---
 
