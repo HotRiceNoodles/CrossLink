@@ -147,6 +147,10 @@ const (
 	ErrCacheTTLRange      = "cache_ttl_range"
 	ErrEmbeddingsTTLRange = "embeddings_ttl_range"
 
+	// Unknown-param census (unmodeled request fields and beta tokens)
+	ErrUnknownParamsUnavailable = "unknown_params_unavailable"
+	ErrUnknownParamsDaysRange   = "unknown_params_days_range"
+
 	// Secret / encryption
 	ErrEncryptionNotEnabled = "encryption_not_enabled"
 

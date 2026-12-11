@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
 	"github.com/glebarez/sqlite"
@@ -25,7 +25,7 @@ func openAuditTestDB(t *testing.T) (*gorm.DB, *repository.AuditLogRepo) {
 	if sqlDB, err := db.DB(); err == nil {
 		sqlDB.SetMaxOpenConns(1)
 	}
-	return db, repository.NewAuditLogRepo(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+	return db, repository.NewAuditLogRepo(db, dialecttest.SQLite())
 }
 
 func TestAuditService_ChannelFullFallsBackToSyncWrite(t *testing.T) {

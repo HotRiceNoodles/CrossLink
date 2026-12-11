@@ -23,8 +23,8 @@ import (
 // UNIQUE(event_fingerprint, merge_bucket) 仅作并发创建兜底：INSERT 撞键 → 回退
 // UPDATE 重试一次（并发对手已建案，合并必然成功）。
 //
-// score_peak 的取大用 CASE 表达式而非 GREATEST——SQLite 无 GREATEST，CASE 三方言
-// 同形（M1 upsert 的可移植纪律同款）。
+// score_peak 的取大用 CASE 表达式而非 GREATEST——SQLite 无 GREATEST，CASE 在
+// PostgreSQL 与 SQLite 同形（M1 upsert 的可移植纪律同款）。
 
 const anomalyMergeWindow = 4 * time.Hour
 

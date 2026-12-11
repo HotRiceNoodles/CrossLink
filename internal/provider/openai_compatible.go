@@ -63,20 +63,35 @@ func NewOpenAICompatibleWithTransport(name, baseURL string, timeout time.Duratio
 func (p *OpenAICompatibleProvider) Name() string { return p.name }
 
 // marshalChatBodyWithExtensions serializes the chat request and merges the
-// envelope's ADMITTED dialect params (e.g. dialect.enable_thinking →
-// enable_thinking) into the outgoing JSON body — the final hop of the M3
-// envelope carry. Only admission-registered keys with a wire name are merged;
-// everything else on the envelope stays off the wire. Bodies without
-// extension params marshal exactly as before (byte-for-byte unchanged path).
+// envelope into the outgoing JSON body — the final hop of the envelope carry
+// for openai-protocol upstreams. Bodies with nothing to carry marshal exactly
+// as before (byte-for-byte unchanged path).
 //
-// anthropic.output_config is the one VALUE-TRANSLATING carry (Phase-1 effort,
-// 2026-11-25 checklist §6.1): {"effort":"high"} becomes openai's
-// reasoning_effort:"high". Its branch MUST precede the identity path — the
-// generic DialectWireName lookup would otherwise re-emit the raw object under
-// "output_config", which openai-protocol upstreams do not accept.
-func marshalChatBodyWithExtensions(req *domain.OpenAIRequest) []byte {
+// Three kinds of carry ride through it:
+//
+//   - registered dialect params (envelope Params with a wire name, e.g.
+//     dialect.enable_thinking → enable_thinking): merged verbatim;
+//   - anthropic.output_config, the VALUE-TRANSLATING carry: {"effort":"high"}
+//     becomes openai's reasoning_effort:"high" and a flat format becomes the
+//     nested response_format. Its branch MUST precede the identity path — the
+//     generic DialectWireName lookup would otherwise re-emit the raw object
+//     under "output_config", which openai-protocol upstreams do not accept;
+//   - the raw carry (unmodeled top-level fields, open inbound list): forwarded
+//     as-is for an openai-inbound request, stripped with an audit record for
+//     an anthropic-inbound one — see bridgeRawParams.
+func marshalChatBodyWithExtensions(ctx context.Context, providerName string, req *domain.OpenAIRequest) []byte {
+	// top_k rides the internal request only; an OpenAI wire has no form for it.
+	auditUntranslatableKnown(ctx, req, providerName, false, true)
 	body, _ := json.Marshal(req)
-	if req.Extensions == nil || len(req.Extensions.Params) == 0 {
+	ext := req.Extensions
+	if ext == nil {
+		return body
+	}
+	// Reports the carry's fate (forwarded or stripped) for the unknown-param
+	// census and audits what cannot ride an openai wire; a no-op otherwise.
+	bridgeCarry(ctx, ext, "openai", providerName, req.Model)
+	needsRaw := ext.SourceProtocol == "openai" && len(ext.RawParams) > 0
+	if len(ext.Params) == 0 && !needsRaw {
 		return body
 	}
 	var top map[string]json.RawMessage
@@ -84,7 +99,7 @@ func marshalChatBodyWithExtensions(req *domain.OpenAIRequest) []byte {
 		return body
 	}
 	merged := false
-	for key, raw := range req.Extensions.Params {
+	for key, raw := range ext.Params {
 		if key == "anthropic.output_config" {
 			// Phase-2: format (structured outputs) shares openai's
 			// response_format wire shape — the translation is a key rename.
@@ -103,7 +118,7 @@ func marshalChatBodyWithExtensions(req *domain.OpenAIRequest) []byte {
 					// The envelope keeps format in the SOURCE protocol's
 					// shape; an anthropic-inbound one is flat and has to be
 					// nested for an openai-protocol upstream.
-					top["response_format"] = admission.FormatForOpenAI(req.Extensions.SourceProtocol, oc.Format)
+					top["response_format"] = admission.FormatForOpenAI(ext.SourceProtocol, oc.Format)
 					merged = true
 				}
 			}
@@ -115,6 +130,11 @@ func marshalChatBodyWithExtensions(req *domain.OpenAIRequest) []byte {
 		}
 		top[wire] = raw
 		merged = true
+	}
+	if needsRaw {
+		before := len(top)
+		bridgeRawParams(ext, "openai", top)
+		merged = merged || len(top) != before
 	}
 	if !merged {
 		return body
@@ -158,7 +178,7 @@ func (p *OpenAICompatibleProvider) Embeddings(ctx context.Context, req *domain.E
 
 func (p *OpenAICompatibleProvider) Chat(ctx context.Context, req *domain.OpenAIRequest, apiKey string) (*domain.OpenAIResponse, error) {
 	url := p.baseURL + "/chat/completions"
-	body := marshalChatBodyWithExtensions(req)
+	body := marshalChatBodyWithExtensions(ctx, p.name, req)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -210,7 +230,7 @@ func (p *OpenAICompatibleProvider) StreamChat(ctx context.Context, req *domain.O
 	url := p.baseURL + "/chat/completions"
 	reqCopy := *req
 	reqCopy.Stream = true
-	body := marshalChatBodyWithExtensions(&reqCopy)
+	body := marshalChatBodyWithExtensions(ctx, p.name, &reqCopy)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {

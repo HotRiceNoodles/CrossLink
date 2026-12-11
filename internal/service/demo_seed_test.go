@@ -25,7 +25,7 @@ func setupDemoSeedDB(t *testing.T) *gorm.DB {
 func TestEnsureDemoSeed_CreatesProviderModelsKey(t *testing.T) {
 	db := setupDemoSeedDB(t)
 	cp, _ := crypto.NewProvider("standard")
-	require.NoError(t, EnsureDemoSeed(db, "sqlite", demoKeyLiteral, cp))
+	require.NoError(t, EnsureDemoSeed(db, demoKeyLiteral, cp))
 
 	var p model.Provider
 	require.NoError(t, db.Where("name = ?", "mock-demo").First(&p).Error)
@@ -53,8 +53,8 @@ func TestEnsureDemoSeed_CreatesProviderModelsKey(t *testing.T) {
 func TestEnsureDemoSeed_Idempotent(t *testing.T) {
 	db := setupDemoSeedDB(t)
 	cp, _ := crypto.NewProvider("standard")
-	require.NoError(t, EnsureDemoSeed(db, "sqlite", demoKeyLiteral, cp))
-	require.NoError(t, EnsureDemoSeed(db, "sqlite", demoKeyLiteral, cp)) // second call
+	require.NoError(t, EnsureDemoSeed(db, demoKeyLiteral, cp))
+	require.NoError(t, EnsureDemoSeed(db, demoKeyLiteral, cp)) // second call
 
 	var provCount, modelCount, keyCount, hashCount int64
 	db.Model(&model.Provider{}).Count(&provCount)
@@ -67,20 +67,6 @@ func TestEnsureDemoSeed_Idempotent(t *testing.T) {
 	assert.Equal(t, int64(1), hashCount, "hash not duplicated")
 }
 
-func TestEnsureDemoSeed_NonSQLiteStillSeeds(t *testing.T) {
-	// The demo key is mock-only via allowed_models, so it is safe to seed even
-	// on a non-sqlite DB. The operator set demo.enabled=true — that is the
-	// intent signal; we warn but proceed rather than refuse (otherwise the demo
-	// cannot work on an existing gateway).
-	db := setupDemoSeedDB(t)
-	cp, _ := crypto.NewProvider("standard")
-	err := EnsureDemoSeed(db, "postgres", demoKeyLiteral, cp)
-	require.NoError(t, err)
-	var keyCount int64
-	db.Model(&model.APIKey{}).Where("key_prefix = ?", "cl-demo").Count(&keyCount)
-	assert.Equal(t, int64(1), keyCount, "demo key seeded even on non-sqlite")
-}
-
 func TestEnsureDemoSeed_RealProvidersStillSeeds(t *testing.T) {
 	// A public demo key alongside real providers is safe: allowed_models bounds
 	// it to mock models only, so it cannot route to billed backends.
@@ -88,7 +74,7 @@ func TestEnsureDemoSeed_RealProvidersStillSeeds(t *testing.T) {
 	cp, _ := crypto.NewProvider("standard")
 	db.Create(&model.Provider{Name: "openai-prod", DisplayName: "OpenAI", AdapterType: "openai", BaseURL: "https://api.openai.com", APIKey: "x", Status: 1})
 
-	err := EnsureDemoSeed(db, "sqlite", demoKeyLiteral, cp)
+	err := EnsureDemoSeed(db, demoKeyLiteral, cp)
 	require.NoError(t, err)
 	var keyCount int64
 	db.Model(&model.APIKey{}).Where("key_prefix = ?", "cl-demo").Count(&keyCount)
@@ -98,7 +84,7 @@ func TestEnsureDemoSeed_RealProvidersStillSeeds(t *testing.T) {
 func TestEnsureDemoSeed_DemoKeyAllowListBounded(t *testing.T) {
 	db := setupDemoSeedDB(t)
 	cp, _ := crypto.NewProvider("standard")
-	require.NoError(t, EnsureDemoSeed(db, "sqlite", demoKeyLiteral, cp))
+	require.NoError(t, EnsureDemoSeed(db, demoKeyLiteral, cp))
 
 	var key model.APIKey
 	require.NoError(t, db.Where("key_prefix = ?", "cl-demo").First(&key).Error)

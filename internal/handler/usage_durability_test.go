@@ -171,7 +171,7 @@ func TestRunUsageTask_DBFailureStaysInWALNotLost(t *testing.T) {
 	t.Cleanup(func() { SetUsageSpool(nil) })
 
 	entry := &service.UsageEntry{RouteType: "openai", EventID: "evt-wal-1", OutputTokens: 5}
-	before := testutil.ToFloat64(usageRowsLostTotal)
+	before := lostRowsBefore(t)
 	runUsageTask(&failingLogger{}, entry, true)
 	if got := testutil.ToFloat64(usageRowsLostTotal) - before; got != 0 {
 		t.Fatalf("loss counter moved although WAL holds the event: %v", got)
@@ -183,7 +183,7 @@ func TestRunUsageTask_DBFailureStaysInWALNotLost(t *testing.T) {
 func TestRunUsageTask_LossCountedWhenNoWAL(t *testing.T) {
 	SetUsageSpool(nil)
 	t.Cleanup(func() { SetUsageSpool(nil) })
-	before := testutil.ToFloat64(usageRowsLostTotal)
+	before := lostRowsBefore(t)
 	runUsageTask(&failingLogger{}, &service.UsageEntry{RouteType: "x", EventID: "evt-2"}, false)
 	if got := testutil.ToFloat64(usageRowsLostTotal) - before; got != 1 {
 		t.Fatalf("loss counter delta = %v, want 1", got)
@@ -351,6 +351,58 @@ func (c *captureLogger) LogChecked(ctx context.Context, entry *service.UsageEntr
 	return nil
 }
 
+// lostRowsBefore reads the lost-rows counter for a delta assertion. It first
+// waits out usage writes still in flight from earlier tests: without a worker
+// pool (every handler test) a write runs on the goroutine fallback of
+// submitUsageEntryFunc, and one that outlives its test fails after the test
+// closed its database — moving this very counter. Without the wait that
+// landed inside a delta now and then (about 1 full shuffled run in 8).
+func lostRowsBefore(t *testing.T) float64 {
+	t.Helper()
+	usageFallbackTasks.Wait()
+	return testutil.ToFloat64(usageRowsLostTotal)
+}
+
+// TestUsageFallbackTasksAreTracked: the goroutine fallback is counted, which
+// is what lets lostRowsBefore wait for it.
+func TestUsageFallbackTasksAreTracked(t *testing.T) {
+	oldWorkers, oldSpool := UsageWorkers, usageSpool
+	UsageWorkers, usageSpool = nil, nil
+	t.Cleanup(func() { UsageWorkers, usageSpool = oldWorkers, oldSpool })
+
+	started, release := make(chan struct{}), make(chan struct{})
+	submitUsageEntryFunc(&blockingLogger{started: started, release: release}, &service.UsageEntry{EventID: "in-flight"}, nil)
+	<-started // the write is in progress on the fallback goroutine
+
+	waited := make(chan struct{})
+	go func() {
+		usageFallbackTasks.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+		t.Fatal("Wait returned while a fallback write was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after the fallback write finished")
+	}
+}
+
+// blockingLogger signals when a write starts and holds it until released.
+type blockingLogger struct {
+	started, release chan struct{}
+}
+
+func (b *blockingLogger) LogChecked(ctx context.Context, entry *service.UsageEntry) error {
+	close(b.started)
+	<-b.release
+	return nil
+}
+
 // Acceptance round 2 — WAL throughput: sustained submissions far above the
 // old cleanup limit (200/30s = 6.7 rows/s) must PLATEAU, not accumulate:
 // ack-driven compaction strips committed lines continuously.
@@ -477,7 +529,7 @@ func (o *okLogger) LogChecked(ctx context.Context, e *service.UsageEntry) error 
 // Per-event walHeld semantics: a WAL-backed event failing its DB write is
 // NOT a loss; a non-WAL-backed one IS (counter moves).
 func TestUsageWAL_PerEventWalHeld(t *testing.T) {
-	before := testutil.ToFloat64(usageRowsLostTotal)
+	before := lostRowsBefore(t)
 	runUsageTask(&failingLogger{}, &service.UsageEntry{EventID: "held"}, true)
 	if got := testutil.ToFloat64(usageRowsLostTotal) - before; got != 0 {
 		t.Fatalf("WAL-backed failure must not count as lost: %v", got)
@@ -586,7 +638,7 @@ func TestUsageWAL_DoubleFailure_EmergencyHoldsInFlightRow(t *testing.T) {
 		t.Fatal("main WAL unexpectedly accepted past its cap — test setup broken")
 	}
 
-	lostBefore := testutil.ToFloat64(usageRowsLostTotal)
+	lostBefore := lostRowsBefore(t)
 	heldBefore := testutil.ToFloat64(usageEmergencyHeldTotal)
 	submitUsageEntryFunc(&failingLogger{}, &service.UsageEntry{EventID: "inflight-gap-row", RouteType: "openai"}, nil)
 
@@ -650,7 +702,7 @@ func TestUsageWAL_EmergencyHighWater_BlocksBeforeLossAndRecovers(t *testing.T) {
 		t.Fatal("1-byte main WAL must refuse every write")
 	}
 
-	lostBefore := testutil.ToFloat64(usageRowsLostTotal)
+	lostBefore := lostRowsBefore(t)
 	heldBefore := testutil.ToFloat64(usageEmergencyHeldTotal)
 	// First double-failure row: emergency holds it; a ~2.6KB row against a
 	// 4096B cap with reserve 2048 crosses the high-water (2048B) on write.
@@ -708,7 +760,7 @@ func TestUsageWAL_TripleFailure_RealLossStillCounted(t *testing.T) {
 		}
 	}
 
-	lostBefore := testutil.ToFloat64(usageRowsLostTotal)
+	lostBefore := lostRowsBefore(t)
 	heldBefore := testutil.ToFloat64(usageEmergencyHeldTotal)
 	submitUsageEntryFunc(&failingLogger{}, &service.UsageEntry{EventID: "true-loss-row", RouteType: "openai"}, nil)
 	if got := testutil.ToFloat64(usageRowsLostTotal) - lostBefore; got != 1 {

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
@@ -38,7 +38,7 @@ func TestGuardrailCopyAndSecurityProfiles_WriteAuditLogs(t *testing.T) {
 	require.NoError(t, db.Exec("INSERT INTO role_permissions VALUES(1,'key:update')").Error)
 
 	auditCtx, auditCancel := context.WithCancel(context.Background())
-	auditSvc := service.NewAuditService(repository.NewAuditLogRepo(db, dialect.NewSQLiteDialect(dialect.DBConfig{})), auditCtx)
+	auditSvc := service.NewAuditService(repository.NewAuditLogRepo(db, dialecttest.SQLite()), auditCtx)
 	h := NewGuardrailHandler(db, env.svcA, auditSvc)
 	// Seed a keyword rule to copy and an API key to bind.
 	rule := guardrail.GuardrailRule{

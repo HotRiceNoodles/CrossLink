@@ -223,6 +223,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			req.Extensions = env
 		}
 	} else if ext, aerr := admission.Admit("anthropic", bodyBytes, c.GetHeader("anthropic-beta")); aerr != nil {
+		middleware.NoteRefused(c, "anthropic", aerr)
 		logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "request", aerr.Error())
 		c.JSON(http.StatusBadRequest, gin.H{
 			"type":  "error",
@@ -231,6 +232,9 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		return
 	} else if ext != nil {
 		req.Extensions = ext
+		// Publish it where the middleware would have, so the error path can
+		// tell which unmodeled fields this request carried.
+		c.Set(middleware.AdmissionEnvelopeKey, ext)
 	}
 
 	start := time.Now()
@@ -283,24 +287,14 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		} else {
 			expanded = gated
 		}
-		// Phase-1 effort eligibility (checklist §6.1): filter BEFORE the
-		// reservation so an incompatible-but-expensive candidate cannot
-		// inflate the ceiling into a spurious 429. GatewayService applies the
-		// same filter to the same expanded chain before the engine (identical
-		// inputs via the cache-backed resolver), so reserve set == execution
-		// set. Empty filtered chain = the stable gateway 400.
-		if service.RequestCarriesEffort(req.Extensions) {
-			filtered, _ := service.FilterEffortEligibleRoutes(expanded, req.Extensions)
-			if len(filtered) == 0 {
-				logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "resolve", service.ErrNoEffortCompatibleRoute.Error())
-				c.JSON(http.StatusBadRequest, gin.H{
-					"type":  "error",
-					"error": gin.H{"type": "invalid_request_error", "message": service.ErrNoEffortCompatibleRoute.Error()},
-				})
-				return
-			}
-			expanded = filtered
-		}
+		// output_config eligibility (checklist §6.1): the routes that can
+		// carry the field come first, BEFORE the reservation, so a candidate
+		// that cannot does not inflate the ceiling into a spurious 429.
+		// GatewayService applies the same filter to the same expanded chain
+		// before the engine (identical inputs via the cache-backed resolver),
+		// so reserve set == execution set. A chain with no such route is left
+		// as configured — the request still goes out.
+		expanded, _ = service.FilterEffortEligibleRoutes(expanded, req.Extensions)
 		if !reserveBudgetPlanAware(c, h.budgetSvc, estimateAnthropicInputTokens(&req), req.MaxTokens, expanded) {
 			return
 		}
@@ -388,16 +382,6 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 
 	result, err := h.svc.Chat(c.Request.Context(), &req, sessionID, orgID)
 	if err != nil {
-		if errors.Is(err, service.ErrNoEffortCompatibleRoute) {
-			// Race path: the chain changed between the handler pre-check and
-			// the gateway's own resolve — same stable 400 (checklist §6.1).
-			logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "resolve", service.ErrNoEffortCompatibleRoute.Error())
-			c.JSON(http.StatusBadRequest, gin.H{
-				"type":  "error",
-				"error": gin.H{"type": "invalid_request_error", "message": service.ErrNoEffortCompatibleRoute.Error()},
-			})
-			return
-		}
 		if errors.Is(err, service.ErrModalityMismatch) {
 			// P3 race path: mapping reclassified between the handler pre-check
 			// and the gateway's resolve — same stable 400.
@@ -1038,19 +1022,6 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	}
 
 	if err != nil {
-		if errors.Is(err, service.ErrNoEffortCompatibleRoute) {
-			// Race path (stream): SSE headers may already be committed, so the
-			// stable rejection rides the error event (same body/shape as the
-			// pre-check 400) instead of a status change.
-			logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "resolve", service.ErrNoEffortCompatibleRoute.Error())
-			errData, _ := json.Marshal(map[string]any{
-				"type":  "error",
-				"error": map[string]string{"type": "invalid_request_error", "message": service.ErrNoEffortCompatibleRoute.Error()},
-			})
-			fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errData)
-			flusher.Flush()
-			return
-		}
 		if errors.Is(err, service.ErrModalityMismatch) {
 			// P3 race path (stream): same SSE error-event treatment as effort.
 			logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "resolve", service.ErrModalityMismatch.Error())
@@ -1060,6 +1031,17 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 			})
 			fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errData)
 			flusher.Flush()
+			return
+		}
+		// An upstream rejection of the request before any SSE byte went out is
+		// answered as a real 4xx response: agent clients (Claude Code) recover
+		// from capability rejections on the status, and a 200 carrying an
+		// error event would surface as a hard failure instead.
+		if _, rejected := upstreamClientRejection(err); rejected && !c.Writer.Written() {
+			slog.Error("stream error", "error", err, "model", req.Model)
+			h.logFailure(c, req.Model, gatewayErrorStatus(err), start, err, sessionID)
+			passThroughShouldRetry(c, err)
+			writeUpstreamFailure(c, err)
 			return
 		}
 		slog.Error("stream error", "error", err, "model", req.Model)
@@ -1226,6 +1208,10 @@ func gatewayErrorStatus(err error) int {
 			status = http.StatusBadGateway
 		case http.StatusBadRequest:
 			status = http.StatusBadRequest
+		case http.StatusUnprocessableEntity:
+			// An upstream 422 is the upstream rejecting the request, not a
+			// gateway failure: agent clients handle it like a 400.
+			status = http.StatusUnprocessableEntity
 		}
 	}
 	// A refused pay-as-you-go overflow is the gateway's verdict, not an
@@ -1241,7 +1227,9 @@ func gatewayErrorStatus(err error) int {
 // anthropicErrorType is the error object's type of a gateway failure: the
 // Anthropic vocabulary for upstream conditions, the gate's own type for a
 // refused overflow (so the client can tell the pool running dry from an
-// upstream refusal).
+// upstream refusal). An upstream client rejection carries the upstream's own
+// type (the Anthropic convention is invalid_request_error; it used to be
+// reported as api_error on every 400).
 func anthropicErrorType(err error) string {
 	var overflow *service.OverflowBlockedError
 	if errors.As(err, &overflow) {
@@ -1253,7 +1241,23 @@ func anthropicErrorType(err error) string {
 	case errors.Is(err, router.ErrNoActiveProvider):
 		return "overloaded_error"
 	}
+	if pe, ok := upstreamClientRejection(err); ok {
+		return upstreamErrorType(pe, isContextLengthRejection(pe))
+	}
 	return "api_error"
+}
+
+// requestEnvelope returns the request's admission envelope from the gin
+// context (nil when the admission middleware did not run or carried nothing).
+func requestEnvelope(c *gin.Context) *domain.ProtocolExtensions {
+	if c == nil {
+		return nil
+	}
+	if v, ok := c.Get(middleware.AdmissionEnvelopeKey); ok {
+		ext, _ := v.(*domain.ProtocolExtensions)
+		return ext
+	}
+	return nil
 }
 
 func (h *AnthropicHandler) writeError(c *gin.Context, err error, model string) {
@@ -1264,11 +1268,36 @@ func (h *AnthropicHandler) writeError(c *gin.Context, err error, model string) {
 	if providerRateLimited(err) {
 		providerRetryAfterHeader(c, err)
 	}
+	passThroughShouldRetry(c, err)
 	// Gateway-side temporary rejections carry a backoff hint too.
 	resolveRetryAfterHeader(c, err)
-	c.JSON(gatewayErrorStatus(err), gin.H{
+	writeUpstreamFailure(c, err)
+}
+
+// writeUpstreamFailure writes the Anthropic error envelope for err. An upstream
+// client rejection passes through with the upstream's own wording (normalized
+// into the form agent clients recover on — see upstream_rejection.go); every
+// other failure keeps the gateway's message.
+func writeUpstreamFailure(c *gin.Context, err error) {
+	status, msg, errType := gatewayErrorStatus(err), resolveErrorMessage(err), anthropicErrorType(err)
+	if pe, ok := upstreamClientRejection(err); ok {
+		var tooLong bool
+		msg, tooLong = normalizeUpstreamRejection(pe, resolveErrorMessage(err), requestEnvelope(c))
+		errType = upstreamErrorType(pe, tooLong)
+	}
+	noteUpstreamRejection(c, err)
+	writeAnthropicError(c, status, errType, msg)
+}
+
+// writeAnthropicError writes the Anthropic error envelope with an explicit
+// status. It also serves the stream path before any SSE byte was written, so
+// an upstream rejection of a streaming request is a real 4xx response rather
+// than a 200 carrying an error event — agent clients recover on the status.
+func writeAnthropicError(c *gin.Context, status int, errType, msg string) {
+	c.Header("Content-Type", "application/json")
+	c.JSON(status, gin.H{
 		"type":  "error",
-		"error": gin.H{"type": anthropicErrorType(err), "message": resolveErrorMessage(err)},
+		"error": gin.H{"type": errType, "message": msg},
 	})
 }
 

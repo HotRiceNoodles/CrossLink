@@ -27,7 +27,7 @@ func (r *ProviderAccountRepo) scoped() *gorm.DB {
 
 // normalizeJSONColumns gives the two NOT NULL JSON columns an empty object
 // when a writer left them unset. SQLite and Postgres have a column default,
-// MySQL has none, and GORM sends the zero value explicitly either way.
+// but GORM sends the zero value explicitly either way.
 func normalizeJSONColumns(a *model.ProviderAccount) {
 	if len(a.QuotaConfig) == 0 {
 		a.QuotaConfig = datatypes.JSON(`{}`)

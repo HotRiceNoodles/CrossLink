@@ -322,7 +322,7 @@ func (h *SystemHandler) GetInstallSummary(c *gin.Context) {
 	items := make([]installSummaryItem, 0, len(report.Checks))
 	for _, ck := range report.Checks {
 		// The database connection is topology, not an install-time decision.
-		if ck.Param == "CL_DATABASE_HOST" || ck.Param == "CL_DATABASE_SQLITE_PATH" || ck.Param == "CL_DATABASE_DRIVER" || ck.Param == "" {
+		if ck.Param == "CL_DATABASE_HOST" || ck.Param == "CL_DATABASE_DRIVER" || ck.Param == "" {
 			continue
 		}
 		it := installSummaryItem{

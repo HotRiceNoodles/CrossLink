@@ -108,7 +108,10 @@ func (p *AzureOpenAIProvider) Chat(ctx context.Context, req *domain.OpenAIReques
 		return nil, fmt.Errorf("azure_openai: api_key is required")
 	}
 
-	body, _ := json.Marshal(req)
+	// Shared envelope-aware serialization: an openai-inbound request's raw
+	// carry (unmodeled fields) reaches the Azure wire like any other
+	// openai-protocol upstream.
+	body := marshalChatBodyWithExtensions(ctx, p.name, req)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.buildURL(), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -145,7 +148,7 @@ func (p *AzureOpenAIProvider) StreamChat(ctx context.Context, req *domain.OpenAI
 
 	reqCopy := *req
 	reqCopy.Stream = true
-	body, _ := json.Marshal(reqCopy)
+	body := marshalChatBodyWithExtensions(ctx, p.name, &reqCopy)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.buildURL(), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)

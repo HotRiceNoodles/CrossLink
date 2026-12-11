@@ -148,6 +148,23 @@ func translateMessage(msg domain.AnthropicMessage) []domain.OpenAIMessage {
 			out[i].UnknownBlocks = unknown
 			break
 		}
+	} else if msg.Role == "user" {
+		// A user turn carries block types of its own that the OpenAI shape has
+		// no room for: server tool results (web_search_tool_result,
+		// mcp_tool_result), search_result citations, container uploads. They
+		// ride the FIRST message this turn translates to and the reverse
+		// translation re-emits them ahead of its rebuilt blocks — the
+		// position Anthropic asks for (a server tool result opens the turn
+		// that answers its server_tool_use). Documents have their own carry.
+		var unknown []domain.ContentBlock
+		for _, b := range blocks {
+			if len(b.Raw) > 0 && b.Type != "document" {
+				unknown = append(unknown, b)
+			}
+		}
+		if len(unknown) > 0 {
+			out[0].UnknownBlocks = unknown
+		}
 	}
 	return out
 }

@@ -229,17 +229,6 @@ func preflightConnectivity(cfg *Config) []PreflightCheck {
 		}
 		return []PreflightCheck{ck("CL_DATABASE_HOST", "Database", PreflightOK,
 			fmt.Sprintf("kingbase %s:%d/%s", cfg.Database.Host, cfg.Database.Port, cfg.Database.DBName))}
-	case "mysql", "oceanbase":
-		if cfg.Database.Host == "" || cfg.Database.DBName == "" {
-			return []PreflightCheck{ck("CL_DATABASE_HOST", "Database", PreflightError, "database host/dbname not configured")}
-		}
-		return []PreflightCheck{ck("CL_DATABASE_HOST", "Database", PreflightOK,
-			fmt.Sprintf("%s %s:%d/%s", cfg.Database.Driver, cfg.Database.Host, cfg.Database.Port, cfg.Database.DBName))}
-	case "sqlite":
-		if cfg.Database.SQLitePath == "" {
-			return []PreflightCheck{ck("CL_DATABASE_SQLITE_PATH", "Database", PreflightError, "sqlite_path not configured")}
-		}
-		return []PreflightCheck{ck("CL_DATABASE_SQLITE_PATH", "Database", PreflightOK, "sqlite "+cfg.Database.SQLitePath)}
 	default:
 		return []PreflightCheck{ck("CL_DATABASE_DRIVER", "Database", PreflightError,
 			fmt.Sprintf("unsupported driver %q", cfg.Database.Driver))}
@@ -251,7 +240,7 @@ func preflightConnectivity(cfg *Config) []PreflightCheck {
 // reaches, or a database authenticating by other means, starts and runs — but
 // no install manifest produced by `crosslink init` leaves one empty, so it is
 // said out loud instead of passing in silence. The value itself is never
-// reported. SQLite has no password and gets no line.
+// reported.
 func preflightCredentials(cfg *Config) []PreflightCheck {
 	ck := func(param, label, msg, fix string, ok bool) PreflightCheck {
 		sev := PreflightWarn
@@ -261,14 +250,12 @@ func preflightCredentials(cfg *Config) []PreflightCheck {
 		return PreflightCheck{Param: param, Label: label, Severity: sev, Message: msg, Fix: fix, InstallOK: ok}
 	}
 	var checks []PreflightCheck
-	if cfg.Database.Driver != "sqlite" {
-		if strings.TrimSpace(cfg.Database.Password) == "" {
-			checks = append(checks, ck("CL_DATABASE_PASSWORD", "Database password",
-				"not set — the server will connect without a password",
-				"set it in the install manifest (.env) unless the database authenticates by other means", false))
-		} else {
-			checks = append(checks, ck("CL_DATABASE_PASSWORD", "Database password", "set", "", true))
-		}
+	if strings.TrimSpace(cfg.Database.Password) == "" {
+		checks = append(checks, ck("CL_DATABASE_PASSWORD", "Database password",
+			"not set — the server will connect without a password",
+			"set it in the install manifest (.env) unless the database authenticates by other means", false))
+	} else {
+		checks = append(checks, ck("CL_DATABASE_PASSWORD", "Database password", "set", "", true))
 	}
 	if strings.TrimSpace(cfg.Redis.Password) == "" {
 		checks = append(checks, ck("CL_REDIS_PASSWORD", "Redis password",

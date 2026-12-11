@@ -462,6 +462,16 @@ func TestUsageP2_PaginationExcludeTestRoutingDatesSessionsAndReconJSON(t *testin
 		InputTokens: 50, OutputTokens: 10, Cost: 0.5, BillableCost: 1.0,
 		StatusCode: 200, Currency: "CNY", CreatedAt: now.AddDate(0, 0, -5),
 	}).Error)
+	// The playground logs image and audio requests under their own route types:
+	// exclude_test must drop them too, not only the plain "playground" chat rows.
+	for i, rt := range []string{"playground_image", "playground_audio"} {
+		require.NoError(t, db.Create(&model.UsageLog{
+			ProviderID: &pid, TeamID: &team2, APIKeyID: &key2, SessionID: "sess-c",
+			RouteType: rt, ModelRequested: "m-13", ModelUsed: "m-13",
+			InputTokens: 70, OutputTokens: 30, Cost: 0.2, BillableCost: 0.4,
+			StatusCode: 200, Currency: "CNY", CreatedAt: now.Add(time.Duration(i) * time.Hour),
+		}).Error)
+	}
 	require.NoError(t, db.Create(&model.UsageLog{
 		ProviderID: &pid, TeamID: &team1, APIKeyID: &key1, SessionID: "",
 		RouteType: "openai", ModelRequested: "m-01", ModelUsed: "m-01",
@@ -504,9 +514,18 @@ func TestUsageP2_PaginationExcludeTestRoutingDatesSessionsAndReconJSON(t *testin
 		} `json:"pagination"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &tResp))
-	assert.Equal(t, int64(1), tResp.Pagination.Total)
+	assert.Equal(t, int64(1), tResp.Pagination.Total, "exclude_test drops every playground variant of team2")
 	require.Len(t, tResp.Data, 1)
 	assert.Equal(t, int(team1), tResp.Data[0].TeamID)
+	/* Without the switch the playground rows stay in: the filter is the only thing removing team2 */
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/usage/team-stats?days=30", nil)
+	c.Set("role_name", "admin")
+	h.TeamStats(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &tResp))
+	assert.Equal(t, int64(2), tResp.Pagination.Total)
 
 	// 3. /routing/stats supports start_date/end_date + team_id/api_key_id + exclude_test
 	rh := NewRoutingHandler(db, repository.NewProviderModelRepo(db))
@@ -541,7 +560,7 @@ func TestUsageP2_PaginationExcludeTestRoutingDatesSessionsAndReconJSON(t *testin
 		} `json:"pagination"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &sResp))
-	assert.Equal(t, int64(2), sResp.Pagination.Total)
+	assert.Equal(t, int64(3), sResp.Pagination.Total, "sess-a, sess-b and the image/audio playground session sess-c")
 	assert.Equal(t, int64(1), sResp.WithoutSessionCount)
 	require.Len(t, sResp.Data, 1)
 	assert.Equal(t, "sess-a", sResp.Data[0].SessionID)

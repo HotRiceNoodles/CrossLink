@@ -18,20 +18,18 @@ usage:                      # Async usage-logging pool (tasks carry billing data
 
 
 database:
-  driver: postgres          # postgres | kingbasees | mysql | oceanbase | sqlite
-  # --- PostgreSQL / KingbaseES / MySQL / OceanBase ---
+  driver: postgres          # postgres | kingbasees (the only supported databases,
+                            # see docs/adr/005-postgresql-only-database.md)
   host: localhost
-  port: 5432                # PG 5432 | KingbaseES 54321 | MySQL 3306 | OceanBase 2883
+  port: 5432                # PG 5432 | KingbaseES 54321
   user: postgres
   password: postgres
   dbname: crosslink
-  sslmode: disable          # PostgreSQL / KingbaseES only
+  sslmode: disable
   timezone: ""              # IANA zone for statistics day boundaries & SQL date
                             # bucketing (env: CL_DATABASE_TIMEZONE), e.g. Asia/Shanghai.
                             # Empty = server process local time. Must match your users'
                             # timezone or early-morning requests bucket into the prior day.
-  # --- SQLite ---
-  # sqlite_path: ./data/crosslink.db
 
 redis:
   host: localhost
@@ -313,11 +311,8 @@ mcp:
 # API 都无法再修改;更换币种必须重新部署。
 # billing:
 #   currency: CNY
-<<<<<<< HEAD
-=======
 
 # API 文档端点(无鉴权):/openapi.json(社区与商业构建)及 Swagger 界面(商业构建,企业版)。
 # 默认开启以兼容已有部署;离线交付包一律关闭——不要向没人要求文档的安装实例公开接口契约。
 # apidocs:
 #   enabled: true
->>>>>>> 999077b1a941f6a1cbcd7552b61dd4907fb7c2dc

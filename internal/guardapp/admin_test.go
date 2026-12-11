@@ -137,7 +137,7 @@ func jsonStr(t *testing.T, body []byte, field string) string {
 	return s
 }
 
-// createTestUser 建指定列用户（sqlite 约束同 bootstrap：不整行 Create）。
+// createTestUser 建指定列用户（约束同 bootstrap：不整行 Create）。
 // status=0 必须走 map 创建——Status 列带 default:1 标签，gorm 结构体创建
 // 会略过零值列让 DB 默认值生效，Select 也压不住。
 func createTestUser(t *testing.T, db *gorm.DB, username, roleName string, status int16) {
@@ -268,9 +268,14 @@ func TestAdminLoginFailures(t *testing.T) {
 // org 上下文缺失（requireOrg），证明两道闸各司其职。
 func TestAdminRBAC(t *testing.T) {
 	r, a, db := newTestAdminAPI(t)
-	// 给 member 角色授 guard:event_view（在缓存装载前写入——缓存反映装载时点）
+	// 给 member 角色授 guard:event_view（在缓存装载前写入——缓存反映装载时点）。
+	// member 在 postgres 链上自带 guardrail:list/guardrail:test（000021）；本用例
+	// 验证的是"没有动作位 → 403"，先收回链给的 guard 类动作位。
 	memberRoleID, err := roleIDByName(db, model.RoleMember)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Where("role_id = ? AND action LIKE 'guard%'", memberRoleID).Delete(&model.RolePermission{}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Create(&model.RolePermission{RoleID: memberRoleID, Action: "guard:event_view"}).Error; err != nil {

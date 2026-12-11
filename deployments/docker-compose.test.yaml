@@ -1,0 +1,28 @@
+# Test PostgreSQL for golang-migrate + dialect + integration tests.
+#
+# Serves the PG_TEST_* variables that internal/dialect/pgscratch reads (see
+# pgscratch.go). Scratch databases are created and dropped per test over the
+# server's "postgres" maintenance database, so nothing else is touched.
+#
+#   docker compose -f deployments/docker-compose.test.yaml up -d
+#   PG_TEST_PORT=55432 go test ./internal/dialect/ -count=1
+#   PG_TEST_PORT=55432 go test ./internal/admin/ -run Onboarding -count=1
+
+services:
+  pg-test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: crosslink
+      POSTGRES_PASSWORD: crosslink_test
+      # pgscratch connects over "postgres" (the maintenance database) to
+      # create and drop per-test scratch databases.
+      POSTGRES_DB: postgres
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["pg_isready", "-U", "crosslink", "-d", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    tmpfs:
+      - /var/lib/postgresql/data

@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -23,21 +22,11 @@ func TestDayBucketExpr_Postgres(t *testing.T) {
 	}
 }
 
-func TestDayBucketExpr_MySQLUsesNumericOffset(t *testing.T) {
-	defer SetStatsTimezone("")
-	SetStatsTimezone("Asia/Shanghai")
-	got := dayBucketExpr("mysql", "created_at")
-	// CONVERT_TZ with named zones needs tz tables; must be a numeric offset.
-	if !strings.HasPrefix(got, "DATE(CONVERT_TZ(created_at, '+00:00', '+") {
-		t.Fatalf("mysql bucket expr = %q, want numeric-offset CONVERT_TZ", got)
-	}
-}
-
-func TestDayBucketExpr_SQLiteUnchanged(t *testing.T) {
+func TestDayBucketExpr_OtherDialectIsPlainDate(t *testing.T) {
 	defer SetStatsTimezone("")
 	SetStatsTimezone("Asia/Shanghai")
 	if got := dayBucketExpr("sqlite", "created_at"); got != "DATE(created_at)" {
-		t.Fatalf("sqlite bucket expr = %q, want plain DATE()", got)
+		t.Fatalf("non-postgres bucket expr = %q, want plain DATE()", got)
 	}
 }
 

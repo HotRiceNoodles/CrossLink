@@ -38,7 +38,7 @@ admin:
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0o644))
 
 	// With SetEnvKeyReplacer set, nested underscore env vars override file values.
-	// (driver/sqlite_path/auth_key/encryption_key env coverage is proven by the
+	// (driver/auth_key/encryption_key env coverage is proven by the
 	// docker-scenario test below — kept separate to avoid Viper's inconsistent
 	// file-vs-env precedence for some keys muddying this assertion.)
 	t.Setenv("CL_SERVER_PORT", "18080")
@@ -53,23 +53,22 @@ admin:
 // Docker scenario: NO config.yaml in the search path (the image only ships
 // config.example.yaml, which Viper does not load). Every value must come from
 // defaults + env. Before the fix, keys without an explicit default (gateway.auth_key,
-// secret_manager.encryption_key, database.sqlite_path) silently ignored their
-// CL_* env var even with SetEnvKeyReplacer, because AutomaticEnv + Unmarshal
-// only resolves env for keys Viper already knows.
+// secret_manager.encryption_key) silently ignored their CL_* env var even with
+// SetEnvKeyReplacer, because AutomaticEnv + Unmarshal only resolves env for keys
+// Viper already knows.
 func TestLoad_EnvOverrideDockerScenario(t *testing.T) {
 	// Empty temp dir — no config.yaml present, like a docker container.
 	dir := t.TempDir()
 
-	t.Setenv("CL_DATABASE_DRIVER", "sqlite")
-	t.Setenv("CL_DATABASE_SQLITE_PATH", "/data/cl.db")
+	t.Setenv("CL_DATABASE_DBNAME", "cl_docker")
 	t.Setenv("CL_GATEWAY_AUTH_KEY", "docker-gateway-key")
 	t.Setenv("CL_ENCRYPTION_KEY", "docker-encryption-key")
 	t.Setenv("CL_ADMIN_JWT_SECRET", "this-must-be-at-least-thirty-two-characters-long")
 
 	cfg, err := Load(dir)
 	require.NoError(t, err)
-	assert.Equal(t, "sqlite", cfg.Database.Driver)
-	assert.Equal(t, "/data/cl.db", cfg.Database.SQLitePath, "CL_DATABASE_SQLITE_PATH must apply without a config file")
+	assert.Equal(t, "postgres", cfg.Database.Driver, "without CL_DATABASE_DRIVER the default is postgres")
+	assert.Equal(t, "cl_docker", cfg.Database.DBName, "CL_DATABASE_DBNAME must apply without a config file")
 	assert.Equal(t, "docker-gateway-key", cfg.Gateway.AuthKey, "CL_GATEWAY_AUTH_KEY must apply without a config file")
 	assert.Equal(t, "docker-encryption-key", cfg.SecretManager.EncryptionKey, "CL_ENCRYPTION_KEY must apply without a config file")
 }

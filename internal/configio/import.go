@@ -211,7 +211,7 @@ func ApplyBundle(db *gorm.DB, encStore *secret.EncryptedDBStore, bundle *ExportB
 }
 
 // isConstraintErr reports whether err is a unique/constraint violation, which we
-// treat as a skip (conflict) rather than abort. Covers Postgres, SQLite, MySQL.
+// treat as a skip (conflict) rather than abort. Covers PostgreSQL and SQLite.
 // SQLSTATE 23505 (unique_violation) is matched first because it is locale-
 // independent — Postgres appends it regardless of message language (catches
 // the zh_CN "重复键违反唯一约束" form).
@@ -220,7 +220,7 @@ func isConstraintErr(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return contains(msg, "23505", "duplicate key", "Duplicate entry", "UNIQUE constraint", "uniqueIndex", "constraint failed", "重复键")
+	return contains(msg, "23505", "duplicate key", "UNIQUE constraint", "uniqueIndex", "constraint failed", "重复键")
 }
 
 // isConnectionErr reports whether err indicates a lost DB connection (abort).

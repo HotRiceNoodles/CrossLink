@@ -5,7 +5,7 @@ import (
 )
 
 // 行为基线与自适应防护 M1 表模型（docs/plans/2026-11-19-behavior-baseline-defense.md，冻结 v4.0）。
-// 四表由 migrations/{mysql,postgres,sqlite} 的 behavior_baseline 迁移建立；GORM 侧只做查询/写入映射，
+// 四表由 migrations/postgres 的 behavior_baseline 迁移建立；GORM 侧只做查询/写入映射，
 // 不参与 AutoMigrate。
 
 // BehaviorRollup 是基线聚合的事实表（D8）：每实体×指标×时间桶一行，幂等 upsert

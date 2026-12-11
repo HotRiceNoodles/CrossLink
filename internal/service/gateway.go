@@ -107,17 +107,13 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		return nil, fmt.Errorf("translate request: %w", err)
 	}
 
-	// Phase-1 effort eligibility (checklist §6.1): filter BEFORE the engine —
-	// MaxRetries truncation happens ahead of any closure, and the handler
-	// reserves against the same filtered set. Skips prepend to the attempts
-	// timeline; an empty filtered chain is the stable 400 sentinel.
-	var effortSkips []FallbackAttempt
-	if RequestCarriesEffort(openaiReq.Extensions) {
-		routes, effortSkips = FilterEffortEligibleRoutes(routes, openaiReq.Extensions)
-		if len(routes) == 0 {
-			return nil, &RouteError{Inner: ErrNoEffortCompatibleRoute, Model: req.Model, Attempts: effortSkips}
-		}
-	}
+	// output_config eligibility (checklist §6.1): routes that can carry the
+	// field come first, BEFORE the engine — MaxRetries truncation happens
+	// ahead of any closure, and the handler reserves against the same
+	// filtered set. Skips prepend to the attempts timeline. A chain with no
+	// such route is left as configured: the request still goes out, and the
+	// upstream decides.
+	routes, effortSkips := FilterEffortEligibleRoutes(routes, openaiReq.Extensions)
 
 	config := ResolveFallbackConfig(routes)
 	engine := NewFallbackEngine(s.health, config)
@@ -288,14 +284,8 @@ func (s *GatewayService) StreamChatWithConnect(ctx context.Context, req *domain.
 	openaiReq.Stream = true
 	openaiReq.StreamOptions = &domain.StreamOptions{IncludeUsage: true}
 
-	// Phase-1 effort eligibility — same placement rule as Chat (checklist §6.1).
-	var effortSkips []FallbackAttempt
-	if RequestCarriesEffort(openaiReq.Extensions) {
-		routes, effortSkips = FilterEffortEligibleRoutes(routes, openaiReq.Extensions)
-		if len(routes) == 0 {
-			return nil, &RouteError{Inner: ErrNoEffortCompatibleRoute, Model: req.Model, Attempts: effortSkips}
-		}
-	}
+	// output_config eligibility — same placement rule as Chat (checklist §6.1).
+	routes, effortSkips := FilterEffortEligibleRoutes(routes, openaiReq.Extensions)
 
 	config := ResolveFallbackConfig(routes)
 	engine := NewFallbackEngine(s.health, config)

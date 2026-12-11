@@ -22,7 +22,8 @@ func OpenAIToAnthropicRequest(req *domain.OpenAIRequest) (*domain.AnthropicReque
 			// Current OpenAI spec: developer is the system-role alias.
 			systemParts = append(systemParts, domain.ContentText(msg.Content))
 		case "user":
-			msgs = append(msgs, domain.AnthropicMessage{Role: "user", Content: reverseUserContent(msg.Content, msg.CacheMarker, msg.DocumentBlocks)})
+			msgs = append(msgs, domain.AnthropicMessage{Role: "user",
+				Content: reverseUserContent(msg.Content, msg.CacheMarker, msg.DocumentBlocks, carriedRawBlocks(msg.UnknownBlocks))})
 		case "assistant":
 			content, _ := json.Marshal(assistantToContentBlocks(msg))
 			msgs = append(msgs, domain.AnthropicMessage{Role: "assistant", Content: content})
@@ -166,6 +167,9 @@ func assistantToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 	return blocks
 }
 
+// toolResultToContentBlocks rebuilds one tool message as Anthropic blocks. A
+// carried server tool result (web_search_tool_result and the like) opens the
+// turn, ahead of the tool_result.
 func toolResultToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 	block := domain.ContentBlock{
 		Type:         "tool_result",
@@ -189,7 +193,7 @@ func toolResultToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 			block.Content = raw
 		}
 	}
-	return []domain.ContentBlock{block}
+	return append(append(make([]domain.ContentBlock, 0, len(msg.UnknownBlocks)+1), msg.UnknownBlocks...), block)
 }
 
 // withoutDerivedDocumentParts removes the content parts the forward pass built
@@ -222,22 +226,37 @@ func withoutDerivedDocumentParts(parts []any, documents []json.RawMessage) []any
 // single-block array (a bare string cannot carry cache_control) or is
 // injected into the last rebuilt part. Carried document blocks are re-emitted
 // verbatim after the rebuilt blocks.
-func reverseUserContent(content any, marker json.RawMessage, documents []json.RawMessage) json.RawMessage {
+func reverseUserContent(content any, marker json.RawMessage, documents, unknown []json.RawMessage) json.RawMessage {
 	parts, ok := content.([]any)
 	if !ok {
-		if len(marker) == 0 && len(documents) == 0 {
+		if len(marker) == 0 && len(documents) == 0 && len(unknown) == 0 {
 			raw, _ := json.Marshal(content)
 			return raw
 		}
 		text, _ := content.(string)
 		textBlock, _ := json.Marshal(domain.ContentBlock{Type: "text", Text: text, CacheControl: marker})
-		return marshalRawArray(append([]json.RawMessage{textBlock}, documents...))
+		return marshalRawArray(append(append(append([]json.RawMessage{}, unknown...), textBlock), documents...))
 	}
 	out := reverseContentParts(withoutDerivedDocumentParts(parts, documents))
 	if len(marker) > 0 && len(out) > 0 {
 		out[len(out)-1] = withCacheMarker(out[len(out)-1], marker)
 	}
-	return marshalRawArray(append(out, documents...))
+	// Carried blocks of a type the OpenAI shape has no room for (server tool
+	// results, search_result citations) open the turn; then the rebuilt
+	// parts, then the carried documents.
+	return marshalRawArray(append(append(append([]json.RawMessage{}, unknown...), out...), documents...))
+}
+
+// carriedRawBlocks renders carried content blocks as their raw JSON — an
+// unrecognized-typed block marshals back to the bytes it arrived with.
+func carriedRawBlocks(blocks []domain.ContentBlock) []json.RawMessage {
+	out := make([]json.RawMessage, 0, len(blocks))
+	for _, b := range blocks {
+		if raw, err := json.Marshal(b); err == nil {
+			out = append(out, raw)
+		}
+	}
+	return out
 }
 
 func marshalRawArray(items []json.RawMessage) json.RawMessage {

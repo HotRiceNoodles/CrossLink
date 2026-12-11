@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -20,7 +20,7 @@ func newToolMetricsDB(t *testing.T) (*PgMetricsStore, *gorm.DB) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.DataLensToolDailyMetric{}, &model.APIKey{}))
-	return NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{})), db
+	return NewPgMetricsStore(db, dialecttest.SQLite()), db
 }
 
 func seedToolRows(t *testing.T, db *gorm.DB) {

@@ -1,44 +1,26 @@
-//go:build integration
-
 package dialect
+
+// The PostgreSQL dialect's SQL shaping, executed against a real migrated
+// database: a helper that renders valid-but-wrong SQL only shows up here, not
+// in a string comparison.
 
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-// setupPGTestDB opens a PG connection, drops all tables, runs migrations.
-func setupPGTestDB(t *testing.T) (*gorm.DB, *PostgresDialect, func()) {
+// setupPGTestDB leaves a scratch database with the chain applied, and the
+// dialect whose SQL shaping is under test.
+func setupPGTestDB(t *testing.T) (*gorm.DB, *PostgresDialect) {
 	t.Helper()
-
-	projectRoot := filepath.Join("..", "..")
-	t.Chdir(projectRoot)
-
-	db, err := gorm.Open(postgres.Open(pgTestDSN()), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Skipf("PostgreSQL not available: %v", err)
-	}
-
-	dropAllTablesPG(t, db)
-
-	d := NewPostgresDialect(pgTestDBConfig())
-	gormDB, err := d.InitDB()
-	if err != nil {
-		t.Skipf("PostgreSQL not available: %v", err)
-	}
-	require.NoError(t, d.RunMigrations(t.Context()))
-
-	cleanup := func() { d.Shutdown(gormDB) }
-	return gormDB, d, cleanup
+	c := pgChainAt(t, chainTail(t))
+	return c.db, NewPostgresDialect(DBConfig{Driver: "postgres"})
 }
 
 // insertPGUsageLog inserts a usage_logs row with a known timestamp.
@@ -52,8 +34,7 @@ func insertPGUsageLog(t *testing.T, db *gorm.DB, ts time.Time, cost float64) {
 }
 
 func TestPostgres_SQLHelpers_DateTrunc(t *testing.T) {
-	db, dia, cleanup := setupPGTestDB(t)
-	defer cleanup()
+	db, dia := setupPGTestDB(t)
 
 	ts := time.Date(2026, 6, 15, 14, 30, 0, 0, time.UTC)
 	insertPGUsageLog(t, db, ts, 0.05)
@@ -79,8 +60,7 @@ func TestPostgres_SQLHelpers_DateTrunc(t *testing.T) {
 }
 
 func TestPostgres_SQLHelpers_DateFormat(t *testing.T) {
-	db, dia, cleanup := setupPGTestDB(t)
-	defer cleanup()
+	db, dia := setupPGTestDB(t)
 
 	ts := time.Date(2026, 6, 15, 14, 30, 0, 0, time.UTC)
 	insertPGUsageLog(t, db, ts, 0.05)
@@ -93,8 +73,7 @@ func TestPostgres_SQLHelpers_DateFormat(t *testing.T) {
 }
 
 func TestPostgres_SQLHelpers_ILike(t *testing.T) {
-	db, dia, cleanup := setupPGTestDB(t)
-	defer cleanup()
+	db, dia := setupPGTestDB(t)
 
 	require.NoError(t, db.Exec(
 		"INSERT INTO agent_fingerprints (name, source_type, source_field, pattern, risk_level, origin, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -120,8 +99,7 @@ func TestPostgres_SQLHelpers_ILike(t *testing.T) {
 }
 
 func TestPostgres_SQLHelpers_JSONMergePatch(t *testing.T) {
-	db, dia, cleanup := setupPGTestDB(t)
-	defer cleanup()
+	db, dia := setupPGTestDB(t)
 
 	require.NoError(t, db.Exec(
 		"INSERT INTO providers (name, display_name, adapter_type, base_url, api_key, extra_config, status) VALUES (?, ?, ?, ?, ?, ?::jsonb, ?)",
@@ -145,8 +123,7 @@ func TestPostgres_SQLHelpers_JSONMergePatch(t *testing.T) {
 }
 
 func TestPostgres_SQLHelpers_DateTrunc_GroupBy(t *testing.T) {
-	db, dia, cleanup := setupPGTestDB(t)
-	defer cleanup()
+	db, dia := setupPGTestDB(t)
 
 	baseTime := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 	insertCounts := []struct {

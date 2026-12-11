@@ -190,6 +190,7 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 			req.Extensions = env
 		}
 	} else if ext, aerr := admission.Admit("openai", body, ""); aerr != nil {
+		middleware.NoteRefused(c, "openai", aerr)
 		logRequestStageError(h.usageSvc, c, "openai", req.Model, http.StatusBadRequest, "invalid_request_error", "request", aerr.Error())
 		c.JSON(http.StatusBadRequest, gin.H{"error": map[string]string{"message": aerr.Error()}})
 		return
@@ -268,15 +269,12 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 		} else {
 			expanded = gated
 		}
-		if service.RequestCarriesEffort(req.Extensions) {
-			filtered, _ := service.FilterEffortEligibleRoutes(expanded, req.Extensions)
-			if len(filtered) == 0 {
-				logRequestStageError(h.usageSvc, c, "openai", req.Model, http.StatusBadRequest, "invalid_request_error", "resolve", service.ErrNoEffortCompatibleRoute.Error())
-				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": service.ErrNoEffortCompatibleRoute.Error()}})
-				return
-			}
-			expanded = filtered
-		}
+		// output_config eligibility: the routes that can carry the field come
+		// first, before the reservation (GatewayService re-applies the same
+		// filter on its own resolve — the same double-gate pattern as the
+		// modality gate above). A chain with no such route is left as
+		// configured — the request still goes out.
+		expanded, _ = service.FilterEffortEligibleRoutes(expanded, req.Extensions)
 		if !reserveBudgetPlanAware(c, h.budgetSvc, estimateOpenAIInputTokens(&req), maxOut, expanded) {
 			return
 		}
@@ -297,8 +295,21 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 // the parsed struct re-marshals deterministically, so equivalent bodies share
 // a fingerprint while any semantic difference (model, params, messages)
 // changes it (Phase-1 checklist §6.2 same-key-different-body conflict).
+// idemOpenAIBodyFingerprint identifies the request an idempotency entry was
+// written for: the parsed body plus the raw carry. Unmodeled top-level fields
+// ride the envelope and are forwarded to the upstream (open inbound list), but
+// Extensions is json:"-" — the struct alone cannot tell apart two requests
+// that differ only in those fields, and a retry that changed one must read as
+// a conflict, not a replay. Map keys are marshaled in order and RawMessage
+// compacted, so the same fields in another order or spacing fingerprint the
+// same. A request that carries nothing unmodeled keeps its historical
+// fingerprint.
 func idemOpenAIBodyFingerprint(req *domain.OpenAIRequest) string {
 	b, _ := json.Marshal(req)
+	if ext := req.Extensions; ext != nil && len(ext.RawParams) > 0 {
+		raw, _ := json.Marshal(ext.RawParams)
+		b = append(b, raw...)
+	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -470,6 +481,8 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		statusCode := mapProviderErrorStatus(result.FinalError)
 		h.logFailure(c, req.Model, statusCode, start, routes, result, totalRetries, sessionID)
 		providerRetryAfterHeader(c, result.FinalError)
+		passThroughShouldRetry(c, result.FinalError)
+		noteUpstreamRejection(c, result.FinalError)
 		c.JSON(statusCode, openAIErrorBody(result.FinalError))
 		return
 	}
@@ -856,6 +869,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		statusCode := mapProviderErrorStatus(result.FinalError)
 		h.logFailure(c, req.Model, statusCode, start, routes, result, totalRetries, sessionID)
 		providerRetryAfterHeader(c, result.FinalError)
+		passThroughShouldRetry(c, result.FinalError)
+		noteUpstreamRejection(c, result.FinalError)
 		c.JSON(statusCode, openAIErrorBody(result.FinalError))
 		return
 	}

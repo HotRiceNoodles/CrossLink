@@ -40,28 +40,10 @@ func TestBuildToolDailySQL(t *testing.T) {
 	} {
 		assert.Contains(t, sql, want)
 	}
-	// No PG-only constructs: the SQL must run on mysql/sqlite as-is.
+	// No PostgreSQL-only constructs: the in-memory SQLite unit tests execute
+	// this SQL as-is.
 	assert.NotContains(t, sql, "ON CONFLICT")
 	assert.NotContains(t, sql, "$1")
 	assert.Equal(t, 2, strings.Count(sql, "created_at >= ? AND"))
 	assert.Equal(t, 2, strings.Count(sql, "created_at < ? AND"))
-}
-
-// TestBuildToolDailySQL_MySQLShape: the MySQL family needs CONCAT() (|| is
-// logical OR there).
-func TestBuildToolDailySQL_MySQLShape(t *testing.T) {
-	for _, name := range []string{"mysql", "oceanbase"} {
-		var d dialect.Dialect
-		switch name {
-		case "mysql":
-			d = dialect.NewMySQLDialect(dialect.DBConfig{})
-		case "oceanbase":
-			d = dialect.NewOceanBaseDialect(dialect.DBConfig{})
-		}
-		svc := NewDataLensAggregatorService(nil, d, config.DataLensConfig{})
-		sql, _ := svc.buildToolDailySQL(time.Now(), time.Now().Add(time.Hour))
-		assert.Contains(t, sql, "CONVERT(CONCAT('mcp/', l.server_name, '/', l.tool_name) USING utf8mb4) AS tool_name", name)
-		assert.Contains(t, sql, "CONVERT(e.tool_name USING utf8mb4) AS tool_name", name)
-		assert.NotContains(t, sql, "'mcp/' ||", name)
-	}
 }

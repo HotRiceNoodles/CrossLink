@@ -8,9 +8,9 @@ package behavior
 //   - 全量规格模式（BEHAVIOR_PERF_FULL=1）：**完整 28 天 usage_logs（~1000 万行，
 //     冻结规格）+ 真实回填路径**（逐小时 ReaggregateHour 而非直插）——门槛证据
 //     的规格口径；本机 sqlite 一次 ~40 分钟，CI 目标环境必跑此模式。
-//   - 方言（BEHAVIOR_PERF_DSN）：mysql://DSN 或 postgres://DSN —— 目标环境
-//     （冻结规格=MySQL/PG 容器）入口；不设则本机 sqlite。远端库由 AutoMigrate
-//     建表（仅基准用；生产 schema 以迁移链为准——若 CI 已跑迁移，此处近似幂等）。
+//   - 目标环境（BEHAVIOR_PERF_DSN）：postgres://DSN —— PostgreSQL 容器入口；
+//     不设则本机 sqlite。远端库由 AutoMigrate 建表（仅基准用；生产 schema
+//     以迁移链为准——若 CI 已跑迁移，此处近似幂等）。
 //
 // 规格口径（§6）：单实例、1 万活跃 key、1000 万行/28 天、小时作业（稳态）<60s、
 // 每日全量轮 ≤10min、回填 ≤30min/百万行。门槛只钉**稳态小时作业**——冷启动/回填
@@ -28,7 +28,6 @@ import (
 	"testing"
 	"time"
 
-	gomysql "gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
@@ -79,14 +78,7 @@ func perfOpenDB(t *testing.T) (*gorm.DB, bool) {
 	if dsn == "" {
 		return testDB(t), false
 	}
-	var dia gorm.Dialector
-	switch {
-	case strings.HasPrefix(dsn, "mysql://"):
-		dia = gomysql.Open(strings.TrimPrefix(dsn, "mysql://"))
-	default:
-		dia = postgres.Open(strings.TrimPrefix(dsn, "postgres://"))
-	}
-	db, err := gorm.Open(dia, &gorm.Config{})
+	db, err := gorm.Open(postgres.Open(strings.TrimPrefix(dsn, "postgres://")), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open perf DSN: %v", err)
 	}

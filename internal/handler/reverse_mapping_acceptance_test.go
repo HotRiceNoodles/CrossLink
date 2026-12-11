@@ -60,17 +60,18 @@ func assertEffortReachesAnthropicWire(t *testing.T, body string) {
 	// The handler's step: lift reasoning.effort into the native field.
 	admission.LiftReasoningEffort(&req, env)
 
-	// 2. Eligibility: a 2026-10-21 anthropic upstream takes output_config by
-	// version, with no opt-in on the route; a legacy-version one is gated.
+	// 2. Eligibility: an anthropic upstream takes output_config with no opt-in
+	// on the route, whatever its api_version (operator decision 2026-12-10) —
+	// a legacy version is not gated.
 	legacyRow := &model.Provider{
 		AdapterType: "anthropic",
 		ExtraConfig: datatypes.JSON(`{"api_version":"2023-06-01"}`),
 	}
 	routes := []*router.RouteResult{
-		{ProviderRow: legacyRow, ProviderModel: "m-legacy"}, // cross-protocol → gated
+		{ProviderRow: legacyRow, ProviderModel: "m-legacy"},
 	}
-	if _, skips := service.FilterEffortEligibleRoutes(routes, req.Extensions); len(skips) != 1 {
-		t.Fatalf("legacy-version anthropic route must be skipped, skips=%v", skips)
+	if eligible, skips := service.FilterEffortEligibleRoutes(routes, req.Extensions); len(eligible) != 1 || len(skips) != 0 {
+		t.Fatalf("a legacy-version anthropic route must be eligible, eligible=%v skips=%v", eligible, skips)
 	}
 
 	// 3. Real adapter against an httptest upstream — capture the wire.

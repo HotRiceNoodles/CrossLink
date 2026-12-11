@@ -37,6 +37,7 @@ import (
 	"github.com/crosslink/internal/secret"
 	"github.com/crosslink/internal/service"
 	"github.com/crosslink/internal/settings"
+	"github.com/crosslink/internal/unknownparams"
 	"github.com/crosslink/internal/version"
 	"github.com/crosslink/internal/worker"
 	"github.com/gin-gonic/gin"
@@ -102,7 +103,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		if strings.TrimSpace(demoKey) == "" {
 			demoKey = service.ResolveDemoKey(db)
 		}
-		if err := service.EnsureDemoSeed(db, cfg.Database.Driver, demoKey, cryptoProvider); err != nil {
+		if err := service.EnsureDemoSeed(db, demoKey, cryptoProvider); err != nil {
 			slog.Warn("demo seed skipped", "error", err)
 		} else {
 			slog.Info("demo mode seeded", "provider", "mock-demo")
@@ -417,6 +418,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	videoHandler.SetClassifier(infra.Classifier)
 	videoHandler.SetGuardRDB(rdb)
 
+	// Census of unmodeled request fields and beta tokens (gateway adaptation
+	// plan §8): fed by the UnknownParams gateway middleware, read by the
+	// settings card. nil redis = disabled.
+	unknownParamRec := unknownparams.NewRecorder(rdb)
+
 	// Token-estimation calibration (context analysis); nil redis -> memory-only
 	calibSvc := service.NewCalibrationService(rdb)
 	anthropicHandler.SetCalibration(calibSvc)
@@ -695,10 +701,13 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		// Providers
 		// Intentionally no RequireAction: read-only metadata endpoint, not sensitive.
 		adminGroup.GET("/adapters", handlers.Provider.ListAdapters)
-		// Protocol capability mirror (Phase-2 frontend card): beta whitelist,
-		// registered dialect params, effort-supporting api_versions — read-only
-		// view over code-level tables, same no-RequireAction rationale.
+		// Protocol capability mirror (Phase-2 frontend card): registered
+		// dialect params, effort-supporting api_versions — read-only view over
+		// code-level tables, same no-RequireAction rationale.
 		adminGroup.GET("/gateway/capabilities", admin.GatewayCapabilitiesHandler())
+		// Census of unmodeled request fields and beta tokens: what clients
+		// send that the gateway does not model, and what became of it.
+		adminGroup.GET("/gateway/unknown-params", admin.UnknownParamsHandler(unknownParamRec))
 		// 运行时熔断视图（2026-11-10）：内存态只读快照 + 管理员强制闭合（审计）
 		adminGroup.GET("/providers/health", middleware.RequireAction(permCache, "provider:list"), handlers.Provider.Circuits)
 		adminGroup.POST("/providers/health/reset", middleware.RequireAction(permCache, "provider:update"), handlers.Provider.ResetCircuit)
@@ -1025,6 +1034,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// M3.4 pre-cache admission (design §2): parameter/beta-header rules must
 	// run BEFORE every replayable early-return — a cached response may never
 	// bypass the current rules. Scope-limited to the two chat endpoints.
+	// Unknown-param census: opens the per-request observation before admission
+	// and reports it when the request is over — including what admission refused.
+	gwGroup.Use(middleware.UnknownParams(unknownParamRec))
 	gwGroup.Use(middleware.Admission())
 	gwGroup.Use(middleware.Cache(svcs.CacheSvc, cryptoProvider, guardrailSvc, handler.NewCacheHitBiller(svcs.UsageSvc)))
 	// RoutingStats (per-minute Redis hashes) removed: it was write-only —
@@ -1125,10 +1137,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 
 	// U-13: renew the mcp_tool_call_logs partition horizon (start + daily).
 	// The maintenance method existed but had ZERO production callers — from
-	// 2027-01 inserts into MySQL would fail (or pile into p_future) with no
-	// warning. dialects: mysql reorganizes the p_future tail; pg/kingbase
-	// add partitions idempotently; sqlite's implementation is archive
-	// cleanup (harmless to call).
+	// 2027-01 inserts would pile into p_future with no warning. Dialects:
+	// pg/kingbase add partitions idempotently; sqlite's implementation is
+	// archive cleanup (harmless to call).
 	go func() {
 		ensure := func() {
 			ctx, cancel := context.WithTimeout(appCtx, 2*time.Minute)
@@ -1152,9 +1163,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// DataLens aggregation background goroutine
 	if cfg.DataLens.Enabled {
 		// U-11: the aggregation SQL is Postgres-dialect ($N placeholders,
-		// expression-target ON CONFLICT ... EXCLUDED). MySQL cannot parse it
-		// and SQLite has no expression conflict targets — refuse to start the
-		// loop there instead of erroring every cycle.
+		// expression-target ON CONFLICT ... EXCLUDED). SQLite has no
+		// expression conflict targets — refuse to start the loop there
+		// instead of erroring every cycle.
 		if n := dia.Name(); n != "postgres" && n != "kingbase" {
 			slog.Error("DataLens aggregation requires PostgreSQL/Kingbase (aggregation SQL uses $N placeholders and expression ON CONFLICT targets); DataLens disabled on this dialect", "dialect", n)
 		} else {

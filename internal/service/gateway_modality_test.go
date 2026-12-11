@@ -26,7 +26,7 @@ func TestGateRoutesForText(t *testing.T) {
 		_, err := GateRoutesForText([]*router.RouteResult{{Modality: "image"}, {Modality: "video"}})
 		require.ErrorIs(t, err, ErrModalityMismatch)
 		// RouteError wrapping must preserve errors.Is for the handler's 400
-		// mapping (same contract as ErrNoEffortCompatibleRoute).
+		// mapping (the contract every gateway 400 sentinel follows).
 		re := &RouteError{Inner: err, Model: "m"}
 		assert.True(t, errors.Is(re, ErrModalityMismatch))
 	})

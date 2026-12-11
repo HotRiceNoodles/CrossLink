@@ -172,25 +172,17 @@ func TestValidate_CacheTTL(t *testing.T) {
 }
 
 func TestValidate_DatabaseDriver(t *testing.T) {
-	t.Run("sqlite without path", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Database.Driver = "sqlite"
-		cfg.Database.SQLitePath = ""
-		if err := cfg.Validate(); err == nil {
-			t.Error("sqlite without sqlite_path should fail")
-		}
-	})
-	t.Run("sqlite with path", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Database.Driver = "sqlite"
-		cfg.Database.SQLitePath = "/tmp/test.db"
-		// This will pass database validation but may fail on Redis;
-		// we only check that no database-related error occurs.
-		err := cfg.Validate()
-		if err != nil {
-			// Should NOT be a database error
-			if strings.Contains(err.Error(), "database.") {
-				t.Errorf("sqlite with valid path should not have database error, got: %v", err)
+	t.Run("retired drivers are refused", func(t *testing.T) {
+		for _, driver := range []string{"mysql", "oceanbase", "sqlite"} {
+			cfg := validConfig()
+			cfg.Database.Driver = driver
+			err := cfg.Validate()
+			if err == nil {
+				t.Errorf("driver %q: expected an error", driver)
+				continue
+			}
+			if !strings.Contains(err.Error(), "no longer supported") || !strings.Contains(err.Error(), driver) {
+				t.Errorf("driver %q: error must name the driver and say it is no longer supported, got: %v", driver, err)
 			}
 		}
 	})
@@ -209,41 +201,6 @@ func TestValidate_DatabaseDriver(t *testing.T) {
 		}
 		if cfg.Database.Driver != "postgres" {
 			t.Errorf("empty driver should be normalized to postgres, got: %q", cfg.Database.Driver)
-		}
-	})
-	t.Run("mysql valid config", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Database.Driver = "mysql"
-		cfg.Database.Port = 3306
-		if err := cfg.Validate(); err != nil {
-			t.Errorf("valid mysql config should pass, got: %v", err)
-		}
-	})
-	t.Run("mysql without host", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Database.Driver = "mysql"
-		cfg.Database.Host = ""
-		if err := cfg.Validate(); err == nil {
-			t.Error("mysql without host should fail")
-		}
-	})
-	t.Run("mysql without dbname", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Database.Driver = "mysql"
-		cfg.Database.DBName = ""
-		if err := cfg.Validate(); err == nil {
-			t.Error("mysql without dbname should fail")
-		}
-	})
-	t.Run("mysql port zero defaults to 3306", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.Database.Driver = "mysql"
-		cfg.Database.Port = 0
-		if err := cfg.Validate(); err != nil {
-			t.Errorf("mysql port=0 should default to 3306, got: %v", err)
-		}
-		if cfg.Database.Port != 3306 {
-			t.Errorf("mysql port should be 3306, got: %d", cfg.Database.Port)
 		}
 	})
 }

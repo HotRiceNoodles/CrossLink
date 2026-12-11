@@ -2,12 +2,10 @@ package repository
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	sqlite "github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -22,7 +20,7 @@ func TestQuery_DualCostMetricsAndLegacyFallback(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
-	s := NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+	s := NewPgMetricsStore(db, dialecttest.SQLite())
 
 	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	name := func(v string) *string { return &v }
@@ -64,16 +62,4 @@ func TestQuery_DualCostMetricsAndLegacyFallback(t *testing.T) {
 	assert.InDelta(t, 8.0, metricFloat(t, leg["cost"]), 1e-9)
 	assert.InDelta(t, 8.0, metricFloat(t, leg["billable_cost"]), 1e-9, "legacy aggregate row falls back to total_cost")
 	assert.InDelta(t, 4.0, metricFloat(t, leg["billable_cost_per_request"]), 1e-9)
-}
-
-func TestDataLensBillableCostMigration_AllDialectsPresent(t *testing.T) {
-	t.Parallel()
-	for _, d := range []string{"sqlite", "postgres", "mysql"} {
-		for _, dir := range []string{"up", "down"} {
-			p := filepath.Join("..", "..", "migrations", d, "000122_datalens_billable_cost."+dir+".sql")
-			b, err := os.ReadFile(p)
-			require.NoError(t, err, "missing %s", p)
-			assert.NotEmpty(t, b, "empty %s", p)
-		}
-	}
 }

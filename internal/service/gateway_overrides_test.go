@@ -102,18 +102,21 @@ func TestApplyRouteRequestOverrides(t *testing.T) {
 	})
 }
 
-// anthropic.output_config is not an opt-in dialect param: an upstream that can
-// take it forwards it by default (operator decisions 2026-12-06) — natively on
-// a 2026-10-21 anthropic upstream, translated on an OpenAI-wire adapter — so
-// the per-candidate gate must leave the envelope copy alone. The candidate
-// filter accepted the route on the same condition.
-func TestApplyRouteRequestOverrides_OutputConfigNotAnOptInParam(t *testing.T) {
+// anthropic.output_config is not an opt-in dialect param and is never gated:
+// the per-candidate gate leaves the envelope copy alone on every route. The
+// candidate filter is what prefers routes that can carry the field
+// (FilterEffortEligibleRoutes); on a route that cannot, the adapter simply has
+// no wire form for it.
+func TestApplyRouteRequestOverrides_OutputConfigNeverStripped(t *testing.T) {
 	t.Parallel()
 	// None of the routes carries allowed_extensions.
 	for _, tc := range []struct{ name, adapter, apiVersion string }{
-		{"anthropic by version", "anthropic", "2026-10-21"},
+		{"anthropic, current version", "anthropic", "2026-10-21"},
+		{"anthropic, legacy version", "anthropic", "2023-06-01"},
 		{"openai_compatible by translation", "openai_compatible", "v1"},
+		{"azure_openai by translation", "azure_openai", "v1"},
 		{"ollama by translation", "ollama", "v1"},
+		{"an adapter with no wire form for it", "mock", "v1"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {

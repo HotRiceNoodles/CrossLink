@@ -12,7 +12,7 @@ import (
 
 const bcryptCost = 12 // 与 internal/admin 同强度
 
-// systemRoles 与 postgres 000012_configurable_rbac 的种子一致。sqlite/mysql
+// systemRoles 与 postgres 000012_configurable_rbac 的种子一致。sqlite
 // 的压缩基线只建表不种角色（已实测），guard 必须自己补齐——不依赖网关侧
 // 未导出的 seed 逻辑。
 var systemRoles = []model.Role{

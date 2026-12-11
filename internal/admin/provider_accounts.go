@@ -555,7 +555,7 @@ func (h *ProviderHandler) accountWriteFailed(c *gin.Context, action string, p *m
 	internalErr(c, err, "write account failed")
 }
 
-// isAccountUniqueViolation recognizes the three dialects' duplicate-key
+// isAccountUniqueViolation recognizes PostgreSQL's and SQLite's duplicate-key
 // errors, for the race between the pre-checks and the insert. The name
 // carries "account": the commercial overlay's admin/roles.go declares a
 // package-level isUniqueViolation of its own, and the merged tree rejects
@@ -565,7 +565,7 @@ func isAccountUniqueViolation(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	for _, needle := range []string{"UNIQUE constraint", "duplicate key", "Duplicate entry", "23505", "1062"} {
+	for _, needle := range []string{"UNIQUE constraint", "duplicate key", "23505"} {
 		if strings.Contains(msg, needle) {
 			return true
 		}

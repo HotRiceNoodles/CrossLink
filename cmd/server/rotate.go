@@ -276,7 +276,6 @@ func openRotateDB(cfg *config.Config) (*gorm.DB, error) {
 		Password:        cfg.Database.Password,
 		DBName:          cfg.Database.DBName,
 		SSLMode:         cfg.Database.SSLMode,
-		SQLitePath:      cfg.Database.SQLitePath,
 		MaxOpenConns:    1,
 		MaxIdleConns:    1,
 		ConnMaxLifetime: cfg.Database.ConnMaxLifetime,

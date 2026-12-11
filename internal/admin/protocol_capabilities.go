@@ -10,11 +10,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// GatewayCapabilitiesHandler serves the read-only protocol-capability view
-// (Phase-2 frontend card): which beta tokens, dialect extension params and
-// anthropic effort-supporting api_versions the RUNNING gateway admits. The
-// code-level tables are the source of truth — this endpoint only mirrors
-// them, so the card never drifts from a separate config store.
+// GatewayCapabilitiesHandler serves the read-only protocol-capability view:
+// which dialect extension params and anthropic effort-supporting api_versions
+// the RUNNING gateway has registered, and which params it refuses. The
+// code-level tables are the source of truth — this endpoint only mirrors them,
+// so the card never drifts from a separate config store. Beta tokens are not
+// listed: the anthropic surface is an open list and every anthropic-beta token
+// is forwarded. Unmodeled fields are not listed either — they are all
+// forwarded; only the deny list is, because a 400 for one of its entries is
+// the gateway's own decision and the operator should be able to see it here.
 func GatewayCapabilitiesHandler() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		params := make([]string, 0, len(router.DialectExtensionFields))
@@ -23,9 +27,9 @@ func GatewayCapabilitiesHandler() gin.HandlerFunc {
 		}
 		sort.Strings(params)
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{
-			"beta_tokens":               admission.AllowedBetaTokens(),
 			"dialect_params":            params,
 			"anthropic_effort_versions": provider.AnthropicEffortVersions(),
+			"denied_params":             admission.DeniedParams(),
 		}})
 	}
 }

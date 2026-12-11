@@ -59,6 +59,7 @@ func TestGatewayChain_MiddlewareOrder(t *testing.T) {
 		"gwGroup.Use(middleware.TPMLimitFromProvider(",
 		"gwGroup.Use(middleware.ReportTokens(",
 		"gwGroup.Use(middleware.ReportBudgetUsage(",
+		"gwGroup.Use(middleware.UnknownParams(",
 		"gwGroup.Use(middleware.Admission())",
 		"gwGroup.Use(middleware.Cache(",
 	}

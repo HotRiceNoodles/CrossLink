@@ -10,18 +10,18 @@ package admin
 //   5. 锁定后：onboarding 换币种 409；PUT /system/config 换值 409 / 同值幂等 /
 //      null 拒绝。
 //
-// 不用 t.Parallel：测试中途会翻转进程级 PlatformCurrency，串行 + Cleanup 恢复。
+// 不用 t.Parallel：测试中途会翻转进程级 PlatformCurrency，串行 + Cleanup 恢复；
+// dialecttest.PG 还会切换进程工作目录（迁移链按 CWD 解析）。
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/crosslink/internal/config"
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
 	"github.com/crosslink/internal/service"
@@ -32,15 +32,8 @@ import (
 )
 
 func TestCurrencyAcceptance_FullLifecycle(t *testing.T) {
-	projectRoot, err := filepath.Abs(filepath.Join("..", ".."))
-	require.NoError(t, err)
-	t.Chdir(projectRoot)
-
-	d := dialect.NewSQLiteDialect(dialect.DBConfig{Driver: "sqlite", SQLitePath: filepath.Join(t.TempDir(), "currency-acceptance.db")})
-	db, err := d.InitDB()
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, d.Shutdown(db)) })
-	require.NoError(t, d.RunMigrations(context.Background()))
+	// 跑真实生产迁移链建库。
+	db := dialecttest.PG(t).DB
 
 	// 恢复进程级默认，避免污染同包其它用例。
 	t.Cleanup(func() { settings.SetPlatformCurrency(settings.CurrencyCNY) })

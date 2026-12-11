@@ -118,8 +118,8 @@ func (h *ModelHandler) Create(c *gin.Context) {
 	}
 	// G3: duplicate live mapping (provider, model_name) skews weighted
 	// routing (the same candidate appears twice). Soft-deleted rows are
-	// excluded — a DB unique index cannot express that portably across the
-	// three dialects, so the check is a pre-create query.
+	// excluded — a DB unique index cannot express that portably across
+	// dialects, so the check is a pre-create query.
 	if existing, err := h.repo.FindByProviderAndName(c.Request.Context(), input.ProviderID, input.ModelName); err == nil && existing != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "model:create", "model", "", input.ModelName, service.AuditDetail(map[string]any{"reason": "model_mapping_exists"}))

@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	sqlite "github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -24,7 +24,7 @@ func TestQuery_FirstRowZeroDoesNotTypeLaterRows(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
-	s := NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+	s := NewPgMetricsStore(db, dialecttest.SQLite())
 
 	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	name := func(v string) *string { return &v }

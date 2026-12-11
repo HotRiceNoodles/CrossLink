@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -22,7 +22,7 @@ func TestQuery_PromptCacheHitRate_IsReadTokensOverInputTokens(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
-	s := NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+	s := NewPgMetricsStore(db, dialecttest.SQLite())
 
 	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	name := func(v string) *string { return &v }
@@ -82,7 +82,7 @@ func TestQuery_PromptCacheHitRate_IsDistinctFromResponseCacheHitRate(t *testing.
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
-	s := NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+	s := NewPgMetricsStore(db, dialecttest.SQLite())
 
 	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	require.NoError(t, db.Create(&model.DataLensDailyMetric{
@@ -106,7 +106,7 @@ func TestQuery_PromptCacheHitRate_ExcludesResponseCacheHitTokens(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
-	s := NewPgMetricsStore(db, dialect.NewSQLiteDialect(dialect.DBConfig{}))
+	s := NewPgMetricsStore(db, dialecttest.SQLite())
 
 	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	// Total input_tokens = 5000 (2000 reached upstream + 3000 from response-cache HITs).

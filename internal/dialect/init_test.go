@@ -1,6 +1,9 @@
 package dialect
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNewDialect_Postgres(t *testing.T) {
 	d, err := New(DBConfig{Driver: "postgres", Host: "h", Port: 5432, User: "u", Password: "p", DBName: "d", SSLMode: "disable"})
@@ -9,26 +12,6 @@ func TestNewDialect_Postgres(t *testing.T) {
 	}
 	if _, ok := d.(*PostgresDialect); !ok {
 		t.Fatalf("expected *PostgresDialect, got %T", d)
-	}
-}
-
-func TestNewDialect_SQLite(t *testing.T) {
-	d, err := New(DBConfig{Driver: "sqlite", SQLitePath: "/tmp/test.db"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := d.(*SQLiteDialect); !ok {
-		t.Fatalf("expected *SQLiteDialect, got %T", d)
-	}
-}
-
-func TestNewDialect_MySQL(t *testing.T) {
-	d, err := New(DBConfig{Driver: "mysql", Host: "h", Port: 3306, User: "u", Password: "p", DBName: "d"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := d.(*MySQLDialect); !ok {
-		t.Fatalf("expected *MySQLDialect, got %T", d)
 	}
 }
 
@@ -52,13 +35,17 @@ func TestNewDialect_KingbaseES(t *testing.T) {
 	}
 }
 
-func TestNewDialect_OceanBase(t *testing.T) {
-	d, err := New(DBConfig{Driver: "oceanbase", Host: "h", Port: 2883, User: "u", Password: "p", DBName: "d"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := d.(*OceanBaseDialect); !ok {
-		t.Fatalf("expected *OceanBaseDialect, got %T", d)
+// The drivers earlier releases accepted are refused by name: a deployment
+// still naming one must learn why it no longer starts, and where to read why.
+func TestNewDialect_RetiredDriversAreRefused(t *testing.T) {
+	for _, driver := range []string{"mysql", "oceanbase", "sqlite"} {
+		d, err := New(DBConfig{Driver: driver})
+		if err == nil {
+			t.Fatalf("driver %q: expected an error, got %T", driver, d)
+		}
+		if !strings.Contains(err.Error(), "no longer supported") || !strings.Contains(err.Error(), driver) {
+			t.Fatalf("driver %q: error must name the driver and say it is no longer supported, got %q", driver, err)
+		}
 	}
 }
 

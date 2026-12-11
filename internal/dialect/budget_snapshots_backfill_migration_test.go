@@ -1,36 +1,29 @@
 package dialect
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/crosslink/internal/model"
-	sqlite "github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-const migBudgetBackfillUp = migDir + "000121_budget_snapshots_billable_backfill.up.sql"
+// The 000121 migration must apply on the real pre-migration schema (000120):
+// it backfills budget_snapshots.org_id and recomputes spent on the billable
+// basis from usage_logs. Each period shape gets its own assertion, seeded
+// through the models against the migrated tables.
+func TestBudgetSnapshotsBillableBackfillMigration(t *testing.T) {
+	c := pgChainAt(t, 120)
+	db := c.db
 
-func TestBudgetSnapshotsBillableBackfillMigration_SQLite(t *testing.T) {
-	t.Parallel()
-
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.Organization{}, &model.Team{}, &model.APIKey{}, &model.UsageLog{}, &model.BudgetSnapshot{}))
-
-	orgID := int64(10)
-	teamID := int64(20)
-	keyID := int64(30)
+	orgID, teamID, keyID := int64(10), int64(20), int64(30)
 	require.NoError(t, db.Create(&model.Organization{ID: orgID, Name: "org", Status: 1}).Error)
-	require.NoError(t, db.Create(&model.Team{ID: teamID, OrgID: &orgID, Name: "team", Status: 1}).Error)
+	// A team has a creator: teams.created_by_id is NOT NULL and references users.
+	ownerID := int64(5)
+	require.NoError(t, db.Exec(`INSERT INTO users (id, username, password_hash, display_name, role_id)
+		VALUES (?, 'budget-owner', 'x', 'Budget owner', (SELECT id FROM roles WHERE name = 'admin'))`, ownerID).Error)
+	require.NoError(t, db.Create(&model.Team{ID: teamID, OrgID: &orgID, Name: "team", Status: 1, CreatedByID: ownerID}).Error)
 	require.NoError(t, db.Create(&model.APIKey{ID: keyID, OrgID: &orgID, TeamID: &teamID, Name: "k", KeyPrefix: "cl-", KeyHash: "h", Status: 1, PriceMultiplier: 2.0}).Error)
 
 	// Historical snapshots with pre-migration cost-basis spent and NULL org_id.
@@ -51,56 +44,43 @@ func TestBudgetSnapshotsBillableBackfillMigration_SQLite(t *testing.T) {
 	// - 2025-12-29 (Mon, ISO 2026-W01): cost=5, billable=15
 	// - 2026-01-04 (Sun, ISO 2026-W01): cost=5, billable=2.5 (discount)
 	// - 2026-01-05 (Mon, ISO 2026-W02): cost=100, billable=200 (must NOT bleed into 2026-W01)
+	usage := func(requestID string, at time.Time, cost, billable float64) model.UsageLog {
+		return model.UsageLog{RequestID: requestID, APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID,
+			RouteType: "chat", ModelRequested: "m", ModelUsed: "m", StatusCode: 200,
+			Cost: cost, BillableCost: billable, CreatedAt: at}
+	}
 	logs := []model.UsageLog{
-		{RequestID: "bf-1", APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID, Cost: 10, BillableCost: 20, StatusCode: 200, CreatedAt: time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC)},
-		{RequestID: "bf-2", APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID, Cost: 10, BillableCost: 0, StatusCode: 200, CreatedAt: time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC)},
-		{RequestID: "bf-w1a", APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID, Cost: 5, BillableCost: 15, StatusCode: 200, CreatedAt: time.Date(2025, 12, 29, 12, 0, 0, 0, time.UTC)},
-		{RequestID: "bf-w1b", APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID, Cost: 5, BillableCost: 2.5, StatusCode: 200, CreatedAt: time.Date(2026, 1, 4, 23, 0, 0, 0, time.UTC)},
-		{RequestID: "bf-w2", APIKeyID: &keyID, TeamID: &teamID, OrgID: &orgID, Cost: 100, BillableCost: 200, StatusCode: 200, CreatedAt: time.Date(2026, 1, 5, 0, 30, 0, 0, time.UTC)},
+		usage("bf-1", time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC), 10, 20),
+		usage("bf-2", time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC), 10, 0),
+		usage("bf-w1a", time.Date(2025, 12, 29, 12, 0, 0, 0, time.UTC), 5, 15),
+		usage("bf-w1b", time.Date(2026, 1, 4, 23, 0, 0, 0, time.UTC), 5, 2.5),
+		usage("bf-w2", time.Date(2026, 1, 5, 0, 30, 0, 0, time.UTC), 100, 200),
 	}
+	// Columns the chain adds to usage_logs after 000120 (000123, 000125): the
+	// model carries them, the table this migration runs on does not.
+	laterColumns := []string{"provider_account_id", "plan_overflow", "affinity_hit", "plan_overflow_from_provider_id"}
 	for i := range logs {
-		require.NoError(t, db.Create(&logs[i]).Error)
+		require.NoError(t, db.Omit(laterColumns...).Create(&logs[i]).Error)
 	}
 
-	applyMigrations(t, db, migFile(t, migBudgetBackfillUp), migBudgetBackfillUp)
+	c.steps(t, 1)
 
-	var got model.BudgetSnapshot
-	// Key monthly 2026-01: bf-1 (20) + bf-2 (10 fallback) + bf-w1b (2.5) + bf-w2 (200) = 232.5; org_id backfilled.
-	require.NoError(t, db.Where("target_type = 'key' AND target_id = ? AND period_key = '2026-01'", keyID).First(&got).Error)
-	require.NotNil(t, got.OrgID)
-	assert.Equal(t, orgID, *got.OrgID)
-	assert.InDelta(t, 232.5, got.Spent, 1e-9)
+	assertSnapshot := func(targetType string, targetID int64, periodKey string, wantSpent float64) {
+		t.Helper()
+		var got model.BudgetSnapshot
+		require.NoError(t, db.Where("target_type = ? AND target_id = ? AND period_key = ?", targetType, targetID, periodKey).First(&got).Error)
+		require.NotNil(t, got.OrgID, "%s %s: org_id not backfilled", targetType, periodKey)
+		assert.Equal(t, orgID, *got.OrgID)
+		assert.InDelta(t, wantSpent, got.Spent, 1e-9)
+	}
 
-	// Team daily 2026-01-15: bf-1 (20) + bf-2 (10) = 30; org_id backfilled.
-	got = model.BudgetSnapshot{}
-	require.NoError(t, db.Where("target_type = 'team' AND target_id = ? AND period_key = '2026-01-15'", teamID).First(&got).Error)
-	require.NotNil(t, got.OrgID)
-	assert.Equal(t, orgID, *got.OrgID)
-	assert.InDelta(t, 30.0, got.Spent, 1e-9)
-
-	// Org cross-year ISO weekly 2026-W01: bf-w1a (15) + bf-w1b (2.5) = 17.5 (bf-w2 excluded); org_id = target_id.
-	got = model.BudgetSnapshot{}
-	require.NoError(t, db.Where("target_type = 'org' AND target_id = ? AND period_key = '2026-W01'", orgID).First(&got).Error)
-	require.NotNil(t, got.OrgID)
-	assert.Equal(t, orgID, *got.OrgID)
-	assert.InDelta(t, 17.5, got.Spent, 1e-9)
-
+	// Key monthly 2026-01: bf-1 (20) + bf-2 (10 fallback) + bf-w1b (2.5) + bf-w2 (200) = 232.5.
+	assertSnapshot("key", keyID, "2026-01", 232.5)
+	// Team daily 2026-01-15: bf-1 (20) + bf-2 (10) = 30.
+	assertSnapshot("team", teamID, "2026-01-15", 30)
+	// Org cross-year ISO weekly 2026-W01: bf-w1a (15) + bf-w1b (2.5) = 17.5 (bf-w2 excluded);
+	// org_id = target_id.
+	assertSnapshot("org", orgID, "2026-W01", 17.5)
 	// Purged period 2025-01 keeps its prior spent (77.5) while still getting org_id backfilled.
-	got = model.BudgetSnapshot{}
-	require.NoError(t, db.Where("target_type = 'team' AND target_id = ? AND period_key = '2025-01'", teamID).First(&got).Error)
-	require.NotNil(t, got.OrgID)
-	assert.Equal(t, orgID, *got.OrgID)
-	assert.InDelta(t, 77.5, got.Spent, 1e-9)
-}
-
-func TestBudgetSnapshotsBillableBackfillMigration_AllDialectsPresent(t *testing.T) {
-	t.Parallel()
-	for _, dialect := range []string{"sqlite", "postgres", "mysql"} {
-		for _, dir := range []string{"up", "down"} {
-			p := filepath.Join("..", "..", "migrations", dialect, "000121_budget_snapshots_billable_backfill."+dir+".sql")
-			b, err := os.ReadFile(p)
-			require.NoError(t, err, "missing %s", p)
-			assert.NotEmpty(t, b, "empty %s", p)
-		}
-	}
+	assertSnapshot("team", teamID, "2025-01", 77.5)
 }

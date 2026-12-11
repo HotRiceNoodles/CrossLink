@@ -105,12 +105,23 @@ func applyUsageFiltersSince(query *gorm.DB, c *gin.Context, defaultStart string)
 	if rt := c.Query("route_type"); rt != "" {
 		query = query.Where("usage_logs.route_type = ?", rt)
 	}
-	// Optional production-traffic filter: excludes synthetic test, playground, and
-	// integrity-probe rows when exact "true" is passed (same contract as has_fallback).
+	// Optional production-traffic filter (exact "true", same contract as has_fallback).
 	if c.Query("exclude_test") == "true" {
-		query = query.Where("usage_logs.route_type NOT IN ?", []string{"test", "playground", "integrity_probe"})
+		query = excludeSyntheticTraffic(query, "usage_logs.route_type")
 	}
 	return query
+}
+
+// syntheticRouteTypes lists the route_type values of synthetic traffic other than
+// the playground: provider connection tests and integrity probes.
+var syntheticRouteTypes = []string{"test", "integrity_probe"}
+
+// excludeSyntheticTraffic keeps only production traffic. The playground logs
+// under a per-modality type (playground, playground_image, playground_audio, …),
+// so its variants are matched by prefix: an exact list silently kept image and
+// audio playground requests in "production" statistics.
+func excludeSyntheticTraffic(query *gorm.DB, column string) *gorm.DB {
+	return query.Where("("+column+" NOT LIKE 'playground%' AND "+column+" NOT IN ?)", syntheticRouteTypes)
 }
 
 // applyTeamScope restricts query to the caller's team for non-admin users.
@@ -424,7 +435,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 // prompt-cache only (the usage page's prompt-cache card reads them); the
 // cache_hit_* aggregates are the response cache's share — what the mapping's
 // HIT multiplier took off. TRUE/FALSE literals compare the boolean column
-// alike on PostgreSQL, MySQL and SQLite.
+// alike on PostgreSQL and SQLite.
 const (
 	cacheDiscountSumSQL     = "COALESCE(SUM(CASE WHEN cache_hit = FALSE THEN cache_discount END), 0)"
 	cacheDiscountRowsSQL    = "COUNT(CASE WHEN cache_hit = FALSE THEN cache_discount END)"
@@ -1036,7 +1047,7 @@ type reconciliationRow struct {
 	// saved, negative = cache writes cost more than reads saved). NULL when no
 	// row of the group recorded one, so the CSV can tell "nothing recorded"
 	// from "recorded, zero".
-	CacheDiscount *float64 `json:"cache_discount"`
+	CacheDiscount *float64 `json:"cache_discount,omitempty"`
 }
 
 type reconciliationScanRow struct {
@@ -1151,7 +1162,7 @@ func (h *UsageHandler) queryReconciliation(c *gin.Context) (*reconciliationQuery
 		q = q.Where("u.model_requested = ?", modelName)
 	}
 	if c.Query("exclude_test") == "true" {
-		q = q.Where("u.route_type NOT IN ?", []string{"test", "playground", "integrity_probe"})
+		q = excludeSyntheticTraffic(q, "u.route_type")
 	}
 
 	var rows []reconciliationScanRow

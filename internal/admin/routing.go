@@ -230,7 +230,7 @@ func (h *RoutingHandler) Stats(c *gin.Context) {
 		}
 	}
 	if c.Query("exclude_test") == "true" {
-		q = q.Where("usage_logs.route_type NOT IN ?", []string{"test", "playground", "integrity_probe"})
+		q = excludeSyntheticTraffic(q, "usage_logs.route_type")
 	}
 	q = applyOrgScope(applyTeamScope(q, c), c).Group("provider_id")
 	var actuals []usageActualRow

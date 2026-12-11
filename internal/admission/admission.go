@@ -13,28 +13,42 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sort"
 	"strings"
 
 	"github.com/crosslink/internal/domain"
 )
 
-// AdmissionError is a stable, client-facing rejection. Param names the field
-// (or the beta token); Reason is a machine-readable category.
+// AdmissionError is a stable, client-facing rejection. Param names the field;
+// Reason is a machine-readable category.
 type AdmissionError struct {
 	Param  string
 	Reason string
-	// Detail carries the offending value for Reason=invalid_value, or the two
-	// differing efforts ("<lifted> vs reasoning_effort=<native>") for conflict.
+	// Detail carries the offending value for Reason=invalid_value, the two
+	// differing efforts ("<lifted> vs reasoning_effort=<native>") for conflict,
+	// or the reason the param is on the deny list for Reason=not_allowed.
 	Detail string
+	// Raw is the refused value as the client sent it, for Reason=not_allowed:
+	// the census records the name and its shape, never the value.
+	Raw json.RawMessage
+}
+
+// Refused reports whether err is a deny-list rejection and, if so, the
+// refused param's name and the value as sent.
+func Refused(err error) (name string, raw json.RawMessage, ok bool) {
+	if ae, is := err.(*AdmissionError); is && ae.Reason == "not_allowed" {
+		return ae.Param, ae.Raw, true
+	}
+	return "", nil, false
 }
 
 func (e *AdmissionError) Error() string {
 	switch e.Reason {
-	case "beta_token_not_allowed":
-		return fmt.Sprintf("beta token %q is not enabled on this gateway; remove the anthropic-beta header or contact the operator", e.Param)
 	case "invalid_value":
 		return fmt.Sprintf("invalid value %q for parameter %q: not an admitted value on this gateway; remove it or use an admitted value", e.Detail, e.Param)
+	case "not_allowed":
+		return fmt.Sprintf("parameter %q is not allowed on this gateway: %s; remove it from the request", e.Param, e.Detail)
 	case "conflict":
 		return fmt.Sprintf("parameter %q conflicts with \"reasoning_effort\": both are present with different values (%s); send only one or make them equal", e.Param, e.Detail)
 	default:
@@ -42,33 +56,9 @@ func (e *AdmissionError) Error() string {
 	}
 }
 
-// billingCoupledParams lists params rejected outright in the first period
-// (plan M2 item 4): each carries unverified pricing, server-side state, or
-// unverified semantics. Registered rule tables (design §3) replace these sets
-// as fields are verified.
-var billingCoupledParams = map[string]map[string]bool{
-	"anthropic": {
-		"speed":         true, // fast mode: independent pricing + usage.speed settlement
-		"service_tier":  true, // priority capacity billing
-		"container":     true, // server-side container state
-		"inference_geo": true, // data-residency coupling
-		"diagnostics":   true, // prior-request server state
-		"cache_control": true, // request-level cache billing
-		"mcp_servers":   true, // server-side MCP connector: upstream-side tool execution + state
-		// output_config moved to extensionParamRules (Phase-1 effort admission,
-		// 2026-11-25 checklist): effort only, format/task_budget still rejected
-		// by the shape validator below.
-	},
-	"openai": {
-		"web_search_options": true, // introduces tool execution + billing
-		"prediction":         true, // carries content
-		"audio":              true, // multimodal execution
-		"modalities":         true, // multimodal execution
-	},
-}
-
 // knownTopLevelParams mirrors the request structs — everything the struct gate
-// already parses. Unknown-but-scalar keys outside these sets observe-drop.
+// already parses. On both surfaces every other top-level key is carried
+// verbatim (see Admit).
 var knownTopLevelParams = map[string]map[string]bool{
 	"anthropic": {
 		"model": true, "max_tokens": true, "messages": true, "system": true,
@@ -83,8 +73,7 @@ var knownTopLevelParams = map[string]map[string]bool{
 		"stream_options": true, "tools": true, "tool_choice": true,
 		"reasoning_effort": true, "thinking": true,
 		// Wire-native generation params (struct fields — openai→openai
-		// passthrough). service_tier stays OFF this list on purpose:
-		// priority processing is billing-coupled.
+		// passthrough).
 		"response_format": true, "frequency_penalty": true,
 		"presence_penalty": true, "seed": true,
 		"parallel_tool_calls": true, "logprobs": true,
@@ -92,33 +81,41 @@ var knownTopLevelParams = map[string]map[string]bool{
 	},
 }
 
-// allowedBetaTokens is the code-level whitelist for billing/state-coupled
-// tokens (M2 dual track). Entries land here only together with their
-// verification record (Phase-2 checklist §4: 头与请求字段成套生效，并验证
-// SSE、响应块及下一轮回传); purely-semantic tokens move to the
-// settings-configured track later — also not before verification.
-var allowedBetaTokens = map[string]bool{
-	// Thinking progress display (2026-08-18): between-tool-call progress
-	// arrives as thinking blocks — the 类二 fidelity chain (e8678e2) already
-	// round-trips thinking blocks + signatures in both stream and non-stream,
-	// so the token is verified end-to-end.
-	"thinking-display-updates-2026-08-18": true,
-	// Server-side compaction (2026-01-12): compaction blocks now survive the
-	// full gateway round trip in all three lanes (Phase-2 三件套): request-side
-	// replay (UnknownBlocks), non-stream response (ContentBlock.Raw +
-	// AnthropicExtraBlocks) and stream events (PassthroughEvent verbatim,
-	// index-synced), with usage.iterations carried for per-iteration
-	// settlement. Deployed-upstream smoke still applies before relying on it.
-	"compact-2026-01-12": true,
+// deniedParams is the gateway's deny list, by inbound surface. Both surfaces
+// are open lists — a field the upstream might know is forwarded for the
+// upstream to judge — so an entry has to clear a different bar: it is a known
+// server-side capability rather than a parameter, and letting it through
+// means the upstream acts on the caller's behalf in a way the gateway can
+// neither see nor bill. The list was emptied on 2026-12-09 and restarted the
+// next day with these two (docs/plans/
+// 2026-12-09-claude-code-gateway-adaptation.md §18). Add an entry only with
+// that bar.
+//
+// What is deliberately NOT on it: Anthropic's server tools declared inside
+// `tools` (web_search_20250305 and the like) travel in the tools array, which
+// is re-emitted verbatim for same-protocol upstreams; closing that door means
+// filtering tool types, a separate decision.
+var deniedParams = map[string]map[string]string{
+	"openai": {
+		// Turns on the upstream's server-side web search: the queries are
+		// generated upstream, so the gateway's guardrails never see them, and
+		// the per-search fee is not a token fee.
+		"web_search_options": "it turns on the upstream's server-side web search",
+	},
+	"anthropic": {
+		// Makes the upstream connect to MCP servers named in the request.
+		"mcp_servers": "it makes the upstream connect to servers named in the request",
+	},
 }
 
-// AllowedBetaTokens returns the sorted code-level beta whitelist — the
-// read-only admin view of what the running gateway admits (Phase-2 frontend
-// capability card). The map above stays the source of truth.
-func AllowedBetaTokens() []string {
-	out := make([]string, 0, len(allowedBetaTokens))
-	for tok := range allowedBetaTokens {
-		out = append(out, tok)
+// DeniedParams lists the deny list by param name, sorted — the read-only
+// capability view. Empty means every unmodeled field is forwarded.
+func DeniedParams() []string {
+	out := make([]string, 0, 4)
+	for _, surface := range deniedParams {
+		for name := range surface {
+			out = append(out, name)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -126,7 +123,8 @@ func AllowedBetaTokens() []string {
 
 // extensionParamRule registers an ADMISSIBLE dialect parameter (M3.2 first
 // batch). A registered param is typed-validated and CARRIED on the envelope
-// (Params) instead of observe-dropped; whether it is actually FORWARDED to a
+// (Params) with typed validation, apart from the raw carry of unmodeled
+// fields; whether it is actually FORWARDED to a
 // given upstream is decided at execution time by the route's
 // allowed_extensions / request_overrides opt-in — cost-bearing dialect params
 // must not reach an upstream without that model's consent.
@@ -150,17 +148,18 @@ var extensionParamRules = map[string]map[string]extensionParamRule{
 		"prompt_cache_key": {EnvelopeKey: "dialect.prompt_cache_key", ValueType: "string"},
 	},
 	"anthropic": {
-		// Phase-1 effort admission (2026-11-25 checklist §2.1/§6): the object
-		// rides the envelope and is forwarded ONLY on routes that opt in via
-		// allowed_extensions AND whose api_version supports it (candidate-level
-		// eligibility in service.FilterEffortEligibleRoutes). Shape validator
-		// admits the effort subfield only; format/task_budget stay rejected.
+		// output_config: effort and format are the modeled subfields of a
+		// split carry (admitOutputConfig) — never rejected, forwarded by
+		// default to an Anthropic-protocol upstream whatever its api_version,
+		// translated on an OpenAI-protocol hop.
 		"output_config": {EnvelopeKey: "anthropic.output_config", ValueType: "output_config"},
 	},
 }
 
-// allowedEfforts is the official output_config.effort enum. The gateway never
-// injects a default — only explicitly sent values ride the envelope.
+// allowedEfforts is the official output_config.effort enum. It does not gate
+// an anthropic-inbound effort — the upstream judges values — and the gateway
+// never injects a default. It marks the openai-native reasoning_effort values
+// that have an anthropic pair, and so envelope-ize for a cross-protocol hop.
 var allowedEfforts = map[string]bool{
 	"low": true, "medium": true, "high": true, "xhigh": true, "max": true,
 }
@@ -222,9 +221,20 @@ func DialectWireName(envelopeKey string) (string, bool) {
 	return "", false
 }
 
-// Admit classifies the raw body + beta header per the priority table and
-// returns the envelope to attach to the request. A nil envelope with a nil
-// error means "nothing to carry" — callers treat that as pass-through.
+// Admit classifies the raw body + beta header and returns the envelope to
+// attach to the request. A nil envelope with a nil error means "nothing to
+// carry" — callers treat that as pass-through.
+//
+// Both inbound surfaces are OPEN LISTS (gateway adaptation plan
+// docs/plans/2026-12-09-claude-code-gateway-adaptation.md): every unmodeled
+// top-level field is carried verbatim and every anthropic-beta token is
+// carried, with no rejection list. The inbound gateway does not decide on the
+// upstream's behalf — clients such as Claude Code treat an ANTHROPIC_BASE_URL
+// gateway as the Claude API and send the full capability set. What actually
+// reaches an upstream is decided at the outbound checkpoint (same protocol:
+// forwarded as-is; cross protocol: stripped with an audit record). What is
+// still rejected: the deny list (deniedParams), the type check of two
+// registered scalar params, and two client fields that disagree on effort.
 func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolExtensions, error) {
 	var top map[string]json.RawMessage
 	if len(rawBody) > 0 && json.Unmarshal(rawBody, &top) != nil {
@@ -232,18 +242,14 @@ func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolEx
 		// owns reporting malformed bodies.
 		return nil, nil
 	}
-	rejected := billingCoupledParams[source]
 	known := knownTopLevelParams[source]
 	extRules := extensionParamRules[source]
 	var env *domain.ProtocolExtensions
 	for k, v := range top {
-		if rejected[k] {
-			return nil, &AdmissionError{Param: k, Reason: "unsupported_parameter"}
-		}
 		if known[k] {
 			// Reverse mapping (2026-11-26, checklist 已知问题 #1): openai-native
 			// effort/format ALSO envelope-ize as anthropic.output_config, so the
-			// anthropic-upstream translation (mergeOutputConfig) and the whole
+			// anthropic-upstream translation (mergeEnvelope) and the whole
 			// governance chain inherit automatically. Openai wire behavior is
 			// unchanged — the struct field keeps serializing natively; the
 			// envelope copy only rides the cross-protocol lane. Only shared-enum
@@ -265,8 +271,14 @@ func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolEx
 			continue
 		}
 		if rule, ok := extRules[k]; ok {
-			// Registered dialect param: typed-validated and carried on the
-			// envelope — forwarding is gated per-route at execution.
+			if rule.ValueType == "output_config" {
+				// An object: split into modeled subfields and the rest. Never
+				// rejected — see admitOutputConfig.
+				env = admitOutputConfig(env, k, rule.EnvelopeKey, v)
+				continue
+			}
+			// Registered scalar dialect param: type-validated and carried on
+			// the envelope — forwarding is gated per-route at execution.
 			if err := checkExtensionShape(k, v, rule.ValueType); err != nil {
 				return nil, err
 			}
@@ -279,10 +291,9 @@ func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolEx
 			env.Params[rule.EnvelopeKey] = v
 			continue
 		}
-		// Responses-style reasoning object on the chat-completions surface.
-		// A null or scalar `reasoning` carries nothing: observe-dropped below
-		// like any unknown scalar.
-		if source == "openai" && k == "reasoning" && isStructuredJSON(v) {
+		// Responses-style reasoning object on the chat-completions surface:
+		// reasoning_effort by another name, plus whatever else it carries.
+		if source == "openai" && k == "reasoning" {
 			carried, aerr := admitReasoningObject(env, top, v)
 			if aerr != nil {
 				return nil, aerr
@@ -290,30 +301,92 @@ func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolEx
 			env = carried
 			continue
 		}
-		if isStructuredJSON(v) {
-			return nil, &AdmissionError{Param: k, Reason: "unsupported_parameter"}
+		if reason, denied := deniedParams[source][k]; denied {
+			return nil, &AdmissionError{Param: k, Reason: "not_allowed", Detail: reason, Raw: v}
 		}
-		// Unknown scalar: observe-drop (identical outcome to the struct gate;
-		// logged so operators see what clients are sending).
-		slog.Info("admission: observe-dropped unknown scalar param",
-			"protocol", source, "param", k)
+		// Unmodeled field, any shape (scalar, object, array, null): carry it
+		// verbatim; the outbound checkpoint forwards or strips it.
+		env = carryRawParam(env, source, k, v)
 	}
 
 	if source == "anthropic" && strings.TrimSpace(betaHeader) != "" {
+		// Open list: every token is carried, deduped. No whitelist — the set
+		// changes with each client release and the upstream is the authority
+		// on which betas it takes.
 		tokens := ParseBetaTokens(betaHeader)
-		for _, tok := range tokens {
-			if !allowedBetaTokens[tok] {
-				return nil, &AdmissionError{Param: tok, Reason: "beta_token_not_allowed"}
-			}
-		}
-		// All tokens whitelisted (not reachable while the whitelist is empty,
-		// but the plumbing is the deliverable): record the deduped header.
 		if env == nil {
 			env = &domain.ProtocolExtensions{SourceProtocol: source}
 		}
 		env.Headers = map[string]string{"anthropic-beta": strings.Join(tokens, ",")}
 	}
 	return env, nil
+}
+
+// SourceResponses is the inbound protocol of /v1/responses.
+const SourceResponses = "responses"
+
+// modeledFields lists a request struct's top-level JSON names, read off the
+// struct itself so a hand-kept table cannot drift from it.
+func modeledFields(v any) map[string]bool {
+	out := map[string]bool{}
+	t := reflect.TypeOf(v)
+	for i := 0; i < t.NumField(); i++ {
+		tag, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if tag != "" && tag != "-" {
+			out[tag] = true
+		}
+	}
+	return out
+}
+
+// responsesModeledFields is what domain.ResponsesRequest parses. There is no
+// admission gate on /v1/responses — the enterprise handler forwards the
+// original body to a Responses-capable upstream as it is — so nothing is
+// validated or rejected there; the list only says which top-level fields the
+// struct gate would drop on a translation.
+var responsesModeledFields = modeledFields(domain.ResponsesRequest{})
+
+// AdmitResponses lists the top-level fields of a Responses request that the
+// gateway does not model, for the unknown-param census. Never rejects; a body
+// that is not a JSON object is the struct unmarshal's to report (nil result).
+func AdmitResponses(rawBody []byte) *domain.ProtocolExtensions {
+	var top map[string]json.RawMessage
+	if len(rawBody) == 0 || json.Unmarshal(rawBody, &top) != nil {
+		return nil
+	}
+	var env *domain.ProtocolExtensions
+	for k, v := range top {
+		if responsesModeledFields[k] {
+			continue
+		}
+		env = carryRawParam(env, SourceResponses, k, v)
+	}
+	return env
+}
+
+// carryRawParam adds one unmodeled top-level field to the envelope's raw
+// carry, keyed by its wire name.
+func carryRawParam(env *domain.ProtocolExtensions, source, name string, raw json.RawMessage) *domain.ProtocolExtensions {
+	if env == nil {
+		env = &domain.ProtocolExtensions{SourceProtocol: source}
+	}
+	if env.RawParams == nil {
+		env.RawParams = make(map[string]json.RawMessage)
+	}
+	env.RawParams[name] = raw
+	return env
+}
+
+// carrySubParam adds one unmodeled subfield of a registered object param to
+// the raw carry, under "<parent>.<subfield>", and marks it as nested so the
+// outbound bridge puts it back inside its parent on a same-protocol hop.
+func carrySubParam(env *domain.ProtocolExtensions, source, parent, sub string, raw json.RawMessage) *domain.ProtocolExtensions {
+	env = carryRawParam(env, source, parent+"."+sub, raw)
+	if env.NestedParams == nil {
+		env.NestedParams = make(map[string]bool)
+	}
+	env.NestedParams[parent+"."+sub] = true
+	return env
 }
 
 // checkExtensionShape validates a registered dialect param's JSON shape
@@ -337,73 +410,92 @@ func checkExtensionShape(param string, v json.RawMessage, want string) error {
 		if !isJSONNull(v) && json.Unmarshal(v, &s) == nil {
 			return nil
 		}
-	case "output_config":
-		return validateOutputConfig(param, v)
 	}
 	return &AdmissionError{Param: param, Reason: "unsupported_parameter"}
 }
 
-// validateOutputConfig enforces the carry surface: effort (official enum,
-// Phase-1) and format (structured outputs, Phase-2 — object shape only, the
-// upstream owns schema validation; its wire shape is Anthropic's flat
-// {"type":"json_schema","schema"}, which the outbound adapters rewrite for
-// the upstream's own protocol — see OutputConfigForAnthropic / FormatForOpenAI).
-// task_budget stays rejected until its own verification round (server-side
-// pacing state). Unknown subfields are named in the rejection so the client
-// knows exactly what to remove.
-func validateOutputConfig(param string, v json.RawMessage) error {
+// admitOutputConfig splits an anthropic-inbound output_config object into the
+// subfields the gateway models and everything else. It rejects nothing:
+// whether an upstream takes a value is the upstream's call (operator decision
+// 2026-12-10 — forward, upstream adjudicates).
+//
+//   - Modeled subfields — an effort that is a string, a format that is a
+//     non-empty object — ride the registered carry (envelopeKey). They take
+//     part in routing and translate on a cross-protocol hop: effort becomes
+//     reasoning_effort, format becomes response_format.
+//   - The rest — task_budget, unknown subfields, an effort that is not a
+//     string, a format that is not an object — are unmodeled params like any
+//     other, carried raw under a dotted name. An Anthropic-protocol upstream
+//     gets them back inside output_config; across protocols they are stripped
+//     with an audit record; each is counted in the unknown-param census.
+//   - An output_config that is not an object is one plain unmodeled param. An
+//     empty object carries nothing.
+func admitOutputConfig(env *domain.ProtocolExtensions, name, envelopeKey string, v json.RawMessage) *domain.ProtocolExtensions {
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(v, &fields); err != nil || len(fields) == 0 {
-		return &AdmissionError{Param: param, Reason: "unsupported_parameter"}
+	if json.Unmarshal(v, &fields) != nil || fields == nil {
+		return carryRawParam(env, "anthropic", name, v)
 	}
+	modeled := make(map[string]json.RawMessage, 2)
 	for k, raw := range fields {
-		switch k {
-		case "effort":
-			var effort string
-			if err := json.Unmarshal(raw, &effort); err != nil || !allowedEfforts[effort] {
-				return &AdmissionError{Param: param + ".effort", Reason: "invalid_value", Detail: effort}
-			}
-		case "format":
-			var probe map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &probe); err != nil || len(probe) == 0 {
-				return &AdmissionError{Param: param + ".format", Reason: "invalid_value", Detail: "object required"}
-			}
+		switch {
+		case k == "effort" && isJSONString(raw), k == "format" && isJSONObject(raw):
+			modeled[k] = raw
 		default:
-			return &AdmissionError{Param: param + "." + k, Reason: "unsupported_parameter"}
+			env = carrySubParam(env, "anthropic", name, k, raw)
 		}
 	}
-	return nil
+	if len(modeled) == 0 {
+		return env
+	}
+	if env == nil {
+		env = &domain.ProtocolExtensions{SourceProtocol: "anthropic"}
+	}
+	if env.Params == nil {
+		env.Params = make(map[string]json.RawMessage)
+	}
+	if merged, err := json.Marshal(modeled); err == nil {
+		env.Params[envelopeKey] = merged
+	}
+	return env
+}
+
+// isJSONString reports a JSON string; a null unmarshals into "" without error
+// and is not one.
+func isJSONString(raw json.RawMessage) bool {
+	var s string
+	return !isJSONNull(raw) && json.Unmarshal(raw, &s) == nil
+}
+
+func isJSONObject(raw json.RawMessage) bool {
+	var probe map[string]json.RawMessage
+	return json.Unmarshal(raw, &probe) == nil && len(probe) > 0
 }
 
 // admitReasoningObject admits the Responses-style `reasoning` object on the
-// openai chat-completions surface. Clients increasingly send it there although
-// chat completions spells the same control `reasoning_effort`; the two efforts
-// are one parameter, so reasoning.effort is treated EXACTLY as
-// reasoning_effort:
-//   - envelope-ized into anthropic.output_config for anthropic upstreams (same
-//     rule as the native param: shared-enum values only), and
+// openai chat-completions surface. reasoning.effort is reasoning_effort by
+// another name:
 //   - published under EnvelopeReasoningEffort for the handler to lift into the
-//     native field (LiftReasoningEffort).
+//     native field (LiftReasoningEffort), and
+//   - envelope-ized into anthropic.output_config for anthropic upstreams (same
+//     rule as the native param: values with an anthropic pair only).
 //
-// Conflict rule (OpenRouter-compatible): both sent and equal → pass; both sent
-// and different → reject. Any other subfield (summary, max_tokens, exclude,
-// enabled…) has no chat-completions equivalent and changes thinking volume or
-// spend, so it is rejected BY NAME rather than dropped.
+// Every other subfield (summary, max_tokens, exclude, enabled…) is an
+// unmodeled param carried raw under its dotted name, for the upstream to
+// judge. A reasoning value that is not an object, or an effort that is not a
+// string, has nothing to lift and is carried as sent.
+//
+// The one rejection left is the conflict (OpenRouter-compatible rule): both
+// reasoning.effort and reasoning_effort present with different values. Two
+// client fields that disagree is the client's inconsistency to fix, not the
+// upstream's to adjudicate.
 func admitReasoningObject(env *domain.ProtocolExtensions, top map[string]json.RawMessage, v json.RawMessage) (*domain.ProtocolExtensions, *AdmissionError) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(v, &fields); err != nil || fields == nil {
-		return nil, &AdmissionError{Param: "reasoning", Reason: "unsupported_parameter"}
+		return carryRawParam(env, "openai", "reasoning", v), nil
 	}
-	keys := make([]string, 0, len(fields))
-	for k := range fields {
-		keys = append(keys, k)
-	}
-	// Sorted so a body with several unadmitted subfields always names the
-	// same one (map iteration order is random).
-	sort.Strings(keys)
-	for _, k := range keys {
+	for k, raw := range fields {
 		if k != "effort" {
-			return nil, &AdmissionError{Param: "reasoning." + k, Reason: "unsupported_parameter"}
+			env = carrySubParam(env, "openai", "reasoning", k, raw)
 		}
 	}
 	raw, ok := fields["effort"]
@@ -412,7 +504,7 @@ func admitReasoningObject(env *domain.ProtocolExtensions, top map[string]json.Ra
 	}
 	var effort string
 	if err := json.Unmarshal(raw, &effort); err != nil {
-		return nil, &AdmissionError{Param: "reasoning.effort", Reason: "invalid_value", Detail: string(raw)}
+		return carrySubParam(env, "openai", "reasoning", "effort", raw), nil
 	}
 	if effort == "" {
 		return env, nil
@@ -599,20 +691,4 @@ func ParseBetaTokens(header string) []string {
 		out = append(out, tok)
 	}
 	return out
-}
-
-// isStructuredJSON reports whether the raw value is an object or array — the
-// shape tier that can introduce execution/billing semantics (F-1 tiering).
-func isStructuredJSON(v json.RawMessage) bool {
-	for _, b := range v {
-		switch b {
-		case ' ', '\t', '\r', '\n':
-			continue
-		case '{', '[':
-			return true
-		default:
-			return false
-		}
-	}
-	return false
 }

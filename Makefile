@@ -1,4 +1,4 @@
-.PHONY: build run test test-ci test-e2e test-g0-eval test-usage-soak test-integration test-integration-oceanbase lint fmt fmt-check clean release release-snapshot changelog
+.PHONY: build run test test-ci test-e2e test-g0-eval test-usage-soak test-integration lint fmt fmt-check clean release release-snapshot changelog
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
@@ -37,15 +37,12 @@ test-usage-soak:
 test-g0-eval:
 	BEHAVIOR_G0_EVAL=1 go test -count=1 -run 'TestG0' -v -timeout 20m ./internal/behavior/
 
+# The integration-tagged tests in internal/dialect, against the throwaway
+# PostgreSQL that deployments/docker-compose.test.yaml starts.
 test-integration:
 	docker compose -f deployments/docker-compose.test.yaml up -d --wait
 	go test -tags=integration ./internal/dialect/ -v -timeout 120s
 	docker compose -f deployments/docker-compose.test.yaml down -v
-
-test-integration-oceanbase:
-	docker compose -f deployments/docker-compose.oceanbase.yaml up -d --wait
-	go test -tags=integration ./internal/dialect/ -v -run TestOceanBase -timeout 120s
-	docker compose -f deployments/docker-compose.oceanbase.yaml down -v
 
 lint:
 	golangci-lint run

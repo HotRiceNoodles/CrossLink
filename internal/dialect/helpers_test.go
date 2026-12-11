@@ -1,259 +1,159 @@
 package dialect
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+// KingbaseES delegates every SQL-shaping helper to the PostgreSQL dialect, so
+// each test holds both to the same expectation.
 
 func TestDateTrunc(t *testing.T) {
 	pg := &PostgresDialect{}
-	sqlite := &SQLiteDialect{}
-	mysql := &MySQLDialect{}
+	kingbase := &KingbaseDialect{pg: pg}
 
 	tests := []struct {
 		name        string
 		granularity string
 		column      string
-		pgWant      string
-		sqliteWant  string
-		mysqlWant   string
+		want        string
 	}{
 		{
 			name:        "day granularity",
 			granularity: "day",
 			column:      "created_at",
-			pgWant:      "date_trunc('day', created_at)",
-			sqliteWant:  "DATE(created_at)",
-			mysqlWant:   "DATE(created_at)",
+			want:        "date_trunc('day', created_at)",
 		},
 		{
 			name:        "hour granularity",
 			granularity: "hour",
 			column:      "created_at",
-			pgWant:      "date_trunc('hour', created_at)",
-			sqliteWant:  "strftime('%Y-%m-%d %H:00:00', created_at)",
-			mysqlWant:   "DATE_FORMAT(created_at, '%Y-%m-%d %H:00:00')",
+			want:        "date_trunc('hour', created_at)",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pg.DateTrunc(tt.granularity, tt.column); got != tt.pgWant {
-				t.Errorf("PostgresDialect.DateTrunc() = %q, want %q", got, tt.pgWant)
-			}
-			if got := sqlite.DateTrunc(tt.granularity, tt.column); got != tt.sqliteWant {
-				t.Errorf("SQLiteDialect.DateTrunc() = %q, want %q", got, tt.sqliteWant)
-			}
-			if got := mysql.DateTrunc(tt.granularity, tt.column); got != tt.mysqlWant {
-				t.Errorf("MySQLDialect.DateTrunc() = %q, want %q", got, tt.mysqlWant)
-			}
+			assert.Equal(t, tt.want, pg.DateTrunc(tt.granularity, tt.column), "PostgresDialect.DateTrunc()")
+			assert.Equal(t, tt.want, kingbase.DateTrunc(tt.granularity, tt.column), "KingbaseDialect.DateTrunc()")
 		})
 	}
 }
 
 func TestDateFormat(t *testing.T) {
 	pg := &PostgresDialect{}
-	sqlite := &SQLiteDialect{}
-	mysql := &MySQLDialect{}
+	kingbase := &KingbaseDialect{pg: pg}
 
 	tests := []struct {
-		name       string
-		column     string
-		format     string
-		pgWant     string
-		sqliteWant string
-		mysqlWant  string
+		name   string
+		column string
+		format string
+		want   string
 	}{
 		{
-			name:       "year-month format",
-			column:     "created_at",
-			format:     "%Y-%m",
-			pgWant:     "TO_CHAR(created_at, 'YYYY-MM')",
-			sqliteWant: "strftime('%Y-%m', created_at)",
-			mysqlWant:  "DATE_FORMAT(created_at, '%Y-%m')",
+			name:   "year-month format",
+			column: "created_at",
+			format: "%Y-%m",
+			want:   "TO_CHAR(created_at, 'YYYY-MM')",
 		},
 		{
-			name:       "full date format",
-			column:     "ts",
-			format:     "%Y-%m-%d",
-			pgWant:     "TO_CHAR(ts, 'YYYY-MM-DD')",
-			sqliteWant: "strftime('%Y-%m-%d', ts)",
-			mysqlWant:  "DATE_FORMAT(ts, '%Y-%m-%d')",
+			name:   "full date format",
+			column: "ts",
+			format: "%Y-%m-%d",
+			want:   "TO_CHAR(ts, 'YYYY-MM-DD')",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pg.DateFormat(tt.column, tt.format); got != tt.pgWant {
-				t.Errorf("PostgresDialect.DateFormat() = %q, want %q", got, tt.pgWant)
-			}
-			if got := sqlite.DateFormat(tt.column, tt.format); got != tt.sqliteWant {
-				t.Errorf("SQLiteDialect.DateFormat() = %q, want %q", got, tt.sqliteWant)
-			}
-			if got := mysql.DateFormat(tt.column, tt.format); got != tt.mysqlWant {
-				t.Errorf("MySQLDialect.DateFormat() = %q, want %q", got, tt.mysqlWant)
-			}
+			assert.Equal(t, tt.want, pg.DateFormat(tt.column, tt.format), "PostgresDialect.DateFormat()")
+			assert.Equal(t, tt.want, kingbase.DateFormat(tt.column, tt.format), "KingbaseDialect.DateFormat()")
 		})
 	}
 }
 
 func TestILike(t *testing.T) {
 	pg := &PostgresDialect{}
-	sqlite := &SQLiteDialect{}
-	mysql := &MySQLDialect{}
+	kingbase := &KingbaseDialect{pg: pg}
 
-	pgGot := pg.ILike("name", "?")
-	if pgGot != "name ILIKE ?" {
-		t.Errorf("PostgresDialect.ILike() = %q, want %q", pgGot, "name ILIKE ?")
-	}
-
-	sqliteGot := sqlite.ILike("name", "?")
-	if sqliteGot != "name LIKE ?" {
-		t.Errorf("SQLiteDialect.ILike() = %q, want %q", sqliteGot, "name LIKE ?")
-	}
-
-	mysqlGot := mysql.ILike("name", "?")
-	if mysqlGot != "name LIKE ?" {
-		t.Errorf("MySQLDialect.ILike() = %q, want %q", mysqlGot, "name LIKE ?")
-	}
+	assert.Equal(t, "name ILIKE ?", pg.ILike("name", "?"), "PostgresDialect.ILike()")
+	assert.Equal(t, "name ILIKE ?", kingbase.ILike("name", "?"), "KingbaseDialect.ILike()")
 }
 
 func TestJSONMergePatch(t *testing.T) {
 	pg := &PostgresDialect{}
-	sqlite := &SQLiteDialect{}
-	mysql := &MySQLDialect{}
+	kingbase := &KingbaseDialect{pg: pg}
 
-	pgGot := pg.JSONMergePatch("extra_config", "'{\"key\":\"val\"}'")
-	wantPG := "COALESCE(extra_config::jsonb, '{}') || '{\"key\":\"val\"}'::jsonb"
-	if pgGot != wantPG {
-		t.Errorf("PostgresDialect.JSONMergePatch() = %q, want %q", pgGot, wantPG)
-	}
-
-	sqliteGot := sqlite.JSONMergePatch("extra_config", "'{\"key\":\"val\"}'")
-	wantSQLite := "json_patch(COALESCE(extra_config, '{}'), '{\"key\":\"val\"}')"
-	if sqliteGot != wantSQLite {
-		t.Errorf("SQLiteDialect.JSONMergePatch() = %q, want %q", sqliteGot, wantSQLite)
-	}
-
-	mysqlGot := mysql.JSONMergePatch("extra_config", "'{\"key\":\"val\"}'")
-	wantMySQL := "JSON_MERGE_PATCH(COALESCE(extra_config, '{}'), '{\"key\":\"val\"}')"
-	if mysqlGot != wantMySQL {
-		t.Errorf("MySQLDialect.JSONMergePatch() = %q, want %q", mysqlGot, wantMySQL)
-	}
+	want := `COALESCE(extra_config::jsonb, '{}') || '{"key":"val"}'::jsonb`
+	assert.Equal(t, want, pg.JSONMergePatch("extra_config", `'{"key":"val"}'`), "PostgresDialect.JSONMergePatch()")
+	assert.Equal(t, want, kingbase.JSONMergePatch("extra_config", `'{"key":"val"}'`), "KingbaseDialect.JSONMergePatch()")
 }
 
-// TestDialectInterface ensures all dialects satisfy the Dialect interface
-// with the new helper methods.
+// TestDialectInterface ensures both dialects satisfy the Dialect interface with
+// the helper methods.
 func TestDialectInterface(t *testing.T) {
 	var _ Dialect = &PostgresDialect{}
-	var _ Dialect = &SQLiteDialect{}
-	var _ Dialect = &MySQLDialect{}
 	var _ Dialect = &KingbaseDialect{pg: &PostgresDialect{}}
-	var _ Dialect = &OceanBaseDialect{MySQLDialect: &MySQLDialect{}}
 }
 
 func TestConditionalCount(t *testing.T) {
 	pg := &PostgresDialect{}
-	sqlite := &SQLiteDialect{}
-	mysql := &MySQLDialect{}
 	kingbase := &KingbaseDialect{pg: pg}
-	oceanbase := &OceanBaseDialect{MySQLDialect: mysql}
 
 	tests := []struct {
-		name       string
-		column     string
-		value      string
-		pgWant     string
-		sqliteWant string
-		mysqlWant  string
+		name   string
+		column string
+		value  string
+		want   string
 	}{
 		{
-			name:       "status column",
-			column:     "status",
-			value:      "'success'",
-			pgWant:     "COUNT(*) FILTER (WHERE status = 'success')",
-			sqliteWant: "SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END)",
-			mysqlWant:  "SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END)",
+			name:   "status column",
+			column: "status",
+			value:  "'success'",
+			want:   "COUNT(*) FILTER (WHERE status = 'success')",
 		},
 		{
-			name:       "blocked_by column",
-			column:     "blocked_by",
-			value:      "'guardrail'",
-			pgWant:     "COUNT(*) FILTER (WHERE blocked_by = 'guardrail')",
-			sqliteWant: "SUM(CASE WHEN blocked_by = 'guardrail' THEN 1 ELSE 0 END)",
-			mysqlWant:  "SUM(CASE WHEN blocked_by = 'guardrail' THEN 1 ELSE 0 END)",
+			name:   "blocked_by column",
+			column: "blocked_by",
+			value:  "'guardrail'",
+			want:   "COUNT(*) FILTER (WHERE blocked_by = 'guardrail')",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pg.ConditionalCount(tt.column, tt.value); got != tt.pgWant {
-				t.Errorf("PostgresDialect.ConditionalCount() = %q, want %q", got, tt.pgWant)
-			}
-			if got := sqlite.ConditionalCount(tt.column, tt.value); got != tt.sqliteWant {
-				t.Errorf("SQLiteDialect.ConditionalCount() = %q, want %q", got, tt.sqliteWant)
-			}
-			if got := mysql.ConditionalCount(tt.column, tt.value); got != tt.mysqlWant {
-				t.Errorf("MySQLDialect.ConditionalCount() = %q, want %q", got, tt.mysqlWant)
-			}
-			// KingbaseES delegates to PG
-			if got := kingbase.ConditionalCount(tt.column, tt.value); got != tt.pgWant {
-				t.Errorf("KingbaseDialect.ConditionalCount() = %q, want %q", got, tt.pgWant)
-			}
-			// OceanBase delegates to MySQL
-			if got := oceanbase.ConditionalCount(tt.column, tt.value); got != tt.mysqlWant {
-				t.Errorf("OceanBaseDialect.ConditionalCount() = %q, want %q", got, tt.mysqlWant)
-			}
+			assert.Equal(t, tt.want, pg.ConditionalCount(tt.column, tt.value), "PostgresDialect.ConditionalCount()")
+			assert.Equal(t, tt.want, kingbase.ConditionalCount(tt.column, tt.value), "KingbaseDialect.ConditionalCount()")
 		})
 	}
 }
 
 func TestCastFloat(t *testing.T) {
 	pg := &PostgresDialect{}
-	sqlite := &SQLiteDialect{}
-	mysql := &MySQLDialect{}
 	kingbase := &KingbaseDialect{pg: pg}
-	oceanbase := &OceanBaseDialect{MySQLDialect: mysql}
 
 	tests := []struct {
-		name       string
-		expr       string
-		pgWant     string
-		sqliteWant string
-		mysqlWant  string
+		name string
+		expr string
+		want string
 	}{
 		{
-			name:       "simple expression",
-			expr:       "SUM(duration)",
-			pgWant:     "SUM(duration)::float",
-			sqliteWant: "CAST(SUM(duration) AS DOUBLE)",
-			mysqlWant:  "CAST(SUM(duration) AS DOUBLE)",
+			name: "simple expression",
+			expr: "SUM(duration)",
+			want: "SUM(duration)::float",
 		},
 		{
-			name:       "division expression",
-			expr:       "total_count / 100.0",
-			pgWant:     "total_count / 100.0::float",
-			sqliteWant: "CAST(total_count / 100.0 AS DOUBLE)",
-			mysqlWant:  "CAST(total_count / 100.0 AS DOUBLE)",
+			name: "division expression",
+			expr: "total_count / 100.0",
+			want: "total_count / 100.0::float",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := pg.CastFloat(tt.expr); got != tt.pgWant {
-				t.Errorf("PostgresDialect.CastFloat() = %q, want %q", got, tt.pgWant)
-			}
-			if got := sqlite.CastFloat(tt.expr); got != tt.sqliteWant {
-				t.Errorf("SQLiteDialect.CastFloat() = %q, want %q", got, tt.sqliteWant)
-			}
-			if got := mysql.CastFloat(tt.expr); got != tt.mysqlWant {
-				t.Errorf("MySQLDialect.CastFloat() = %q, want %q", got, tt.mysqlWant)
-			}
-			// KingbaseES delegates to PG
-			if got := kingbase.CastFloat(tt.expr); got != tt.pgWant {
-				t.Errorf("KingbaseDialect.CastFloat() = %q, want %q", got, tt.pgWant)
-			}
-			// OceanBase delegates to MySQL
-			if got := oceanbase.CastFloat(tt.expr); got != tt.mysqlWant {
-				t.Errorf("OceanBaseDialect.CastFloat() = %q, want %q", got, tt.mysqlWant)
-			}
+			assert.Equal(t, tt.want, pg.CastFloat(tt.expr), "PostgresDialect.CastFloat()")
+			assert.Equal(t, tt.want, kingbase.CastFloat(tt.expr), "KingbaseDialect.CastFloat()")
 		})
 	}
 }

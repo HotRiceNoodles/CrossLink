@@ -21,7 +21,6 @@ func readStatsTimezoneOverride(cfg *config.Config) (string, error) {
 		Password:        cfg.Database.Password,
 		DBName:          cfg.Database.DBName,
 		SSLMode:         cfg.Database.SSLMode,
-		SQLitePath:      cfg.Database.SQLitePath,
 		Timezone:        "",
 		MaxOpenConns:    cfg.Database.MaxOpenConns,
 		MaxIdleConns:    cfg.Database.MaxIdleConns,

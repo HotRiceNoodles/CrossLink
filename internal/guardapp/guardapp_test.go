@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,30 +45,23 @@ func newTestApp(t *testing.T) (*gorm.DB, *repository.GuardTokenRepo, *tokenCache
 	return db, repo, cache, NewIngestTokenService(repo, cache)
 }
 
-// migrateSQLiteChain 按序执行 migrations/sqlite/*.up.sql（与 dialect 包迁
-// 移测试同一套拆分规则：无触发器/存储过程，按 ";\n" 切分安全）。
+// migrateSQLiteChain 执行 testschema/000_baseline.up.sql —— 2026-12-10 方言
+// 收敛（docs/adr/005-postgresql-only-database.md）后官方 sqlite 迁移链随方言
+// 退役；这份基线是该链全量 up 的扁平快照（生成即冻结：每条均为幂等的
+// CREATE IF NOT EXISTS / ADD COLUMN 形式，按 ";\n" 切分安全），单元测试继续
+// 跑与生产同构的真实 schema（AutoMigrate 的 DATETIME 时间列会掩盖共享表
+// TEXT 时间列扫描问题——2026-10-27 真机启动正栽在这上面）。迁移链回归
+// （升级路径）由 dialect/dialecttest 在真实 PostgreSQL scratch 上覆盖；
+// 此文件只承担 schema 形状。
 func migrateSQLiteChain(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	entries, err := os.ReadDir("../../migrations/sqlite")
+	raw, err := os.ReadFile("testschema/000_baseline.up.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var files []string
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".up.sql") {
-			files = append(files, e.Name())
-		}
-	}
-	sort.Strings(files)
-	for _, f := range files {
-		raw, err := os.ReadFile("../../migrations/sqlite/" + f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, stmt := range splitSQL(string(raw)) {
-			if err := db.Exec(stmt).Error; err != nil {
-				t.Fatalf("%s: %v\nstatement: %.200s", f, err, stmt)
-			}
+	for _, stmt := range splitSQL(string(raw)) {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("baseline: %v\nstatement: %.200s", err, stmt)
 		}
 	}
 }
@@ -109,15 +101,25 @@ func TestBootstrapSeedsIdempotently(t *testing.T) {
 		t.Fatalf("seed counts: roles=%d users=%d orgs=%d", roleCount, userCount, orgCount)
 	}
 
-	// admin 权限齐备（ValidActions 全量）
+	// admin 权限齐备（ValidActions 全量）。迁移链也会为 admin 种
+	// ValidActions 之外的动作位（如 toolset:list——Pro 档动作刻意不进
+	// ValidActions），因此断言为超集而非精确计数。
 	adminRoleID, err := roleIDByName(db, model.RoleAdmin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var permCount int64
-	db.Model(&model.RolePermission{}).Where("role_id = ?", adminRoleID).Count(&permCount)
-	if permCount != int64(len(model.ValidActions)) {
-		t.Fatalf("admin permissions: got %d want %d", permCount, len(model.ValidActions))
+	var adminPerms []model.RolePermission
+	if err := db.Where("role_id = ?", adminRoleID).Find(&adminPerms).Error; err != nil {
+		t.Fatal(err)
+	}
+	have := make(map[string]bool, len(adminPerms))
+	for _, p := range adminPerms {
+		have[p.Action] = true
+	}
+	for action := range model.ValidActions {
+		if !have[action] {
+			t.Fatalf("admin missing action %q (got %d permissions)", action, len(adminPerms))
+		}
 	}
 
 	// 幂等：重复 Bootstrap 不再创建

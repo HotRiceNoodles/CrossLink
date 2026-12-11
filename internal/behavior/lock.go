@@ -19,7 +19,7 @@ import (
 //   - fence 单调递增，仅代际记录与诊断；不参与写入校验（明示取舍，规划 §5.3 的
 //     逐写类检测/恢复表承担正确性）。
 //
-// SQLite 单写者天然串行化；MySQL/PG 依赖语句级原子性与行锁。
+// SQLite 单写者天然串行化；PG 依赖语句级原子性与行锁。
 
 // NewOwnerToken 生成随机的持有者令牌。
 func NewOwnerToken() string {
@@ -62,7 +62,7 @@ func AcquireJobLock(ctx context.Context, db *gorm.DB, job, owner string, lease t
 	return 1, true, nil
 }
 
-// readFence 读回自己刚抢到的租约代际（UPDATE 无法返回新值，MySQL 无 RETURNING）。
+// readFence 读回自己刚抢到的租约代际（UPDATE 无法返回新值）。
 // 竞态安全：owner_token 归自己之后，只有自己的 Release 会改行。
 func readFence(ctx context.Context, db *gorm.DB, job, owner string) (int64, bool, error) {
 	var row model.BehaviorJobLock

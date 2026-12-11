@@ -167,8 +167,7 @@ func TestPreflight_ReportsAllErrorsSorted(t *testing.T) {
 
 // Connection passwords left empty are what the passwordless development
 // compose files run with, so they are a warning — said out loud, never an
-// error — and the report still passes. The value is never printed, and SQLite
-// has no password to report on.
+// error — and the report still passes. The value is never printed.
 func TestPreflight_EmptyConnectionPasswordsWarn(t *testing.T) {
 	cfg := goodConfig()
 	r := Preflight(cfg)
@@ -192,11 +191,6 @@ func TestPreflight_EmptyConnectionPasswordsWarn(t *testing.T) {
 	if text := PreflightFormatText(r); strings.Contains(text, "s3cret") {
 		t.Fatalf("the report printed a password:\n%s", text)
 	}
-
-	cfg.Database = DatabaseConfig{Driver: "sqlite", SQLitePath: "/data/x.db"}
-	if c := findCheck(Preflight(cfg), "CL_DATABASE_PASSWORD"); c != nil {
-		t.Fatalf("sqlite has no database password, got %+v", c)
-	}
 }
 
 func TestPreflight_NilConfig(t *testing.T) {
@@ -207,17 +201,17 @@ func TestPreflight_NilConfig(t *testing.T) {
 }
 
 func TestPreflight_ConnectivityVariants(t *testing.T) {
-	// sqlite without a path is an error; with a path it passes.
-	cfg := goodConfig()
-	cfg.Database = DatabaseConfig{Driver: "sqlite"}
-	if r := Preflight(cfg); r.Pass {
-		t.Fatal("sqlite without path must fail")
-	}
-	cfg.Database.SQLitePath = "/data/x.db"
-	if r := Preflight(cfg); !r.Pass {
-		t.Fatalf("sqlite with path must pass:\n%s", PreflightFormatText(r))
+	// A driver earlier releases accepted no longer has a connection line at
+	// all: preflight fails on it before the server reaches dialect.New.
+	for _, driver := range []string{"mysql", "oceanbase", "sqlite"} {
+		cfg := goodConfig()
+		cfg.Database = DatabaseConfig{Driver: driver}
+		if r := Preflight(cfg); r.Pass {
+			t.Fatalf("retired driver %q must fail:\n%s", driver, PreflightFormatText(r))
+		}
 	}
 	// Unknown driver.
+	cfg := goodConfig()
 	cfg.Database = DatabaseConfig{Driver: "oracle"}
 	if r := Preflight(cfg); r.Pass {
 		t.Fatal("unknown driver must fail")

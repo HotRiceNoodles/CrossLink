@@ -253,9 +253,28 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 	}
 }
 
-// buildCacheKey generates a deterministic cache key from the request path, body, and caller identity.
+// carriedBetaTokens returns the anthropic-beta value admission carries on the
+// request's envelope ("" when none): the open inbound list forwards every
+// token to the upstream, in this normalized form — trimmed, deduped.
+func carriedBetaTokens(c *gin.Context) string {
+	if v, ok := c.Get(AdmissionEnvelopeKey); ok {
+		if ext, valid := v.(*domain.ProtocolExtensions); valid && ext != nil {
+			return ext.Headers["anthropic-beta"]
+		}
+	}
+	return ""
+}
+
+// buildCacheKey generates a deterministic cache key from the request path, body, caller identity,
+// and the carried anthropic-beta tokens.
 // Excludes non-semantic fields: stream, stream_options, user.
 // Includes api_key_id or user_id to prevent cross-user cache poisoning.
+//
+// The beta header is not part of the body, so it rides the key explicitly:
+// tokens can change what the upstream does with an otherwise identical body
+// (context management, 1M context, token accounting), and a response
+// generated under one set must not be served for another. A request without
+// beta tokens keeps its historical key, so existing entries stay valid.
 func buildCacheKey(path string, body []byte, c *gin.Context, cp crypto.CryptoProvider) string {
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(body, &raw) != nil {
@@ -284,6 +303,9 @@ func buildCacheKey(path string, body []byte, c *gin.Context, cp crypto.CryptoPro
 	}
 
 	input := path + "\n" + identity + "\n"
+	if beta := carriedBetaTokens(c); beta != "" {
+		input += "anthropic-beta: " + beta + "\n"
+	}
 	return "cl:cache:" + cp.HashHex(append([]byte(input), canonical...))
 }
 

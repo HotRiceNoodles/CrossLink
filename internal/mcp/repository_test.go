@@ -10,13 +10,14 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"gorm.io/gorm/logger"
 )
 
 var (
 	testDB      *gorm.DB
 	testCtx                     = context.Background()
-	testDialect dialect.Dialect = &dialect.SQLiteDialect{}
+	testDialect dialect.Dialect = dialecttest.SQLite()
 )
 
 // createTestTables creates SQLite-compatible schema for MCPServer.

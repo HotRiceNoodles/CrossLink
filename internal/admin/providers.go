@@ -369,7 +369,7 @@ func (h *ProviderHandler) Delete(c *gin.Context) {
 	// row keeps occupying it — recreating under the same name would fail with
 	// a phantom "already exists" pointing at a row no list shows. Rename the
 	// tombstone (name + "#del#" + id) before the soft delete so the name is
-	// immediately reusable. Portable across all three dialects; no index
+	// immediately reusable. Portable across dialects; no index
 	// change needed. live keeps the registered name: the registry and the
 	// cross-instance remove are keyed by it, not by the tombstone.
 	live := *p

@@ -64,19 +64,16 @@ var demoModels = []string{"mock-sonnet", "mock-gpt4"}
 // signal), and the seeded demo key is mock-only via AllowedModels
 // (enforced by middleware.Auth — it cannot route to billed backends even when
 // real providers exist). So seeding is safe in any environment; we only WARN
-// on conditions that suggest an operator surprise (non-sqlite driver, existing
-// real providers) rather than refusing — refusing would make the demo
-// unrunnable on any non-fresh gateway, defeating its purpose.
+// on conditions that suggest an operator surprise (existing real providers)
+// rather than refusing — refusing would make the demo unrunnable on any
+// non-fresh gateway, defeating its purpose.
 //
 // Idempotent: keyed on provider name + key prefix, so re-runs are a no-op.
-func EnsureDemoSeed(db *gorm.DB, driver, demoAPIKey string, cp crypto.CryptoProvider) error {
+func EnsureDemoSeed(db *gorm.DB, demoAPIKey string, cp crypto.CryptoProvider) error {
 	if demoAPIKey == "" {
 		return errors.New("demo api key is empty")
 	}
 
-	if driver != "sqlite" {
-		slog.Warn("demo mode enabled on non-sqlite database; proceeding (demo key is mock-only)")
-	}
 	var realProviders int64
 	if err := db.Model(&model.Provider{}).Where("adapter_type <> ?", "mock").Count(&realProviders).Error; err != nil {
 		return fmt.Errorf("demo seed: check providers: %w", err)

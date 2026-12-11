@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -440,13 +439,12 @@ func TestFourWay_EnvelopeSurvivesTranslation(t *testing.T) {
 	}
 }
 
-// output_config forwards BY VERSION on a native anthropic upstream, with no
-// allowed_extensions opt-in (operator decision 2026-12-06): configuring the
-// version already says the upstream takes the field. Covers both gates — the
-// candidate filter and the per-candidate param gate — over the real
-// GatewayService loop, translator and adapter. A legacy-version mapping stays
-// gated: the opt-in does not substitute for the version.
-func TestFourWay_OutputConfig_ForwardedByVersionWithoutOptIn(t *testing.T) {
+// output_config forwards to a native anthropic upstream with no
+// allowed_extensions opt-in, whatever the api_version (operator decisions
+// 2026-12-06 and 2026-12-10): whether the upstream takes the field is its
+// call. Covers both gates — the candidate filter and the per-candidate param
+// gate — over the real GatewayService loop, translator and adapter.
+func TestFourWay_OutputConfig_ForwardedWhateverTheVersion(t *testing.T) {
 	t.Parallel()
 	srv, cr, _ := anthropicUpstream(t, http.StatusOK)
 	reg := provider.NewRegistry()
@@ -486,7 +484,7 @@ func TestFourWay_OutputConfig_ForwardedByVersionWithoutOptIn(t *testing.T) {
 		t.Helper()
 		oc, ok := cr.last()["output_config"].(map[string]any)
 		if !ok || oc["effort"] != "high" {
-			t.Fatalf("%s: output_config must reach a 2026-10-21 upstream without opt-in, got %v", lane, cr.last())
+			t.Fatalf("%s: output_config must reach the upstream without opt-in, got %v", lane, cr.last())
 		}
 	}
 
@@ -504,12 +502,13 @@ func TestFourWay_OutputConfig_ForwardedByVersionWithoutOptIn(t *testing.T) {
 
 	before = cr.count()
 	_, err := svc.Chat(context.Background(), effortReq("m-old", false), "", 0)
-	if !errors.Is(err, ErrNoEffortCompatibleRoute) {
-		t.Fatalf("legacy-version route must stay gated, got %v", err)
+	if err != nil {
+		t.Fatalf("a legacy-version route must serve the request, got %v", err)
 	}
-	if cr.count() != before {
-		t.Fatal("a gated request must never reach the upstream")
+	if cr.count() == before {
+		t.Fatal("the legacy-version request never reached the upstream")
 	}
+	assertOnWire("legacy version")
 }
 
 // An anthropic-inbound output_config reaches an OpenAI-compatible upstream

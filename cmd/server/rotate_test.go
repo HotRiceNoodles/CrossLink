@@ -9,13 +9,12 @@ import (
 
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/crypto"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/secret"
-	sqlite "github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
@@ -27,15 +26,15 @@ func keyOfByte(b byte) string {
 	return base64.StdEncoding.EncodeToString(raw)
 }
 
-// seedRotationDB writes a sqlite file holding one provider key under keyA, next to the settings
-// given, and returns the file's path.
-func seedRotationDB(t *testing.T, keyA string, settings ...model.SystemSetting) string {
+// seedRotationDB seeds a scratch PostgreSQL database with one provider key under keyA,
+// next to the settings given, and returns it.
+func seedRotationDB(t *testing.T, keyA string, settings ...model.SystemSetting) *dialecttest.PGDB {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "rotate.db")
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
+	pg := dialecttest.PG(t, dialecttest.NoMigrate())
+	db := pg.DB
+	db.Logger = logger.Default.LogMode(logger.Silent)
 	require.NoError(t, db.AutoMigrate(&model.Provider{}, &model.SystemSetting{}, &guardrail.ReviewService{}, &model.SSOProvider{}))
-	require.NoError(t, db.Exec(`CREATE TABLE mcp_servers (id integer primary key, auth_config json)`).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE mcp_servers (id BIGSERIAL PRIMARY KEY, auth_config JSONB)`).Error)
 	cp := stdCrypto(t)
 	store, err := secret.NewEncryptedDBStore(keyA, cp)
 	require.NoError(t, err)
@@ -47,10 +46,7 @@ func seedRotationDB(t *testing.T, keyA string, settings ...model.SystemSetting) 
 	for _, row := range settings {
 		require.NoError(t, db.Create(&row).Error)
 	}
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	require.NoError(t, sqlDB.Close())
-	return path
+	return pg
 }
 
 func stdCrypto(t *testing.T) crypto.CryptoProvider {
@@ -60,12 +56,17 @@ func stdCrypto(t *testing.T) crypto.CryptoProvider {
 	return cp
 }
 
-// rotateConfig is a deployment on the sqlite file at path whose configuration names cfgKey.
-func rotateConfig(path, cfgKey string) *config.Config {
+// rotateConfig is a deployment on the scratch database pg whose configuration names cfgKey.
+func rotateConfig(pg *dialecttest.PGDB, cfgKey string) *config.Config {
 	cfg := &config.Config{}
 	cfg.Crypto.Mode = "standard"
-	cfg.Database.Driver = "sqlite"
-	cfg.Database.SQLitePath = path
+	cfg.Database.Driver = "postgres"
+	cfg.Database.Host = pg.Cfg.Host
+	cfg.Database.Port = pg.Cfg.Port
+	cfg.Database.User = pg.Cfg.User
+	cfg.Database.Password = pg.Cfg.Password
+	cfg.Database.DBName = pg.Cfg.DBName
+	cfg.Database.SSLMode = pg.Cfg.SSLMode
 	cfg.SecretManager.EncryptionKey = cfgKey
 	return cfg
 }
@@ -78,13 +79,9 @@ type rotateState struct {
 	previousFile string // "" when the file does not exist
 }
 
-func readRotateState(t *testing.T, path, keyFile string) rotateState {
+func readRotateState(t *testing.T, pg *dialecttest.PGDB, keyFile string) rotateState {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	defer sqlDB.Close()
+	db := pg.DB
 
 	st := rotateState{settings: map[string]string{}}
 	var provider model.Provider
@@ -127,16 +124,16 @@ func writeKey(t *testing.T, key string) string {
 // leaves it nowhere but the terminal loses it with the terminal.
 func TestRotate_RefusesToRunWithoutAKeyFile(t *testing.T) {
 	keyA := keyOfByte(0xAA)
-	path := seedRotationDB(t, keyA)
+	pg := seedRotationDB(t, keyA)
 
-	require.Error(t, rotate(rotateConfig(path, keyA), rotateOptions{}, &strings.Builder{}), "no key file at all")
-	require.Error(t, rotate(rotateConfig(path, keyA), rotateOptions{keyFile: "a", keyOut: "b"}, &strings.Builder{}), "two key files")
+	require.Error(t, rotate(rotateConfig(pg, keyA), rotateOptions{}, &strings.Builder{}), "no key file at all")
+	require.Error(t, rotate(rotateConfig(pg, keyA), rotateOptions{keyFile: "a", keyOut: "b"}, &strings.Builder{}), "two key files")
 
 	// A check needs no file, and writes nothing.
 	var out strings.Builder
-	require.NoError(t, rotate(rotateConfig(path, keyA), rotateOptions{dryRun: true}, &out))
+	require.NoError(t, rotate(rotateConfig(pg, keyA), rotateOptions{dryRun: true}, &out))
 	assert.Contains(t, out.String(), "nothing was written")
-	st := readRotateState(t, path, "")
+	st := readRotateState(t, pg, "")
 	assert.Equal(t, "sk-provider", opensWith(t, keyA, st.apiKey), "the provider key must still open under the active key")
 	assert.NotContains(t, st.settings, secret.KeyEncryptionRotatedAt)
 }
@@ -145,13 +142,13 @@ func TestRotate_RefusesToRunWithoutAKeyFile(t *testing.T) {
 // and gives the database no copy.
 func TestRotate_LeavesNoKeyInTheDatabaseWhenTheConfigurationHoldsIt(t *testing.T) {
 	keyA, keyB := keyOfByte(0xAA), keyOfByte(0xBB)
-	path := seedRotationDB(t, keyA)
+	pg := seedRotationDB(t, keyA)
 	keyFile := writeKey(t, keyB)
 
 	var out strings.Builder
-	require.NoError(t, rotate(rotateConfig(path, keyA), rotateOptions{keyFile: keyFile}, &out))
+	require.NoError(t, rotate(rotateConfig(pg, keyA), rotateOptions{keyFile: keyFile}, &out))
 
-	st := readRotateState(t, path, keyFile)
+	st := readRotateState(t, pg, keyFile)
 	assert.NotContains(t, st.settings, secret.KeyEncryption)
 	assert.NotContains(t, st.settings, secret.KeyEncryptionPrevious)
 	assert.Regexp(t, `^\d{4}-\d{2}-\d{2}T`, st.settings[secret.KeyEncryptionRotatedAt], "the rotation is recorded by its time only")
@@ -165,13 +162,13 @@ func TestRotate_LeavesNoKeyInTheDatabaseWhenTheConfigurationHoldsIt(t *testing.T
 // configuration. It still does afterwards, so the next process started finds it.
 func TestRotate_RefreshesTheKeyTheDatabaseAlreadyRecords(t *testing.T) {
 	keyA, keyB := keyOfByte(0xAA), keyOfByte(0xBB)
-	path := seedRotationDB(t, keyA, model.SystemSetting{Key: secret.KeyEncryption, Value: keyA})
+	pg := seedRotationDB(t, keyA, model.SystemSetting{Key: secret.KeyEncryption, Value: keyA})
 	keyFile := writeKey(t, keyB)
 
 	var out strings.Builder
-	require.NoError(t, rotate(rotateConfig(path, ""), rotateOptions{keyFile: keyFile}, &out))
+	require.NoError(t, rotate(rotateConfig(pg, ""), rotateOptions{keyFile: keyFile}, &out))
 
-	st := readRotateState(t, path, keyFile)
+	st := readRotateState(t, pg, keyFile)
 	assert.Equal(t, keyB, st.settings[secret.KeyEncryption])
 	assert.Equal(t, keyA, st.settings[secret.KeyEncryptionPrevious])
 	assert.Equal(t, "sk-provider", opensWith(t, keyB, st.apiKey))
@@ -180,13 +177,13 @@ func TestRotate_RefreshesTheKeyTheDatabaseAlreadyRecords(t *testing.T) {
 
 func TestRotate_GeneratesTheKeyIntoTheFile(t *testing.T) {
 	keyA := keyOfByte(0xAA)
-	path := seedRotationDB(t, keyA)
+	pg := seedRotationDB(t, keyA)
 	keyOut := filepath.Join(t.TempDir(), "generated.key")
 
 	var out strings.Builder
-	require.NoError(t, rotate(rotateConfig(path, keyA), rotateOptions{keyOut: keyOut}, &out))
+	require.NoError(t, rotate(rotateConfig(pg, keyA), rotateOptions{keyOut: keyOut}, &out))
 
-	st := readRotateState(t, path, keyOut)
+	st := readRotateState(t, pg, keyOut)
 	assert.NotEmpty(t, st.keyFile, "the generated key was not written to the file")
 	assert.Equal(t, "sk-provider", opensWith(t, st.keyFile, st.apiKey), "the stored secrets must open under the generated key")
 	assert.Equal(t, keyA, st.previousFile)
@@ -200,15 +197,15 @@ func TestRotate_GeneratesTheKeyIntoTheFile(t *testing.T) {
 
 func TestRotate_DryRunWritesNothing(t *testing.T) {
 	keyA := keyOfByte(0xAA)
-	path := seedRotationDB(t, keyA)
+	pg := seedRotationDB(t, keyA)
 	keyOut := filepath.Join(t.TempDir(), "generated.key")
 
 	var out strings.Builder
-	require.NoError(t, rotate(rotateConfig(path, keyA), rotateOptions{dryRun: true, keyOut: keyOut}, &out))
+	require.NoError(t, rotate(rotateConfig(pg, keyA), rotateOptions{dryRun: true, keyOut: keyOut}, &out))
 
 	_, err := os.Stat(keyOut)
 	assert.True(t, os.IsNotExist(err), "a check must not write the key file")
-	st := readRotateState(t, path, keyOut)
+	st := readRotateState(t, pg, keyOut)
 	assert.Equal(t, "sk-provider", opensWith(t, keyA, st.apiKey))
 	assert.NotContains(t, st.settings, secret.KeyEncryptionRotatedAt)
 	assert.Contains(t, out.String(), "nothing was written")

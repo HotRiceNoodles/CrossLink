@@ -16,8 +16,7 @@ import (
 // 2026-11-29T16:00Z. Read as UTC dates instead, the range would slide eight
 // hours into the future.
 func TestAuditLogRepo_DateRange_FollowsTheStatisticsTimezone(t *testing.T) {
-	db, dia, cleanup := setupAuditSQLiteTestDB(t)
-	defer cleanup()
+	db, dia := setupAuditPGDB(t)
 	repo := NewAuditLogRepo(db, dia)
 	SetStatsLocation(time.FixedZone("UTC+8", 8*3600))
 	t.Cleanup(func() { SetStatsLocation(nil) })

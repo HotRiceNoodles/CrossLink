@@ -13,14 +13,13 @@ import (
 
 // 幂等 upsert 的方言分支（规划冻结 v4.0 D9）。
 //
-// 冲突目标只用简单唯一键列，三种语法均为各自标准形态：
+// 冲突目标只用简单唯一键列，两种语法均为各自标准形态：
 //
 //	postgres/kingbase: INSERT ... ON CONFLICT (cols) DO UPDATE SET c = EXCLUDED.c
-//	mysql:             INSERT ... ON DUPLICATE KEY UPDATE c = VALUES(c)
 //	sqlite:            INSERT ... ON CONFLICT (cols) DO UPDATE SET c = excluded.c
 //
 // 占位符：pg 系用 $N（DataLens 的教训——gorm 原生 SQL 不会为 pg 把 ? 重写为 $N，
-// 故按方言显式生成）；mysql/sqlite 用 ?。kingbase 走 pg 驱动，Dialector.Name() == "postgres"。
+// 故按方言显式生成）；sqlite 用 ?。kingbase 走 pg 驱动，Dialector.Name() == "postgres"。
 
 const upsertBatch = 200
 
@@ -74,14 +73,6 @@ func upsertSQL(db *gorm.DB, table string, cols, conflict, updates []string, rows
 				b.WriteString(", ")
 			}
 			b.WriteString(fmt.Sprintf("%s = EXCLUDED.%s", c, c))
-		}
-	} else if db.Dialector.Name() == "mysql" {
-		b.WriteString(" ON DUPLICATE KEY UPDATE ")
-		for i, c := range updates {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			b.WriteString(fmt.Sprintf("%s = VALUES(%s)", c, c))
 		}
 	} else { // sqlite
 		b.WriteString(" ON CONFLICT (")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/crosslink/internal/billingintegrity"
@@ -252,5 +253,17 @@ func submitUsageEntryFunc(log usageEntryLogger, entry *service.UsageEntry, prepa
 		fn() // no WAL (disabled): synchronous attempt is the last resort
 		return
 	}
-	go fn()
+	usageFallbackTasks.Add(1)
+	go func() {
+		defer usageFallbackTasks.Done()
+		fn()
+	}()
 }
+
+// usageFallbackTasks tracks the goroutine fallback above — taken only when no
+// worker pool is installed, which FullSetup always does (app.go), so in
+// practice tests ride it. There a write can outlive its test: the test closes
+// its database, the goroutine's write then fails, and the lost-rows counter
+// moves after the fact — in the middle of another test's read of its delta.
+// waitUsageFallbackTasks lets those tests start from a quiet counter.
+var usageFallbackTasks sync.WaitGroup

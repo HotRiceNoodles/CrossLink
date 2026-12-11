@@ -889,7 +889,7 @@ func classifyCreateErr(err error, step string) error {
 }
 
 // isDuplicateNameErr reports whether err is a unique-constraint violation
-// (e.g. duplicate provider.Name). Matches Postgres, SQLite and MySQL shapes.
+// (e.g. duplicate provider.Name). Matches the PostgreSQL and SQLite shapes.
 func isDuplicateNameErr(err error) bool {
 	if err == nil {
 		return false
@@ -897,11 +897,10 @@ func isDuplicateNameErr(err error) bool {
 	msg := err.Error()
 	// SQLSTATE 23505 (unique_violation) is locale-independent — Postgres
 	// appends "(SQLSTATE 23505)" regardless of message language, so this
-	// catches the zh_CN "重复键违反唯一约束" form too. The English/MySQL/
-	// SQLite keyword matches stay as fallbacks for other drivers.
+	// catches the zh_CN "重复键违反唯一约束" form too. The English/SQLite
+	// keyword matches stay as fallbacks for other drivers.
 	return strings.Contains(msg, "23505") ||
 		strings.Contains(msg, "duplicate key") ||
-		strings.Contains(msg, "Duplicate entry") ||
 		strings.Contains(msg, "UNIQUE constraint") ||
 		strings.Contains(msg, "uniqueIndex") ||
 		strings.Contains(msg, "重复键")

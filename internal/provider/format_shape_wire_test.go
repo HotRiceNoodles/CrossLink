@@ -32,7 +32,7 @@ func TestOpenAICompatible_UpstreamReceivesNestedResponseFormat(t *testing.T) {
 			`{"effort":"high","format":{"type":"json_schema","schema":` + citySchema + `}}`)},
 	}
 	var top map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(req), &top))
+	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(context.Background(), "test", req), &top))
 	assert.JSONEq(t, `{"type":"json_schema","json_schema":{"name":"response","schema":`+citySchema+`}}`, string(top["response_format"]))
 	assert.Equal(t, `"high"`, string(top["reasoning_effort"]))
 	_, hasOC := top["output_config"]
@@ -51,7 +51,7 @@ func TestOpenAICompatible_SameProtocolResponseFormatUntouched(t *testing.T) {
 		Params:         map[string]json.RawMessage{"anthropic.output_config": json.RawMessage(`{"format":` + nested + `}`)},
 	}
 	var top map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(req), &top))
+	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(context.Background(), "test", req), &top))
 	assert.JSONEq(t, nested, string(top["response_format"]))
 }
 

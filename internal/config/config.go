@@ -201,24 +201,22 @@ type ServerConfig struct {
 }
 
 type DatabaseConfig struct {
-	Driver     string `mapstructure:"driver"`
-	Host       string `mapstructure:"host"`
-	Port       int    `mapstructure:"port"`
-	User       string `mapstructure:"user"`
-	Password   string `mapstructure:"password"`
-	DBName     string `mapstructure:"dbname"`
-	SSLMode    string `mapstructure:"sslmode"`
-	SQLitePath string `mapstructure:"sqlite_path"`
+	Driver   string `mapstructure:"driver"`
+	Host     string `mapstructure:"host"`
+	Port     int    `mapstructure:"port"`
+	User     string `mapstructure:"user"`
+	Password string `mapstructure:"password"`
+	DBName   string `mapstructure:"dbname"`
+	SSLMode  string `mapstructure:"sslmode"`
 	// Timezone pins the session timezone used for SQL date bucketing
 	// (DATE(created_at)) and the day boundaries of usage statistics. Empty =
 	// server process local time. IANA name, e.g. "Asia/Shanghai".
 	Timezone string `mapstructure:"timezone"`
-	// Pool overrides. Zero = dialect built-in defaults (PG/MySQL: 100 open /
-	// 50 idle / 5m lifetime / 1m idle-time; SQLite is single-connection by
-	// design). Set these when running multiple replicas against a shared
-	// postgres: total steady connections = replicas x MaxOpenConns, which
-	// must fit the server's max_connections with headroom for admin tooling,
-	// migrations and surge capacity during rolling updates.
+	// Pool overrides. Zero = dialect built-in defaults (100 open / 50 idle /
+	// 5m lifetime / 1m idle-time). Set these when running multiple replicas
+	// against a shared postgres: total steady connections = replicas x
+	// MaxOpenConns, which must fit the server's max_connections with headroom
+	// for admin tooling, migrations and surge capacity during rolling updates.
 	MaxOpenConns    int           `mapstructure:"max_open_conns"`
 	MaxIdleConns    int           `mapstructure:"max_idle_conns"`
 	ConnMaxLifetime time.Duration `mapstructure:"conn_max_lifetime"`
@@ -230,11 +228,6 @@ func (d DatabaseConfig) DSN() string {
 	case "postgres", "kingbase", "kingbasees":
 		return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
 			d.Host, d.Port, d.User, d.Password, d.DBName, d.SSLMode)
-	case "mysql", "oceanbase":
-		return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=true&loc=UTC",
-			d.User, d.Password, d.Host, d.Port, d.DBName)
-	case "sqlite":
-		return d.SQLitePath
 	default:
 		return ""
 	}
@@ -251,9 +244,6 @@ func (d DatabaseConfig) DSNURL() string {
 			RawQuery: "sslmode=" + d.SSLMode,
 		}
 		return u.String()
-	case "mysql", "oceanbase":
-		return fmt.Sprintf("mysql://%s@tcp(%s:%d)/%s",
-			url.UserPassword(d.User, d.Password).String(), d.Host, d.Port, d.DBName)
 	default:
 		return ""
 	}
@@ -645,38 +635,10 @@ func (c *Config) Validate() error {
 		if c.Database.SSLMode != "" && !validSSLModes[c.Database.SSLMode] {
 			return fmt.Errorf("database.sslmode invalid: %q", c.Database.SSLMode)
 		}
-	case "mysql":
-		if c.Database.Port == 0 {
-			c.Database.Port = 3306
-		}
-		if c.Database.Port < 1 || c.Database.Port > 65535 {
-			return fmt.Errorf("database.port must be between 1 and 65535, got %d", c.Database.Port)
-		}
-		if c.Database.Host == "" {
-			return fmt.Errorf("database.host is required for mysql")
-		}
-		if c.Database.DBName == "" {
-			return fmt.Errorf("database.dbname is required for mysql")
-		}
-	case "oceanbase":
-		if c.Database.Port == 0 {
-			c.Database.Port = 2883
-		}
-		if c.Database.Port < 1 || c.Database.Port > 65535 {
-			return fmt.Errorf("database.port must be between 1 and 65535, got %d", c.Database.Port)
-		}
-		if c.Database.Host == "" {
-			return fmt.Errorf("database.host is required for oceanbase")
-		}
-		if c.Database.DBName == "" {
-			return fmt.Errorf("database.dbname is required for oceanbase")
-		}
-	case "sqlite":
-		if c.Database.SQLitePath == "" {
-			return fmt.Errorf("database.sqlite_path is required for sqlite")
-		}
+	case "mysql", "oceanbase", "sqlite":
+		return fmt.Errorf("database.driver %q is no longer supported: CrossLink runs on PostgreSQL only (docs/adr/005-postgresql-only-database.md)", c.Database.Driver)
 	default:
-		return fmt.Errorf("database.driver must be postgres, kingbasees, mysql, oceanbase, or sqlite, got %q", c.Database.Driver)
+		return fmt.Errorf("database.driver must be postgres or kingbasees, got %q", c.Database.Driver)
 	}
 	if c.Redis.Port < 1 || c.Redis.Port > 65535 {
 		return fmt.Errorf("redis.port must be between 1 and 65535, got %d", c.Redis.Port)
@@ -916,11 +878,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("database.password", "")
 	v.SetDefault("database.dbname", "crosslink")
 	v.SetDefault("database.sslmode", "disable")
-	v.SetDefault("database.sqlite_path", "")
 	// Pool keys MUST have defaults or viper silently ignores their env
 	// overrides (CL_DATABASE_*) — same trap as inflight_body_budget_bytes.
-	// 0 keeps the dialect built-ins (PG/MySQL: 100 open / 50 idle / 5m
-	// lifetime / 1m idle-time; SQLite single-connection).
+	// 0 keeps the dialect built-ins (100 open / 50 idle / 5m lifetime / 1m
+	// idle-time).
 	v.SetDefault("database.max_open_conns", 0)
 	v.SetDefault("database.max_idle_conns", 0)
 	v.SetDefault("database.conn_max_lifetime", 0)
@@ -1065,7 +1026,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("license.node_id", "")
 	// Persistent identity file (fingerprint seed when node_id is unset);
 	// relative to the working directory so containers (/app) and bare metal
-	// (WorkingDirectory) both land it beside the sqlite data dir.
+	// (WorkingDirectory) both land it under the data directory.
 	v.SetDefault("license.node_id_file", "data/node-id")
 	// Product dimension on activation requests (gateway|guard): guard
 	// commercial builds set "guard" so the license server can meter node

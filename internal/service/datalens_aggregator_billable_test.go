@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/config"
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,7 +19,7 @@ func TestDataLensAggregator_PopulatesTotalBillableCost(t *testing.T) {
 	t.Parallel()
 
 	db := newAggSQLite(t)
-	dia := dialect.NewSQLiteDialect(dialect.DBConfig{})
+	dia := dialecttest.SQLite()
 	agg := NewDataLensAggregatorService(db, dia, config.DataLensConfig{
 		Agg: config.DataLensAggConfig{BackfillDays: 1},
 	})

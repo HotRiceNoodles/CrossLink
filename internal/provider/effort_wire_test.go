@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,9 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Phase-1 effort wire tests (2026-11-25 checklist §6/§8): outbound bodies must
-// carry output_config on supporting anthropic versions, strip it (audited) on
-// legacy versions, and translate effort→reasoning_effort on openai upstreams.
+// output_config wire tests (2026-11-25 checklist §6/§8, revised 2026-12-10):
+// an Anthropic-protocol upstream receives output_config whatever its version,
+// and an OpenAI-protocol upstream gets effort translated to reasoning_effort.
 
 func effortEnvelope(effort string) *domain.ProtocolExtensions {
 	return &domain.ProtocolExtensions{
@@ -62,18 +61,19 @@ func TestAnthropicEffort_MergedOnWire(t *testing.T) {
 	assert.Equal(t, "xhigh", oc["effort"])
 }
 
-func TestAnthropicEffort_StrippedOnUnsupportedVersion(t *testing.T) {
+func TestAnthropicEffort_ForwardedWhateverTheVersion(t *testing.T) {
 	t.Parallel()
 	var bodyText string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw := make([]byte, r.ContentLength)
-		n, _ := r.Body.Read(raw)
-		bodyText = string(raw[:n])
+		raw, _ := io.ReadAll(r.Body)
+		bodyText = string(raw)
 		anthropicOKBody(w)
 	}))
 	defer server.Close()
 
-	// Default version 2023-06-01 has no EffortSupport in the caps table.
+	// Default version 2023-06-01 is not in the capability table's effort
+	// list. That no longer matters: output_config goes out all the same, and
+	// whether the upstream takes it is the upstream's call.
 	p, err := NewAnthropicProvider("an", server.URL, "k", nil, 10*time.Second)
 	require.NoError(t, err)
 	req := &domain.OpenAIRequest{Model: "m", MaxTokens: intPtr(8), Messages: []domain.OpenAIMessage{{Role: "user", Content: "hi"}}}
@@ -84,10 +84,12 @@ func TestAnthropicEffort_StrippedOnUnsupportedVersion(t *testing.T) {
 	_, err = p.Chat(ctx, req, "k")
 	require.NoError(t, err)
 
-	assert.False(t, strings.Contains(bodyText, "output_config"), "legacy version must not receive output_config")
-	require.Len(t, strips, 1, "strip must be audited")
-	assert.Equal(t, "output_config", strips[0].Param)
-	assert.Equal(t, "version_without_effort_support", strips[0].Reason)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(bodyText), &got))
+	oc, ok := got["output_config"].(map[string]any)
+	require.True(t, ok, "a legacy-version upstream receives output_config too, got %s", bodyText)
+	assert.Equal(t, "high", oc["effort"])
+	assert.Empty(t, strips, "forwarding is not a strip")
 }
 
 func TestOpenAICompatible_EffortTranslatedToReasoningEffort(t *testing.T) {
@@ -96,7 +98,7 @@ func TestOpenAICompatible_EffortTranslatedToReasoningEffort(t *testing.T) {
 	req.Extensions = effortEnvelope("medium")
 
 	var top map[string]any
-	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(req), &top))
+	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(context.Background(), "test", req), &top))
 	assert.Equal(t, "medium", top["reasoning_effort"], "effort must translate to reasoning_effort")
 	_, hasOC := top["output_config"]
 	assert.False(t, hasOC, "raw output_config object must NOT leak onto the openai wire")
@@ -107,7 +109,7 @@ func TestOpenAICompatible_EffortTranslatedToReasoningEffort(t *testing.T) {
 		"dialect.enable_thinking": json.RawMessage(`true`),
 	}}
 	var top2 map[string]any
-	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(req2), &top2))
+	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(context.Background(), "test", req2), &top2))
 	assert.Equal(t, true, top2["enable_thinking"])
 }
 
@@ -122,7 +124,7 @@ func TestOpenAICompatible_FormatTranslatedToResponseFormat(t *testing.T) {
 			`{"effort":"high","format":{"type":"json_schema","json_schema":{"name":"out","strict":true}}}`)},
 	}
 	var top map[string]any
-	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(req), &top))
+	require.NoError(t, json.Unmarshal(marshalChatBodyWithExtensions(context.Background(), "test", req), &top))
 	assert.Equal(t, "high", top["reasoning_effort"])
 	rf, ok := top["response_format"].(map[string]any)
 	require.True(t, ok, "response_format must be on the wire, got %v", top)

@@ -75,17 +75,18 @@ func doMirror(t *testing.T, r *gin.Engine, method, path, token string, body []by
 	return w
 }
 
-// countEvents 轮询等镜像异步事件落库（方向/动作过滤）。
-func countEvents(t *testing.T, db *gorm.DB, dir, action string) int64 {
+// countEvents 轮询等镜像异步事件落库到 want 条（方向/动作过滤）。异步管线逐条
+// 写库，只等到第一条就返回会让调用方的条数断言竞态。
+func countEvents(t *testing.T, db *gorm.DB, dir, action string, want int64) int64 {
 	t.Helper()
 	var n int64
 	waitFor(t, 3*time.Second, func() bool {
-		q := db.Table("guard_events").Where("direction = ? AND action = ?", dir, action)
-		if action == "" {
-			q = db.Table("guard_events").Where("direction = ?", dir)
+		q := db.Table("guard_events").Where("direction = ?", dir)
+		if action != "" {
+			q = q.Where("action = ?", action)
 		}
 		q.Count(&n)
-		return n > 0
+		return n >= want
 	}, "mirror events not persisted")
 	return n
 }
@@ -104,7 +105,7 @@ func TestMirrorRequestOpenAI(t *testing.T) {
 	if trace == "" || !strings.HasPrefix(trace, mirrorTracePrefix) {
 		t.Fatalf("expected generated trace header, got %q", trace)
 	}
-	if n := countEvents(t, db, "request", "would_block"); n != 1 {
+	if n := countEvents(t, db, "request", "would_block", 1); n != 1 {
 		t.Fatalf("want 1 would_block event, got %d", n)
 	}
 
@@ -145,7 +146,7 @@ func TestMirrorRequestAnthropicAndGzip(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("gzip accepted: %d %s", w.Code, w.Body.String())
 	}
-	if n := countEvents(t, db, "request", "would_block"); n != 2 {
+	if n := countEvents(t, db, "request", "would_block", 2); n != 2 {
 		t.Fatalf("want 2 would_block events (raw+gzip), got %d", n)
 	}
 }
@@ -165,7 +166,7 @@ func TestMirrorRejects(t *testing.T) {
 	if w.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("415: %d", w.Code)
 	}
-	if n := countEvents(t, db, "request", "log"); n < 1 {
+	if n := countEvents(t, db, "request", "log", 1); n < 1 {
 		t.Fatalf("reject event not recorded")
 	}
 }
@@ -230,7 +231,7 @@ func TestMirrorResponseShapes(t *testing.T) {
 		t.Fatalf("anthropic sse: %d %s", rec2.Code, rec2.Body.String())
 	}
 
-	if n := countEvents(t, db, "response", "would_block"); n < 4 {
+	if n := countEvents(t, db, "response", "would_block", 4); n < 4 {
 		t.Fatalf("want >=4 response would_block events, got %d", n)
 	}
 	// trace 生命周期闭合（请求向 + 至少一个响应向完成）
@@ -270,7 +271,7 @@ func TestMirrorAuth(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("alias: %d %s", w.Code, w.Body.String())
 	}
-	if n := countEvents(t, db, "request", "would_block"); n != 1 {
+	if n := countEvents(t, db, "request", "would_block", 1); n != 1 {
 		t.Fatalf("alias events: %d", n)
 	}
 }

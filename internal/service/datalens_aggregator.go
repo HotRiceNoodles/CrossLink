@@ -216,13 +216,13 @@ func (s *DataLensAggregatorService) aggregateHourly(ctx context.Context) error {
 // transaction. This is the portable replacement for the old PG-only
 // INSERT ... ON CONFLICT (expression targets) DO UPDATE SET col = EXCLUDED.col
 // — which was whole-row overwrite of the recomputed window, i.e. exactly
-// delete+insert semantics. mysql/sqlite carry no expression unique index on
+// delete+insert semantics. sqlite carries no expression unique index on
 // these tables, so no upsert target exists there; the delete+insert form
 // works identically on all dialects. One caveat: unlike PG's upsert (whose
 // expression unique index made concurrent cycles converge), two aggregator
-// processes racing on MySQL (no unique key) could in principle duplicate
-// window rows — single-node deployments (the norm) are unaffected, and PG
-// keeps its unique index as the backstop.
+// processes racing on a dialect without that unique key could in principle
+// duplicate window rows — single-node deployments (the norm) are unaffected,
+// and PG keeps its unique index as the backstop.
 func (s *DataLensAggregatorService) replaceWindow(ctx context.Context, level string, delSQL string, delArgs []any, insert func(tx *gorm.DB) (int64, error)) (int64, error) {
 	var rows int64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -242,7 +242,7 @@ func (s *DataLensAggregatorService) replaceWindow(ctx context.Context, level str
 // carry a zone suffix ('2026-11-02 14:00:00+00:00'); a direct text comparison
 // between the two forms flips at exact bucket boundaries (string-prefix
 // rules), so the bound goes through the same trunc expression to keep both
-// sides canonical. PG/MySQL compare server-side against typed values — the
+// sides canonical. PostgreSQL compares server-side against typed values — the
 // raw bound is exact there, and gran "" forces it (needed when the window
 // edge deliberately falls INSIDE a bucket, e.g. "now" as the rolling-hourly
 // upper bound so the in-progress bucket stays in scope).
@@ -509,18 +509,10 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 	}
 
 	var firstErr error
-	// MySQL family: UPDATE ... JOIN (sub) ON ... SET with the target aliased
-	// "d". PG/SQLite: UPDATE ... FROM (sub) ... WHERE — SQLite takes no alias
-	// on the UPDATE target and SET columns must be bare, so both spell the
-	// target by full table name.
-	isMySQL := false
-	if n := s.d.Name(); n == "mysql" || n == "oceanbase" {
-		isMySQL = true
-	}
-	tq := "datalens_daily_metrics"
-	if isMySQL {
-		tq = "d"
-	}
+	// UPDATE ... FROM (sub) ... WHERE. SQLite takes no alias on the UPDATE
+	// target and SET columns must be bare, so the target is spelled by its
+	// full table name throughout.
+	const tq = "datalens_daily_metrics"
 	for _, level := range s.levels {
 		t0 := time.Now()
 
@@ -574,8 +566,6 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 
 			statusGroupCASE()+" AS status_group",
 			"COUNT(DISTINCT CASE WHEN session_id != '' THEN session_id END) AS sessions",
-			// "keys" would collide with MySQL's KEYS keyword (1064 even after
-			// AS / a dot), so the alias is key_count.
 			"COUNT(DISTINCT api_key_id) AS key_count",
 		)
 
@@ -592,24 +582,13 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 		}
 		subGroupBy = append(subGroupBy, dayTrunc, statusGroupCASE())
 
-		var sql string
-		if isMySQL {
-			sql = fmt.Sprintf(
-				"UPDATE datalens_daily_metrics d\nJOIN (\n  SELECT %s\n  FROM usage_logs\n  WHERE %s\n  GROUP BY %s\n) sub ON %s\nSET d.distinct_sessions = sub.sessions, d.distinct_keys = sub.key_count",
-				strings.Join(subSelectParts, ", "),
-				whereClause,
-				strings.Join(subGroupBy, ", "),
-				strings.Join(joinConds, " AND "),
-			)
-		} else {
-			sql = fmt.Sprintf(
-				"UPDATE datalens_daily_metrics\nSET distinct_sessions = sub.sessions, distinct_keys = sub.key_count\nFROM (\n  SELECT %s\n  FROM usage_logs\n  WHERE %s\n  GROUP BY %s\n) sub\nWHERE %s",
-				strings.Join(subSelectParts, ", "),
-				whereClause,
-				strings.Join(subGroupBy, ", "),
-				strings.Join(joinConds, " AND "),
-			)
-		}
+		sql := fmt.Sprintf(
+			"UPDATE datalens_daily_metrics\nSET distinct_sessions = sub.sessions, distinct_keys = sub.key_count\nFROM (\n  SELECT %s\n  FROM usage_logs\n  WHERE %s\n  GROUP BY %s\n) sub\nWHERE %s",
+			strings.Join(subSelectParts, ", "),
+			whereClause,
+			strings.Join(subGroupBy, ", "),
+			strings.Join(joinConds, " AND "),
+		)
 
 		result := s.db.WithContext(ctx).Exec(sql, dayStart, dayEnd)
 		elapsed := time.Since(t0)
@@ -693,7 +672,7 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 			"  SUM(disappeared_count) AS disappeared_count\n"+
 			"FROM (\n"+
 			"  SELECT l.org_id AS org_id, %s AS day_bucket, NULLIF(l.api_key_id, 0) AS api_key_id,\n"+
-			"    %s AS tool_name,\n"+
+			"    'mcp/' || l.server_name || '/' || l.tool_name AS tool_name,\n"+
 			"    COUNT(*) AS mcp_calls,\n"+
 			"    %s AS mcp_errors,\n"+
 			"    %s AS mcp_blocked,\n"+
@@ -705,7 +684,7 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 			"  GROUP BY l.org_id, %s, NULLIF(l.api_key_id, 0), l.server_name, l.tool_name\n"+
 			"  UNION ALL\n"+
 			"  SELECT e.org_id AS org_id, %s AS day_bucket, NULLIF(e.api_key_id, 0) AS api_key_id,\n"+
-			"    %s,\n"+ // eventToolExpr carries its own " AS tool_name"
+			"    e.tool_name AS tool_name,\n"+
 			"    0 AS mcp_calls, 0 AS mcp_errors, 0 AS mcp_blocked, 0 AS total_duration_ms, 0 AS duration_samples,\n"+
 			"    %s AS first_seen_count,\n"+
 			"    %s AS definition_changed_count,\n"+
@@ -717,14 +696,12 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 			"GROUP BY org_id, day_bucket, api_key_id, tool_name",
 		strings.Join(insertCols, ", "),
 		mcpDay,
-		s.toolNameExpr("l.server_name", "l.tool_name"),
 		s.d.ConditionalSum("l.status = 0"),
 		s.d.ConditionalSum("l.status = -1"),
 		s.d.ConditionalSumCol("l.duration", "l.status = 1"),
 		s.d.ConditionalSum("l.status = 1"),
 		mcpDay,
 		evDay,
-		s.eventToolExpr(),
 		s.d.ConditionalSum("e.event_type = 'first_seen'"),
 		s.d.ConditionalSum("e.event_type = 'definition_changed'"),
 		s.d.ConditionalSum("e.event_type = 'disappeared'"),
@@ -732,29 +709,6 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 	)
 	// Each source binds its own window placeholders (no shared $1/$2).
 	return sql, []any{start, end, start, end}
-}
-
-// toolNameExpr builds 'mcp/' + server + '/' + tool: `||` concatenation on
-// PG-family/SQLite, CONCAT() on the MySQL family (`||` is logical OR there).
-// The MySQL form is wrapped in CONVERT(... USING utf8mb4): the CONCAT result
-// carries the connection-default collation while the event-source UNION arm
-// carries the table collation — MySQL 8 rejects that mix (error 1271), and
-// CONVERT resets both arms to the charset's default collation.
-func (s *DataLensAggregatorService) toolNameExpr(serverCol, toolCol string) string {
-	if n := s.d.Name(); n == "mysql" || n == "oceanbase" {
-		return fmt.Sprintf("CONVERT(CONCAT('mcp/', %s, '/', %s) USING utf8mb4)", serverCol, toolCol)
-	}
-	return fmt.Sprintf("'mcp/' || %s || '/' || %s", serverCol, toolCol)
-}
-
-// eventToolExpr is the event-source arm of the tool rollup's UNION. Same
-// CONVERT normalization as toolNameExpr on MySQL, so both arms agree on one
-// collation (see toolNameExpr).
-func (s *DataLensAggregatorService) eventToolExpr() string {
-	if n := s.d.Name(); n == "mysql" || n == "oceanbase" {
-		return "CONVERT(e.tool_name USING utf8mb4) AS tool_name"
-	}
-	return "e.tool_name AS tool_name"
 }
 
 // backfill aggregates historical data for the last backfillDays days.

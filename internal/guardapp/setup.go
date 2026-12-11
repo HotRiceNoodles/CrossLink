@@ -110,7 +110,6 @@ func Run(migrateOnly bool, configDir string) error {
 		Password:        cfg.Database.Password,
 		DBName:          cfg.Database.DBName,
 		SSLMode:         cfg.Database.SSLMode,
-		SQLitePath:      cfg.Database.SQLitePath,
 		Timezone:        cfg.Database.Timezone,
 		MaxOpenConns:    cfg.Database.MaxOpenConns,
 		MaxIdleConns:    cfg.Database.MaxIdleConns,
@@ -230,7 +229,7 @@ func Run(migrateOnly bool, configDir string) error {
 		return fmt.Errorf("insecure admin JWT secret (length %d): set admin.jwt_secret to at least 32 random characters", len(cfg.Admin.JWTSecret))
 	}
 
-	// 首启动 seed：系统角色（sqlite/mysql 压缩基线不含角色种子）、默认
+	// 首启动 seed：系统角色（sqlite 压缩基线不含角色种子）、默认
 	// org（初始租户）、平台管理员。
 	if err := Bootstrap(db, &cfg.Admin); err != nil {
 		return fmt.Errorf("bootstrap: %w", err)

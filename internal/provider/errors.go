@@ -55,6 +55,15 @@ type ProviderError struct {
 	// RawBody is the first 4KB of the error body. Vendors disagree on the
 	// envelope, so operator-written quota patterns may need the original text.
 	RawBody string
+	// UpstreamMessage is the upstream's message exactly as it wrote it, without
+	// the gateway's "provider ..." label. Client recovery in agent clients
+	// (Claude Code's capability-rejection retry) matches on this wording, so
+	// handlers return it verbatim for upstream 4xx responses.
+	UpstreamMessage string
+	// ShouldRetry is the upstream's x-should-retry header ("true"/"false"),
+	// nil when absent. Clients such as Claude Code read it as one input when
+	// deciding whether to retry, so the handlers pass it through.
+	ShouldRetry *bool
 }
 
 func (e *ProviderError) Error() string {
@@ -184,13 +193,18 @@ func parseProviderError(resp *http.Response) error {
 	}
 
 	pe := &ProviderError{
-		StatusCode: resp.StatusCode,
-		Message:    fmt.Sprintf("%s: %s", label, msg),
-		ErrorType:  et,
-		Code:       env.code(),
-		Type:       env.typ(),
-		Param:      env.param(),
-		RawBody:    string(body),
+		StatusCode:      resp.StatusCode,
+		Message:         fmt.Sprintf("%s: %s", label, msg),
+		UpstreamMessage: msg,
+		ErrorType:       et,
+		Code:            env.code(),
+		Type:            env.typ(),
+		Param:           env.param(),
+		RawBody:         string(body),
+	}
+	if sr := strings.ToLower(strings.TrimSpace(resp.Header.Get("x-should-retry"))); sr == "true" || sr == "false" {
+		v := sr == "true"
+		pe.ShouldRetry = &v
 	}
 	if len(pe.RawBody) > rawErrorBodyLimit {
 		pe.RawBody = pe.RawBody[:rawErrorBodyLimit]

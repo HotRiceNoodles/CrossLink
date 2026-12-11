@@ -62,7 +62,9 @@ func TestChatCompletions_ReasoningObjectLiftedToReasoningEffort(t *testing.T) {
 	}
 }
 
-func TestChatCompletions_ReasoningObjectRejected(t *testing.T) {
+// The one rejection left on the reasoning object: two client fields that
+// disagree. The gateway does not guess between them.
+func TestChatCompletions_ReasoningObjectConflictRejected(t *testing.T) {
 	cases := []struct {
 		name     string
 		params   string
@@ -72,11 +74,6 @@ func TestChatCompletions_ReasoningObjectRejected(t *testing.T) {
 			"both sent and different",
 			`"reasoning_effort":"low","reasoning":{"effort":"high"}`,
 			[]string{"reasoning.effort", "high vs reasoning_effort=low", "send only one or make them equal"},
-		},
-		{
-			"unadmitted subfield is named",
-			`"reasoning":{"effort":"high","summary":"auto"}`,
-			[]string{"reasoning.summary", "remove it from the request"},
 		},
 	}
 	for _, tc := range cases {
@@ -91,6 +88,20 @@ func TestChatCompletions_ReasoningObjectRejected(t *testing.T) {
 			assert.Zero(t, p.calls, "a rejected request must never reach the upstream")
 		})
 	}
+}
+
+// Other subfields are no longer rejected (operator decision 2026-12-10): the
+// lifted effort is the native reasoning_effort and the rest rides back inside
+// reasoning, for the upstream to judge.
+func TestChatCompletions_ReasoningSubfieldsReachTheUpstream(t *testing.T) {
+	wire := openAIWire(t)
+	hs := newPlanHarnessWith(t, wire.makeProvider(), wire.makeProvider())
+	resp := hs.chat(t, nil, `{"model":"glm-5","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high","summary":"auto","max_tokens":10}}`, false, 0)
+	require.Equal(t, http.StatusOK, resp.Code, "body=%s", resp.Body.String())
+
+	got, _ := wire.last()
+	assert.Equal(t, `"high"`, string(got["reasoning_effort"]), "lifted into the native field")
+	assert.JSONEq(t, `{"summary":"auto","max_tokens":10}`, string(got["reasoning"]), "the other subfields nest back under reasoning")
 }
 
 // Production path: the pre-cache admission MIDDLEWARE (fed by the body

@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/config"
-	"github.com/crosslink/internal/dialect"
+	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/model"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -157,7 +157,7 @@ func TestAggregatorCycleSQLite(t *testing.T) {
 	db := newAggSQLite(t)
 	ts := seedAggData(t, db)
 
-	d := dialect.NewSQLiteDialect(dialect.DBConfig{})
+	d := dialecttest.SQLite()
 	svc := NewDataLensAggregatorService(db, d, config.DataLensConfig{
 		Agg: config.DataLensAggConfig{BackfillDays: 1}, // yesterday
 	})
@@ -293,7 +293,7 @@ func TestAggregatorBillingObservationSQLite(t *testing.T) {
 		require.NoError(t, db.Create(&usage[i]).Error, "usage %d", i)
 	}
 
-	d := dialect.NewSQLiteDialect(dialect.DBConfig{})
+	d := dialecttest.SQLite()
 	svc := NewDataLensAggregatorService(db, d, config.DataLensConfig{
 		Agg: config.DataLensAggConfig{BackfillDays: 1}, // yesterday: backfill covers the completed day
 	})

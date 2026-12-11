@@ -86,8 +86,7 @@ type InboundCacheMeta struct {
 // ProtocolExtensions is the M3 internal envelope (design §1): admitted
 // protocol params and headers, written exclusively by the inbound handler
 // after identification and validation, consumed at the outbound adapter
-// checkpoint. Values are verbatim RawMessage — the envelope preserves value
-// semantics of ADMITTED fields only; it is not a general passthrough.
+// checkpoint. Values are verbatim RawMessage.
 type ProtocolExtensions struct {
 	// SourceProtocol is the inbound protocol ("openai" | "anthropic"); it
 	// decides which recovery rules apply at the outbound checkpoint.
@@ -95,10 +94,24 @@ type ProtocolExtensions struct {
 	// Params holds admitted namespaced parameters (key convention:
 	// "<namespace>.<param>", e.g. "sampling.top_k" once M0's carry merges in).
 	Params map[string]json.RawMessage
-	// Headers holds admitted protocol headers (first batch: none — the beta
-	// token whitelist ships empty until tokens are verified per M2's dual
-	// track).
+	// Headers holds admitted protocol headers.
 	Headers map[string]string
+	// RawParams holds top-level request fields CrossLink does not model, by
+	// their wire name, verbatim (gateway adaptation plan 2026-12-09: inbound
+	// is an open list). They are forwarded as-is to an upstream speaking the
+	// SAME protocol as the inbound and stripped with an audit record when the
+	// request crosses protocols. Kept apart from Params so they are never
+	// mistaken for registered, opt-in gated dialect params.
+	RawParams map[string]json.RawMessage
+	// NestedParams lists the RawParams keys that are unmodeled subfields of a
+	// registered object param, written "<wire name>.<subfield>" — e.g.
+	// "output_config.task_budget" when output_config is only partly modeled.
+	// The dotted key alone would be ambiguous (a client may send a literal
+	// top-level key containing a dot), so the nesting is marked here: on a
+	// same-protocol hop these go back inside their parent object. Every other
+	// consumer — audit, census, fingerprints — treats them like any other raw
+	// param under the dotted name.
+	NestedParams map[string]bool
 }
 
 // Clone returns a deep copy for the GatewayService attempt boundary — two
@@ -115,10 +128,22 @@ func (e *ProtocolExtensions) Clone() *ProtocolExtensions {
 			cp.Params[k] = append(json.RawMessage(nil), v...)
 		}
 	}
+	if e.RawParams != nil {
+		cp.RawParams = make(map[string]json.RawMessage, len(e.RawParams))
+		for k, v := range e.RawParams {
+			cp.RawParams[k] = append(json.RawMessage(nil), v...)
+		}
+	}
 	if e.Headers != nil {
 		cp.Headers = make(map[string]string, len(e.Headers))
 		for k, v := range e.Headers {
 			cp.Headers[k] = v
+		}
+	}
+	if e.NestedParams != nil {
+		cp.NestedParams = make(map[string]bool, len(e.NestedParams))
+		for k := range e.NestedParams {
+			cp.NestedParams[k] = true
 		}
 	}
 	return cp
@@ -143,10 +168,13 @@ type OpenAIMessage struct {
 	// sets them.
 	ThinkingBlocks []ContentBlock `json:"-"`
 	// UnknownBlocks carries unrecognized-typed content blocks (Raw bytes
-	// intact — e.g. compaction blocks a client replays from a previous
-	// response, Phase-2 compact 前置): the reverse translation re-emits them
-	// verbatim so the upstream's replace-compacted-history protocol survives
-	// the gateway round trip. json:"-" keeps them off the openai wire.
+	// intact): on an assistant message e.g. compaction blocks a client
+	// replays from a previous response (Phase-2 compact 前置), so the
+	// upstream's replace-compacted-history protocol survives the gateway
+	// round trip; on a user or tool message e.g. a server tool result or a
+	// search_result citation the OpenAI shape has no room for. The reverse
+	// translation re-emits them verbatim for a same-protocol upstream.
+	// json:"-" keeps them off the openai wire.
 	UnknownBlocks []ContentBlock `json:"-"`
 	// DocumentBlocks carries document blocks (PDF…) translated FROM an
 	// anthropic-inbound message as their ORIGINAL bytes (title, context,

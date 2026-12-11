@@ -100,15 +100,12 @@ func main() {
 	// Two-phase connect: the timezone rides in the DSN, but the override
 	// lives in the DB — so a short-lived preliminary pool (timezone-less)
 	// reads it first. Errors (e.g. system_settings not migrated yet on a
-	// fresh install) mean "no override". SQLite has no DSN timezone
-	// parameter, so it skips the preliminary connection.
+	// fresh install) mean "no override".
 	dbTZ := ""
-	if cfg.Database.Driver != "sqlite" {
-		if tz, err := readStatsTimezoneOverride(cfg); err != nil {
-			slog.Warn("failed to read stats_timezone override, using config timezone", "error", err)
-		} else {
-			dbTZ = tz
-		}
+	if tz, err := readStatsTimezoneOverride(cfg); err != nil {
+		slog.Warn("failed to read stats_timezone override, using config timezone", "error", err)
+	} else {
+		dbTZ = tz
 	}
 	effectiveTZ := resolveEffectiveTimezone(dbTZ, cfg.Database.Timezone)
 	if dbTZ != "" && dbTZ != cfg.Database.Timezone && cfg.Database.Timezone != "" {
@@ -122,7 +119,6 @@ func main() {
 		Password:        cfg.Database.Password,
 		DBName:          cfg.Database.DBName,
 		SSLMode:         cfg.Database.SSLMode,
-		SQLitePath:      cfg.Database.SQLitePath,
 		Timezone:        effectiveTZ,
 		MaxOpenConns:    cfg.Database.MaxOpenConns,
 		MaxIdleConns:    cfg.Database.MaxIdleConns,

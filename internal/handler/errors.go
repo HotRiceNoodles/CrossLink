@@ -60,7 +60,9 @@ func mapProviderErrorStatus(err error) int {
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
 		switch pe.StatusCode {
-		case http.StatusTooManyRequests, http.StatusBadRequest:
+		case http.StatusTooManyRequests, http.StatusBadRequest, http.StatusUnprocessableEntity:
+			// 400/422 pass through: the upstream's rejection of the request is
+			// a client error, not a gateway failure.
 			return pe.StatusCode
 		}
 	}
@@ -106,6 +108,12 @@ func safeProviderError(err error) string {
 	}
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
+		// An upstream 400/422 is the upstream talking to the client: its own
+		// wording is returned whole (redaction and the storage cap still
+		// apply) so agent clients can match on it — see upstream_rejection.go.
+		if pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusUnprocessableEntity {
+			return sanitizeMessage(pe.UpstreamMessage, storageMessageLimit)
+		}
 		return sanitizeProviderMessage(pe.Message)
 	}
 	return "upstream provider error"

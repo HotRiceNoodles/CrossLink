@@ -11,7 +11,6 @@ func TestIsConstraintErr(t *testing.T) {
 		want bool
 	}{
 		{errors.New(`pq: duplicate key value violates unique constraint "providers_name_key"`), true},
-		{errors.New("Error 1062 (23000): Duplicate entry 'openai' for key 'name'"), true},
 		{errors.New("UNIQUE constraint failed: providers.name"), true},
 		{errors.New("create provider: duplicate key"), true},
 		// Locale-independent SQLSTATE + the zh_CN localized form (regression:
