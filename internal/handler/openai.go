@@ -210,13 +210,8 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 
 	orgID := c.GetInt64("org_id")
 	// Modality guard: a capability alias must match this endpoint's modality.
-	if m, ok := h.resolver.AliasMetaLookup(c.Request.Context(), req.Model, orgID); ok {
-		if m.Modality != string(domain.ModalityText) {
-			logRequestStageError(h.usageSvc, c, "openai", req.Model, http.StatusBadRequest, "invalid_request_error", "request", "capability modality mismatch: "+m.Modality)
-			c.JSON(http.StatusBadRequest, gin.H{"error": map[string]string{"message": "capability modality mismatch"}})
-			return
-		}
-		c.Header("x-crosslink-capability", m.Name)
+	if !guardCapabilityModality(c, h.resolver, h.usageSvc, "openai", req.Model, domain.ModalityText, rejectModalityOpenAI) {
+		return
 	}
 
 	// KV-cache affinity (plan pools): the key must be in the request context

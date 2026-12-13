@@ -247,13 +247,8 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	orgID := c.GetInt64("org_id")
 	templateID := readTemplateID(c)
 	priceMult := readPriceMultiplier(c)
-	if m, ok := h.resolver.AliasMetaLookup(c.Request.Context(), req.Model, orgID); ok {
-		if m.Modality != string(domain.ModalityText) {
-			logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "request", "capability modality mismatch: "+m.Modality)
-			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": "capability modality mismatch"}})
-			return
-		}
-		c.Header("x-crosslink-capability", m.Name)
+	if !guardCapabilityModality(c, h.resolver, h.usageSvc, "anthropic", req.Model, domain.ModalityText, rejectModalityAnthropic) {
+		return
 	}
 
 	// KV-cache affinity (plan pools): the key rides the request context into
