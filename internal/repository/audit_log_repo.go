@@ -28,6 +28,7 @@ type AuditFilter struct {
 	Action       string
 	Actions      []string /* action IN 集合（分类/风险/交集由前端解析后传入） */
 	ResourceType string
+	ResourceID   string /* 等值：一个资源自己的变更记录（如某个能力组） */
 	UserID       int64
 	OrgID        int64  /* 租户上下文自动注入（≠0 等值） */
 	OrgPlatform  bool   /* true → org_id IS NULL（平台级记录；优先于 OrgID） */
@@ -51,6 +52,9 @@ func (f *AuditFilter) apply(query *gorm.DB, dia dialect.Dialect) *gorm.DB {
 	}
 	if f.ResourceType != "" {
 		query = query.Where("resource_type = ?", f.ResourceType)
+	}
+	if f.ResourceID != "" {
+		query = query.Where("resource_id = ?", f.ResourceID)
 	}
 	if f.UserID > 0 {
 		query = query.Where("user_id = ?", f.UserID)

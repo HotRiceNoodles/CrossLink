@@ -349,7 +349,7 @@ type GatewayConfig struct {
 	// CL_GATEWAY_BUDGET_METADATA_LOOKUP_TIMEOUT.
 	BudgetMetadataLookupTimeout string `mapstructure:"budget_metadata_lookup_timeout"`
 	// ResolveLookupTimeout bounds the per-lookup DB round trip inside the
-	// router's resolveUncached (model-mapping query). Same rationale as the
+	// router's uncached resolve (model-mapping query). Same rationale as the
 	// budget knob: a bounded miss reaches the existing degraded negative
 	// cache / typed 503 path fast instead of holding a slot for the dial
 	// timeout. Default 2s. Env: CL_GATEWAY_RESOLVE_LOOKUP_TIMEOUT.
