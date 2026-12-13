@@ -60,7 +60,7 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 			// applies to it as it does to the row that populated the entry.
 			PriceMultiplier: readPriceMultiplier(c),
 		}
-		submitUsageEntryFunc(log, entry, func() {
+		submitAttributedUsage(log, c, entry, func() {
 			if v, ok := c.Get("guardrail_triggered"); ok {
 				if b, _ := v.(bool); b {
 					entry.GuardrailTriggered = true

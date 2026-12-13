@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -112,6 +114,142 @@ func TestUsageTemplateStats_TenantScopeAndDateFilters(t *testing.T) {
 	})
 }
 
+// Who reads a whole organization instead of one team: the platform admin and
+// the org admin, by the role's name and whatever team either is in.
+func TestSeesWholeOrg(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestContext(t, http.MethodGet, "/", nil)
+	for _, tc := range []struct {
+		role  string
+		whole bool
+	}{
+		{model.RoleAdmin, true},
+		{model.RoleOrgAdmin, true},
+		{model.RoleMember, false},
+		{model.RoleViewer, false},
+		{"", false},
+	} {
+		setAdminContext(c, 1, 1, tc.role)
+		assert.Equal(t, tc.whole, SeesWholeOrg(c), "role %q", tc.role)
+	}
+}
+
+// The usage list and the single-row read follow the same rule as the
+// aggregates: an org admin reads the whole organization and no further, a team
+// member their team, and a member outside every team nothing. A row the caller
+// could not list is not found, not forbidden.
+func TestUsageListAndGet_ScopeFollowsTheRole(t *testing.T) {
+	t.Parallel()
+	db := setupUsagePricingDB(t)
+	org, other, teamA, teamB, teamC := int64(1), int64(2), int64(10), int64(20), int64(30)
+	row := func(id string, org int64, team *int64) model.UsageLog {
+		return model.UsageLog{RequestID: id, ModelRequested: "m", ModelUsed: "m", RouteType: "openai", StatusCode: 200,
+			Cost: 1, BillableCost: 2, Currency: "CNY", OrgID: &org, TeamID: team, CreatedAt: time.Now()}
+	}
+	rows := []model.UsageLog{row("a", org, &teamA), row("b", org, &teamB), row("free", org, nil), row("elsewhere", other, &teamC)}
+	require.NoError(t, db.Create(&rows).Error)
+	h := NewUsageHandler(db, "", nil)
+
+	serve := func(role string, team int64, fn func(c *gin.Context)) *httptest.ResponseRecorder {
+		c, w := newTestContext(t, http.MethodGet, "/admin/api/usage", nil)
+		setAdminContext(c, 1, 1, role)
+		c.Set("team_id", team)
+		c.Set("org_id", org)
+		fn(c)
+		return w
+	}
+	type listed struct {
+		RequestID    string  `json:"request_id"`
+		Cost         float64 `json:"cost"`
+		BillableCost float64 `json:"billable_cost"`
+	}
+	list := func(role string, team int64) []listed {
+		w := serve(role, team, h.List)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp struct {
+			Data []listed `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		sort.Slice(resp.Data, func(i, j int) bool { return resp.Data[i].RequestID < resp.Data[j].RequestID })
+		return resp.Data
+	}
+	ids := func(rows []listed) []string {
+		out := make([]string, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, r.RequestID)
+		}
+		return out
+	}
+
+	// The request carries an organization, which scopes the platform admin too.
+	assert.Equal(t, []string{"a", "b", "free"}, ids(list(model.RoleAdmin, 0)))
+	orgAdmin := list(model.RoleOrgAdmin, 0)
+	assert.Equal(t, []string{"a", "b", "free"}, ids(orgAdmin), "the role, not a team membership, is what widens the scope — to the organization, not past it")
+	for _, r := range orgAdmin {
+		assert.Equal(t, r.BillableCost, r.Cost, "%s: the whole organization, on the billable basis", r.RequestID)
+	}
+	assert.Equal(t, []string{"a", "b", "free"}, ids(list(model.RoleOrgAdmin, teamA)))
+	assert.Equal(t, []string{"a"}, ids(list(model.RoleMember, teamA)))
+	assert.Empty(t, ids(list(model.RoleViewer, 0)), "no team, no rows")
+
+	get := func(role string, team int64, id int64) int {
+		w := serve(role, team, func(c *gin.Context) {
+			c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(id, 10)}}
+			h.Get(c)
+		})
+		return w.Code
+	}
+	assert.Equal(t, http.StatusOK, get(model.RoleOrgAdmin, 0, rows[1].ID), "another team's row, inside the organization")
+	assert.Equal(t, http.StatusNotFound, get(model.RoleOrgAdmin, 0, rows[3].ID), "another organization's row")
+	assert.Equal(t, http.StatusOK, get(model.RoleMember, teamA, rows[0].ID))
+	assert.Equal(t, http.StatusNotFound, get(model.RoleMember, teamA, rows[1].ID))
+	assert.Equal(t, http.StatusNotFound, get(model.RoleViewer, 0, rows[0].ID))
+}
+
+// The fallback and retry statistics scope their queries by applyTeamScope
+// alone, with no applyOrgScope after it. An org admin, who has no team to be
+// filtered by, must get their organization's rows there — not the whole
+// instance's.
+func TestApplyTeamScope_OnItsOwnStopsAtTheOrganization(t *testing.T) {
+	t.Parallel()
+	db := setupUsagePricingDB(t)
+	org, other := int64(1), int64(2)
+	teamA, teamC := int64(10), int64(30)
+	row := func(id string, org int64, team *int64) model.UsageLog {
+		return model.UsageLog{RequestID: id, ModelRequested: "m", ModelUsed: "m", RouteType: "openai", StatusCode: 200,
+			Cost: 1, BillableCost: 2, Currency: "CNY", OrgID: &org, TeamID: team, CreatedAt: time.Now()}
+	}
+	require.NoError(t, db.Create(&[]model.UsageLog{
+		row("a", org, &teamA), row("free", org, nil), row("elsewhere", other, &teamC),
+	}).Error)
+
+	c, _ := newTestContext(t, http.MethodGet, "/", nil)
+	for _, tc := range []struct {
+		role string
+		team int64
+		want []string
+	}{
+		{model.RoleAdmin, 0, []string{"a", "elsewhere", "free"}},
+		{model.RoleOrgAdmin, 0, []string{"a", "free"}},
+		{model.RoleOrgAdmin, teamA, []string{"a", "free"}},
+		{model.RoleMember, teamA, []string{"a"}},
+		{model.RoleMember, 0, nil},
+		{model.RoleViewer, 0, nil},
+	} {
+		setAdminContext(c, 1, 1, tc.role)
+		c.Set("team_id", tc.team)
+		c.Set("org_id", org)
+		var logs []model.UsageLog
+		require.NoError(t, applyTeamScope(db.WithContext(c.Request.Context()).Model(&model.UsageLog{}), c).
+			Order("request_id").Find(&logs).Error, "role %q", tc.role)
+		var got []string
+		for _, l := range logs {
+			got = append(got, l.RequestID)
+		}
+		assert.Equal(t, tc.want, got, "role %q, team %d", tc.role, tc.team)
+	}
+}
+
 // The list filters are table-qualified; every filter at once must still select the
 // same rows (fixture rows A and B: model-a, anthropic, cache read, key 1, team 7).
 func TestUsageList_AllFiltersTogether(t *testing.T) {
@@ -157,4 +295,6 @@ func TestUsageAggregates_QueryFailure_Is500NotEmptySuccess(t *testing.T) {
 		w := doGetScoped("/admin/api/usage/x", 0, fn)
 		assert.Equal(t, http.StatusInternalServerError, w.Code, "%s: body=%s", name, w.Body.String())
 	}
+	w := doGetScoped("/admin/api/usage/x?by=project", 0, h.Attribution)
+	assert.Equal(t, http.StatusInternalServerError, w.Code, "attribution: body=%s", w.Body.String())
 }

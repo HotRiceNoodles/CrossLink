@@ -89,39 +89,57 @@ func TestQuery_Rates_DivideOnSQLite(t *testing.T) {
 	}
 }
 
-// A day-granularity range covers every day it overlaps. day_bucket is a DATE:
-// PostgreSQL truncates a time.Time bound to that date, so the old raw bounds
-// dropped the end day (today, for every preset — end is now), and SQLite
-// compared full timestamps and dropped a day whose start bound fell mid-day.
+// A day-granularity range covers every day it overlaps, whichever table holds
+// it. The daily fold only covers days that have ended, so the fold's look-back
+// window and today are read from the hourly table; the older days come from
+// the daily one. day_bucket is a DATE: PostgreSQL truncates a time.Time bound
+// to that date, so the old raw bounds dropped the end day (today, for every
+// preset — end is now), and SQLite compared full timestamps and dropped a day
+// whose start bound fell mid-day.
 func TestQuery_DailyRange_CoversWholeDays(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}))
+	require.NoError(t, db.AutoMigrate(&model.DataLensDailyMetric{}, &model.DataLensHourlyMetric{}))
 	s := NewPgMetricsStore(db, dialecttest.SQLite())
 
-	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	now := time.Now().UTC()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	yesterday := today.AddDate(0, 0, -1)
+	// Ten days back: inside last_30d for as long as the test runs, and older
+	// than the fold's look-back window, so the daily table is read for them.
+	day := today.AddDate(0, 0, -10)
 	name := func(v string) *string { return &v }
-	rows := []model.DataLensDailyMetric{
+	for _, row := range []model.DataLensDailyMetric{
 		{OrgID: 1, AggLevel: "by_model", ModelName: name("d1"), DayBucket: day, RequestCount: 1},
 		{OrgID: 1, AggLevel: "by_model", ModelName: name("d2"), DayBucket: day.AddDate(0, 0, 1), RequestCount: 1},
-		{OrgID: 1, AggLevel: "by_model", ModelName: name("today"), DayBucket: today, RequestCount: 1},
 		{OrgID: 1, AggLevel: "by_model", ModelName: name("d3"), DayBucket: day.AddDate(0, 0, 2), RequestCount: 1},
+		// A daily row for a day the query reads from the hourly table: it must
+		// not be counted next to the hourly rows.
+		{OrgID: 1, AggLevel: "by_model", ModelName: name("yesterday"), DayBucket: yesterday, RequestCount: 100},
+	} {
+		require.NoError(t, db.Create(&row).Error)
 	}
-	for i := range rows {
-		require.NoError(t, db.Create(&rows[i]).Error)
+	for _, row := range []model.DataLensHourlyMetric{
+		{OrgID: 1, AggLevel: "by_model", ModelName: name("today"), HourBucket: today.Add(time.Hour), RequestCount: 1},
+		{OrgID: 1, AggLevel: "by_model", ModelName: name("today"), HourBucket: today.Add(2 * time.Hour), RequestCount: 1},
+		{OrgID: 1, AggLevel: "by_model", ModelName: name("yesterday"), HourBucket: yesterday.Add(10 * time.Hour), RequestCount: 3},
+	} {
+		require.NoError(t, db.Create(&row).Error)
 	}
 
-	models := func(tr TimeRange) []string {
+	type rowTotals struct {
+		model    string
+		requests float64
+	}
+	models := func(tr TimeRange) []rowTotals {
 		res, err := s.Query(context.Background(), QueryParams{
 			OrgID: 1, Dimensions: []string{"model"}, Metrics: []string{"requests"},
 			TimeRange: tr, Granularity: "day", SortBy: "model", SortOrder: "asc",
 		})
 		require.NoError(t, err)
-		got := []string{}
+		got := []rowTotals{}
 		for _, r := range res.Rows {
-			got = append(got, r["model_name"].(string))
+			got = append(got, rowTotals{r["model_name"].(string), metricFloat(t, r["requests"])})
 		}
 		return got
 	}
@@ -130,15 +148,21 @@ func TestQuery_DailyRange_CoversWholeDays(t *testing.T) {
 	}
 
 	// Bounds that fall inside a day still cover that day on both ends.
-	assert.Equal(t, []string{"d1"}, models(abs(day.Add(10*time.Hour), day.Add(15*time.Hour))),
-		"a range inside day 20 sees day 20 only")
+	assert.Equal(t, []rowTotals{{"d1", 1}}, models(abs(day.Add(10*time.Hour), day.Add(15*time.Hour))),
+		"a range inside the first day sees that day only")
 	// Exact midnights stay exclusive at the end.
-	assert.Equal(t, []string{"d1"}, models(abs(day, day.AddDate(0, 0, 1))))
-	assert.Equal(t, []string{"d1", "d2"}, models(abs(day, day.AddDate(0, 0, 2))))
-	assert.Equal(t, []string{"d2", "d3"}, models(abs(day.AddDate(0, 0, 1).Add(time.Minute), day.AddDate(0, 0, 3))))
-	// Presets end at "now": today's bucket must be in them.
-	assert.Contains(t, models(TimeRange{Type: "preset", Preset: "last_7d"}), "today")
-	assert.Contains(t, models(TimeRange{Type: "preset", Preset: "last_30d"}), "d1")
+	assert.Equal(t, []rowTotals{{"d1", 1}}, models(abs(day, day.AddDate(0, 0, 1))))
+	assert.Equal(t, []rowTotals{{"d1", 1}, {"d2", 1}}, models(abs(day, day.AddDate(0, 0, 2))))
+	assert.Equal(t, []rowTotals{{"d2", 1}, {"d3", 1}}, models(abs(day.AddDate(0, 0, 1).Add(time.Minute), day.AddDate(0, 0, 3))))
+
+	// Presets end at "now": today must be in them, summed from the hourly table
+	// once — not next to a stale daily row — like the days before it that the
+	// daily fold has not closed yet.
+	assert.Equal(t, []rowTotals{{"today", 2}, {"yesterday", 3}}, models(TimeRange{Type: "preset", Preset: "last_7d"}))
+	// last_30d crosses the seam: the older days from the daily table, the
+	// newest from the hourly one.
+	assert.Equal(t, []rowTotals{{"d1", 1}, {"d2", 1}, {"d3", 1}, {"today", 2}, {"yesterday", 3}},
+		models(TimeRange{Type: "preset", Preset: "last_30d"}))
 }
 
 // The period-over-period metrics are fractions like every other percent-format

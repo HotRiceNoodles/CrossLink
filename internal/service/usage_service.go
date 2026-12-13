@@ -114,14 +114,20 @@ type UsageEntry struct {
 	APIKeyID                   int64
 	TeamID                     int64
 	OrgID                      int64
-	InputTokens                int
-	OutputTokens               int
-	InputPrice                 float64
-	OutputPrice                float64
-	LatencyMs                  int64
-	FirstTokenMs               int64
-	StatusCode                 int
-	ErrorType                  string
+	// Attribution is filled by middleware.AttributeUsage, or by the submitter
+	// of a task that is billed later; zero = no such owner.
+	UserID        int64
+	ProjectID     int64
+	ApplicationID int64
+	CostCenterID  int64
+	InputTokens   int
+	OutputTokens  int
+	InputPrice    float64
+	OutputPrice   float64
+	LatencyMs     int64
+	FirstTokenMs  int64
+	StatusCode    int
+	ErrorType     string
 	// Error observability L1: sanitized error text + upstream status/code.
 	// UpstreamStatus 0 = gateway-side rejection, not an upstream response.
 	ErrorMessage      string
@@ -261,6 +267,10 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	if entry.OrgID > 0 {
 		log.OrgID = &entry.OrgID
 	}
+	log.UserID = attributionID(entry.UserID)
+	log.ProjectID = attributionID(entry.ProjectID)
+	log.ApplicationID = attributionID(entry.ApplicationID)
+	log.CostCenterID = attributionID(entry.CostCenterID)
 	if entry.TemplateID != nil {
 		log.TemplateID = entry.TemplateID
 	}

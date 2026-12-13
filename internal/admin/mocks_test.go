@@ -37,6 +37,7 @@ type mockKeySvc struct {
 	listFn                func(ctx context.Context, orgID int64) ([]model.APIKey, error)
 	listByTeamFn          func(ctx context.Context, teamID int64) ([]model.APIKey, error)
 	createFn              func(ctx context.Context, input *service.CreateKeyInput) (*service.CreateKeyResult, error)
+	fileKeyFn             func(ctx context.Context, key *model.APIKey, projectID, applicationID *int64) error
 	updateFn              func(ctx context.Context, key *model.APIKey) error
 	deleteFn              func(ctx context.Context, id int64) error
 	rotateFn              func(ctx context.Context, apiKeyID int64, gracePeriod time.Duration) (*service.RotateResult, error)
@@ -87,6 +88,10 @@ func (m *mockKeySvc) ListByTeam(ctx context.Context, teamID int64) ([]model.APIK
 
 func (m *mockKeySvc) Create(ctx context.Context, input *service.CreateKeyInput) (*service.CreateKeyResult, error) {
 	return m.createFn(ctx, input)
+}
+
+func (m *mockKeySvc) FileKey(ctx context.Context, key *model.APIKey, projectID, applicationID *int64) error {
+	return m.fileKeyFn(ctx, key, projectID, applicationID)
 }
 
 func (m *mockKeySvc) Update(ctx context.Context, key *model.APIKey) error {

@@ -28,13 +28,28 @@ const (
 	ErrBudgetNegative      = "budget_negative"
 	ErrGraceHoursNegative  = "grace_hours_negative"
 
+	// Projects, applications and cost centers, and the key filing under them
+	ErrCostCenterNotFound     = "cost_center_not_found"
+	ErrProjectNotFound        = "project_not_found"
+	ErrApplicationNotFound    = "application_not_found"
+	ErrCostCenterUnavailable  = "cost_center_unavailable"
+	ErrProjectUnavailable     = "project_unavailable"
+	ErrApplicationUnavailable = "application_unavailable"
+	ErrCostCenterNameExists   = "cost_center_name_exists"
+	ErrProjectNameExists      = "project_name_exists"
+	ErrApplicationNameExists  = "application_name_exists"
+	ErrProjectInUse           = "project_in_use"
+	ErrApplicationInUse       = "application_in_use"
+	ErrFilingMismatch         = "filing_mismatch"
+
 	// Budget
-	ErrAlertNotFound      = "alert_not_found"
-	ErrThresholdRange     = "threshold_range"
-	ErrBudgetTargetReq    = "budget_target_required"
-	ErrBudgetTargetMutual = "budget_target_mutual"
-	ErrWebhookURLInvalid  = "webhook_url_invalid"
-	ErrWebhookURLInternal = "webhook_url_internal"
+	ErrAlertNotFound         = "alert_not_found"
+	ErrThresholdRange        = "threshold_range"
+	ErrBudgetTargetReq       = "budget_target_required"
+	ErrBudgetTargetMutual    = "budget_target_mutual"
+	ErrWebhookURLInvalid     = "webhook_url_invalid"
+	ErrWebhookURLInternal    = "webhook_url_internal"
+	ErrCalibrationInProgress = "calibration_in_progress"
 
 	// Users
 	ErrUserNotFound           = "user_not_found"

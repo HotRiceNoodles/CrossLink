@@ -30,6 +30,9 @@ func tenantRouter(limiter gin.HandlerFunc, last gin.HandlerFunc) *gin.Engine {
 		if org, err := strconv.ParseInt(c.GetHeader("X-Test-Key-Org"), 10, 64); err == nil {
 			key.OrgID = &org
 		}
+		if own, err := strconv.Atoi(c.GetHeader("X-Test-Key-Concurrency")); err == nil {
+			key.ConcurrencyLimit = own
+		}
 		c.Set("api_key", key)
 	}, limiter, last)
 	r.GET("/v1/chat/completions", func(*gin.Context) {})

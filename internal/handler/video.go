@@ -296,6 +296,7 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 		InputPrice:      inputPrice,
 		Prompt:          truncateStr(req.Prompt, 200),
 		BudgetScopes:    budgetScopes,
+		Attribution:     middleware.UsageAttribution(c),
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrEncryptionNotConfigured) {

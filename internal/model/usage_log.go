@@ -121,7 +121,17 @@ type UsageLog struct {
 	ContextUtilizationBp *int           `gorm:"default:null" json:"context_utilization_bp,omitempty"`
 	AnalysisFlags        *int           `gorm:"default:null" json:"analysis_flags,omitempty"`
 	ContextSnapshot      datatypes.JSON `gorm:"default:null" json:"context_snapshot,omitempty"`
-	CreatedAt            time.Time      `gorm:"not null;index" json:"created_at"`
+	// Attribution, recorded when the row is built and never rewritten after
+	// (a key transfer or a team changing cost center moves later rows only):
+	// the person behind the key — its holder, or the signed-in caller when
+	// the request carries one — and the project, application and cost center
+	// of the key's team the key was filed under. NULL = no such owner, or a
+	// row written before the columns existed.
+	UserID        *int64    `gorm:"index:idx_usage_logs_user_id,where:user_id IS NOT NULL" json:"user_id,omitempty"`
+	ProjectID     *int64    `gorm:"index:idx_usage_logs_project_id,where:project_id IS NOT NULL" json:"project_id,omitempty"`
+	ApplicationID *int64    `json:"application_id,omitempty"`
+	CostCenterID  *int64    `gorm:"index:idx_usage_logs_cost_center_id,where:cost_center_id IS NOT NULL" json:"cost_center_id,omitempty"`
+	CreatedAt     time.Time `gorm:"not null;index" json:"created_at"`
 }
 
 func (UsageLog) TableName() string { return "usage_logs" }

@@ -8,12 +8,17 @@ import (
 
 // DataLensHourlyMetric is a row in the hourly pre-aggregation table.
 type DataLensHourlyMetric struct {
-	ID              int64     `gorm:"primaryKey" json:"id"`
-	OrgID           int64     `gorm:"not null;index:idx_dhm_org_hour" json:"org_id"`
-	AggLevel        string    `gorm:"size:16;not null" json:"agg_level"`
-	TeamID          *int64    `gorm:"index:idx_dhm_team_hour" json:"team_id"`
-	APIKeyID        *int64    `gorm:"index:idx_dhm_key_hour" json:"api_key_id"`
-	ProviderID      *int64    `gorm:"index:idx_dhm_provider_hour" json:"provider_id"`
+	ID         int64  `gorm:"primaryKey" json:"id"`
+	OrgID      int64  `gorm:"not null;index:idx_dhm_org_hour" json:"org_id"`
+	AggLevel   string `gorm:"size:16;not null" json:"agg_level"`
+	TeamID     *int64 `gorm:"index:idx_dhm_team_hour" json:"team_id"`
+	APIKeyID   *int64 `gorm:"index:idx_dhm_key_hour" json:"api_key_id"`
+	ProviderID *int64 `gorm:"index:idx_dhm_provider_hour" json:"provider_id"`
+	// Attribution owners (usage_logs.user_id / project_id / cost_center_id).
+	// NULL on every level but their own.
+	UserID          *int64    `gorm:"index:idx_dhm_user_hour" json:"user_id"`
+	ProjectID       *int64    `gorm:"index:idx_dhm_project_hour" json:"project_id"`
+	CostCenterID    *int64    `gorm:"index:idx_dhm_cost_center_hour" json:"cost_center_id"`
 	ModelName       *string   `gorm:"size:128;index:idx_dhm_model_hour" json:"model_name"`
 	RouteType       *string   `gorm:"size:16" json:"route_type"`
 	StatusGroup     int       `gorm:"not null;default:200" json:"status_group"`
@@ -78,6 +83,9 @@ type DataLensDailyMetric struct {
 	TeamID          *int64    `json:"team_id"`
 	APIKeyID        *int64    `json:"api_key_id"`
 	ProviderID      *int64    `json:"provider_id"`
+	UserID          *int64    `json:"user_id"`
+	ProjectID       *int64    `json:"project_id"`
+	CostCenterID    *int64    `json:"cost_center_id"`
 	ModelName       *string   `gorm:"size:128" json:"model_name"`
 	RouteType       *string   `gorm:"size:16" json:"route_type"`
 	StatusGroup     int       `gorm:"not null;default:200" json:"status_group"`

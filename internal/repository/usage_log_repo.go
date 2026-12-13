@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
@@ -22,6 +23,18 @@ func (r *UsageLogRepo) baseQuery(orgID int64) *gorm.DB {
 		q = q.Where("org_id = ?", orgID)
 	}
 	return q
+}
+
+// SumProjectTokens returns the tokens (input + output) the ledger holds for a
+// project since a point in time. The project token quota rebuilds a lost
+// counter from it, so the read is bounded by the context the caller passes.
+func (r *UsageLogRepo) SumProjectTokens(ctx context.Context, projectID int64, since time.Time) (int64, error) {
+	var tokens int64
+	err := r.db.WithContext(ctx).Model(&model.UsageLog{}).
+		Select("COALESCE(SUM(input_tokens + output_tokens), 0)").
+		Where("project_id = ? AND created_at >= ?", projectID, since).
+		Scan(&tokens).Error
+	return tokens, err
 }
 
 func (r *UsageLogRepo) Create(ctx context.Context, log *model.UsageLog) error {

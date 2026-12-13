@@ -19,6 +19,7 @@ import (
 	"github.com/crosslink/internal/debug/upstream"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
@@ -294,7 +295,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 			if grErr == nil && grResult != nil {
 				if grResult.Blocked && (grResult.Action == "block" || grResult.Action == "review") {
 					// Upstream tokens were already consumed — record usage before returning.
-					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), openaiReq,
+					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq,
 						resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
 						result.Route, pn, latencyMs, result.FallbackCount, totalRetries,
 						true, grResult.RuleName, grResult.Truncated, "")
@@ -338,7 +339,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	sessionID := c.GetHeader("X-Session-ID")
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, teamID, openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
+	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -529,7 +530,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				}
 				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
 				_, _, grTrunc := guardrailContext(c)
-				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
+				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
 					&playgroundUsageExtra{ReasoningTokens: reasoningTokens},
 					result.Route, pn, time.Since(start).Milliseconds(), result.FallbackCount, totalRetries,
 					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String())
@@ -637,7 +638,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	sessionID := c.GetHeader("X-Session-ID")
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, teamID, openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc,
+	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc,
 		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h},
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
 }
@@ -674,7 +675,11 @@ func playgroundCacheCostWithTTL(route *router.RouteResult, in, out, cacheRead, c
 }
 
 func (h *PlaygroundHandler) logUsage(
-	sessionID string, orgID, teamID int64, req *domain.OpenAIRequest,
+	sessionID string, orgID, teamID int64,
+	// attr is read by the caller before detaching from the request; a
+	// playground call carries the signed-in caller and no key.
+	attr service.Attribution,
+	req *domain.OpenAIRequest,
 	inputTokens, outputTokens, cacheRead, cacheCreation int,
 	// cost is the request's priced cost. nil = this path captured no upstream
 	// usage: no cache fields, no precomputed cost and no recorded discount on
@@ -691,7 +696,7 @@ func (h *PlaygroundHandler) logUsage(
 ) {
 	defer func() { recover() }()
 
-	entry := &service.UsageEntry{
+	entry := attr.ApplyTo(&service.UsageEntry{
 		RouteType:      "playground",
 		ModelRequested: req.Model,
 		ModelUsed:      route.ProviderModel,
@@ -706,7 +711,7 @@ func (h *PlaygroundHandler) logUsage(
 		LatencyMs:      latencyMs,
 		FallbackCount:  fallbackCount,
 		RetryCount:     retryCount,
-	}
+	})
 	if cost != nil {
 		entry.CacheReadTokens = cacheRead
 		entry.CacheCreationTokens = cacheCreation
@@ -970,11 +975,12 @@ func (h *PlaygroundHandler) ImageGenerate(c *gin.Context) {
 
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
+	attr := middleware.UsageAttribution(c)
 	go func() {
 		defer func() { recover() }()
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		entry := &service.UsageEntry{
+		entry := attr.ApplyTo(&service.UsageEntry{
 			RouteType:       "playground_image",
 			ModelRequested:  req.Model,
 			ModelUsed:       route.ProviderModel,
@@ -989,7 +995,7 @@ func (h *PlaygroundHandler) ImageGenerate(c *gin.Context) {
 			ImageCount:      imageCount,
 			ImageSize:       req.Size,
 			ImageQuality:    req.Quality,
-		}
+		})
 		if grTriggered {
 			entry.GuardrailTriggered = true
 			entry.GuardrailRule = grRule
@@ -1136,11 +1142,12 @@ func (h *PlaygroundHandler) TextToSpeech(c *gin.Context) {
 
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
+	attr := middleware.UsageAttribution(c)
 	go func() {
 		defer func() { recover() }()
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		entry := &service.UsageEntry{
+		entry := attr.ApplyTo(&service.UsageEntry{
 			RouteType:       "playground_audio",
 			ModelRequested:  req.Model,
 			ModelUsed:       successRoute.ProviderModel,
@@ -1150,7 +1157,7 @@ func (h *PlaygroundHandler) TextToSpeech(c *gin.Context) {
 			StatusCode:      http.StatusOK,
 			LatencyMs:       latencyMs,
 			PrecomputedCost: cost,
-		}
+		})
 		if grTriggered {
 			entry.GuardrailTriggered = true
 			entry.GuardrailRule = grRule
@@ -1296,6 +1303,7 @@ func (h *PlaygroundHandler) VideoGenerate(c *gin.Context) {
 		InputPrice:     route.InputPrice,
 		Prompt:         truncateStr(req.Prompt, 200),
 		BudgetScopes:   budgetScopes,
+		Attribution:    middleware.UsageAttribution(c),
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrEncryptionNotConfigured) {
@@ -1550,11 +1558,12 @@ func (h *PlaygroundHandler) handleTranscribeOrTranslate(c *gin.Context, isTransl
 
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
+	attr := middleware.UsageAttribution(c)
 	go func() {
 		defer func() { recover() }()
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		h.usageSvc.Log(bgCtx, &service.UsageEntry{
+		h.usageSvc.Log(bgCtx, attr.ApplyTo(&service.UsageEntry{
 			RouteType:          "playground_audio",
 			ModelRequested:     req.Model,
 			ModelUsed:          route.ProviderModel,
@@ -1569,7 +1578,7 @@ func (h *PlaygroundHandler) handleTranscribeOrTranslate(c *gin.Context, isTransl
 			GuardrailTriggered: grTriggered,
 			GuardrailRule:      grRule,
 			GuardrailTruncated: grTruncated,
-		})
+		}))
 		if h.latencySvc != nil {
 			h.latencySvc.RecordLatency(bgCtx, pn, latencyMs)
 		}

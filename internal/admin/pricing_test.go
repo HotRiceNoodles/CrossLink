@@ -284,6 +284,18 @@ func TestUsage_ReconciliationExport_ScopedToCaller(t *testing.T) {
 	assert.NotContains(t, export("member", teamA, true, "&key_id=2"), "model-b")
 	// A non-admin without a team sees nothing.
 	assert.NotContains(t, export("viewer", 0, true, ""), "model-")
+	// An org admin reads the whole organization, other teams' keys included,
+	// and — like anyone but the platform admin — on the billable basis.
+	orgAdmin := export(model.RoleOrgAdmin, 0, true, "")
+	assert.Contains(t, orgAdmin, "model-a")
+	assert.Contains(t, orgAdmin, "model-b")
+	assert.Contains(t, orgAdmin, "team-b-key")
+	assert.NotContains(t, orgAdmin, "model-noorg")
+	assert.NotContains(t, orgAdmin, "0.0100", "the upstream cost is masked")
+	assert.Contains(t, orgAdmin, "0.0200")
+	// An org admin whom the request gives no organization reads nothing, as in
+	// applyTeamScope: the whole instance is not theirs to reconcile.
+	assert.NotContains(t, export(model.RoleOrgAdmin, 0, false, ""), "model-")
 	// The platform admin sees both teams; org-less history needs the platform
 	// scope (no org context).
 	inOrg := export("admin", 0, true, "")

@@ -269,15 +269,6 @@ mcp:
 #     interval: 1h                 # Aggregation run interval
 #     lookback: 3h                 # Re-aggregate window each run (late arrivals)
 #     backfill_days: 7             # Days to backfill on first start
-#     backfill_concurrency: 1      # Parallel workers for backfill
-#     levels:                      # Aggregation dimensions (subset allowed)
-#       - global
-#       - by_model
-#       - by_team
-#       - by_provider
-#       - by_key
-#       - team_model
-#       - key_model
 #   from_name: "CrossLink DataLens"   # Sender name for DataLens email reports
 #   # from_address: "noreply@example.com"  # Sender address (required for reports)
 

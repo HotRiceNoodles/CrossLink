@@ -725,7 +725,8 @@ func (h *ProviderHandler) ListAdapters(c *gin.Context) {
 
 // logTestUsage records a successful admin test call as a "test" usage row.
 // accountID is the plan-pool account whose key was used (0 = the provider's).
-func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp *domain.OpenAIResponse, latencyMs int64, orgID int64, accountID int64) {
+// attr is read by the caller before this detaches: the row is the admin's.
+func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp *domain.OpenAIResponse, latencyMs int64, orgID int64, accountID int64, attr service.Attribution) {
 	if h.usageSvc == nil {
 		return
 	}
@@ -741,7 +742,7 @@ func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp
 		defer func() { recover() }()
 		bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		h.usageSvc.Log(bgCtx, &service.UsageEntry{
+		h.usageSvc.Log(bgCtx, attr.ApplyTo(&service.UsageEntry{
 			RouteType:         "test",
 			ModelRequested:    modelName,
 			ModelUsed:         resp.Model,
@@ -752,6 +753,6 @@ func (h *ProviderHandler) logTestUsage(p *model.Provider, modelName string, resp
 			OutputTokens:      outputTokens,
 			LatencyMs:         latencyMs,
 			StatusCode:        200,
-		})
+		}))
 	}()
 }

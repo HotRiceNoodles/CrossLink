@@ -12,6 +12,7 @@ import (
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/dialect"
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/repository"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -152,18 +153,196 @@ func (s *DataLensAggregatorService) runAggregationCycle(ctx context.Context) err
 	return firstErr
 }
 
-// dimInfo maps a usage_logs dimension column to its SELECT alias and INSERT column name.
+// dimInfo maps a usage_logs dimension column to the column name the
+// pre-agg tables store it under (insertCol) and the expression it is grouped
+// by (groupCol, the raw column or the stand-in for the user dimension).
 type dimInfo struct {
-	selectExpr string // e.g. "model_requested AS model_name"
-	insertCol  string // e.g. "model_name"
-	groupCol   string // e.g. "model_requested" (raw column for GROUP BY)
+	insertCol string // e.g. "model_name"
+	groupCol  string // e.g. "model_requested" (raw column for GROUP BY)
 }
 
+// usageUserExpr is the user a usage row is filed under: the row's own user_id, or — for rows
+// written before the column existed — the key's current holder. It is the stand-in the usage
+// list, the user_id filter and GET /usage/attribution apply (internal/admin/usage.go), so the
+// by_user level agrees with them instead of filing every pre-upgrade row under "no user".
+const usageUserExpr = "COALESCE(user_id, (SELECT k.created_by_id FROM api_keys k WHERE k.id = usage_logs.api_key_id))"
+
+// dimSourceExpr is the expression a dimension is read from in usage_logs: the user dimension
+// goes through the key-holder stand-in, the others are the plain columns.
+func dimSourceExpr(dim string) string {
+	if dim == "user_id" {
+		return usageUserExpr
+	}
+	return dim
+}
+
+// dimMapping maps a usage_logs dimension column to its SELECT expression and
+// the column name the pre-agg tables store it under. The entries after
+// cost_center_id are source-only: usage_logs has the columns, no level
+// writes them, and OnTheFly reads them for a query that asks for them.
 var dimMapping = map[string]dimInfo{
-	"model_requested": {selectExpr: "model_requested AS model_name", insertCol: "model_name", groupCol: "model_requested"},
-	"team_id":         {selectExpr: "team_id", insertCol: "team_id", groupCol: "team_id"},
-	"api_key_id":      {selectExpr: "api_key_id", insertCol: "api_key_id", groupCol: "api_key_id"},
-	"provider_id":     {selectExpr: "provider_id", insertCol: "provider_id", groupCol: "provider_id"},
+	"model_requested": {insertCol: "model_name", groupCol: "model_requested"},
+	"team_id":         {insertCol: "team_id", groupCol: "team_id"},
+	"api_key_id":      {insertCol: "api_key_id", groupCol: "api_key_id"},
+	"provider_id":     {insertCol: "provider_id", groupCol: "provider_id"},
+	"user_id":         {insertCol: "user_id", groupCol: usageUserExpr},
+	"project_id":      {insertCol: "project_id", groupCol: "project_id"},
+	"cost_center_id":  {insertCol: "cost_center_id", groupCol: "cost_center_id"},
+	"route_type":      {insertCol: "route_type", groupCol: "route_type"},
+	"error_type":      {insertCol: "error_type", groupCol: "error_type"},
+	"agent_type":      {insertCol: "agent_type", groupCol: "agent_type"},
+}
+
+// queryDimColumns names the usage_logs column behind each DataLens query
+// dimension (the names a caller groups and filters by). The column the
+// result is read back as is repository.dimensionColumnMap;
+// TestQueryDimensions_AgreeWithRepository pins the two together.
+var queryDimColumns = map[string]string{
+	"model":       "model_requested",
+	"team":        "team_id",
+	"key":         "api_key_id",
+	"provider":    "provider_id",
+	"user":        "user_id",
+	"project":     "project_id",
+	"cost_center": "cost_center_id",
+	"route":       "route_type",
+	"error_type":  "error_type",
+	"agent":       "agent_type",
+}
+
+// hourlyColumn is one column of the hourly aggregation: the name it is
+// stored under and the expression it is computed with.
+type hourlyColumn struct{ col, expr string }
+
+// hourlyColumns is the row the hourly aggregation produces per (org,
+// dimensions, status group, hour): the given dimensions, the status group,
+// the hour and the measures. The aggregator INSERTs it into
+// datalens_hourly_metrics (buildHourlySQL) and OnTheFly runs the same SELECT
+// for a query no level covers — every measure is defined exactly here, once.
+//
+// The second return is the GROUP BY that goes with it, org_id first.
+func (s *DataLensAggregatorService) hourlyColumns(dims []string) ([]hourlyColumn, []string, error) {
+	var cols []hourlyColumn
+	groupBy := []string{"org_id"}
+	for _, dim := range dims {
+		info, ok := dimMapping[dim]
+		if !ok {
+			return nil, nil, fmt.Errorf("dimension column %q is not mapped in usage_logs", dim)
+		}
+		cols = append(cols, hourlyColumn{col: info.insertCol, expr: info.groupCol})
+		groupBy = append(groupBy, info.groupCol)
+	}
+
+	hourTrunc := s.d.DateTrunc("hour", "created_at")
+	cols = append(cols,
+		hourlyColumn{"status_group", statusGroupCASE()},
+		hourlyColumn{"hour_bucket", hourTrunc},
+
+		hourlyColumn{"request_count", "COUNT(*)"},
+		hourlyColumn{"input_tokens", "SUM(input_tokens)"},
+		hourlyColumn{"output_tokens", "SUM(output_tokens)"},
+		hourlyColumn{"reasoning_tokens", "SUM(reasoning_tokens)"},
+		hourlyColumn{"cache_read_tokens", "SUM(cache_read_tokens)"},
+		// Billing observability (批次二 + KV-cache P2).
+		hourlyColumn{"cache_creation_tokens", "SUM(cache_creation_tokens)"},
+		hourlyColumn{"prompt_cache_input_tokens", s.d.ConditionalSumCol("input_tokens", "NOT cache_hit")},
+		hourlyColumn{"tiered_requests", s.d.ConditionalSum("service_tier != ''")},
+		hourlyColumn{"tool_requests", s.d.ConditionalSum("tools_used IS NOT NULL")},
+		hourlyColumn{"total_cost", "SUM(cost)"},
+		hourlyColumn{"total_billable_cost", "SUM(CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END)"},
+		hourlyColumn{"total_latency_ms", "SUM(latency_ms)"},
+		hourlyColumn{"min_latency_ms", "MIN(latency_ms)"},
+		hourlyColumn{"max_latency_ms", "MAX(latency_ms)"},
+		hourlyColumn{"latency_samples", "COUNT(*)"},
+		hourlyColumn{"total_first_token_ms", "SUM(COALESCE(first_token_ms, 0))"},
+		hourlyColumn{"first_token_samples", "COUNT(first_token_ms)"},
+		hourlyColumn{"error_count", s.d.ConditionalSum("status_code >= 400")},
+		hourlyColumn{"fallback_count", s.d.ConditionalSum("fallback_count > 0")},
+		hourlyColumn{"retry_count", s.d.ConditionalSum("retry_count > 0")},
+		hourlyColumn{"guardrail_blocks", s.d.ConditionalSum("guardrail_triggered")},
+		hourlyColumn{"cache_hits", s.d.ConditionalSum("cache_hit")},
+		hourlyColumn{"distinct_sessions", "COUNT(DISTINCT CASE WHEN session_id != '' THEN session_id END)"},
+		hourlyColumn{"distinct_keys", "COUNT(DISTINCT api_key_id)"},
+		hourlyColumn{"latency_bucket_50", s.d.ConditionalSum("latency_ms BETWEEN 0 AND 49")},
+		hourlyColumn{"latency_bucket_100", s.d.ConditionalSum("latency_ms BETWEEN 50 AND 99")},
+		hourlyColumn{"latency_bucket_200", s.d.ConditionalSum("latency_ms BETWEEN 100 AND 199")},
+		hourlyColumn{"latency_bucket_500", s.d.ConditionalSum("latency_ms BETWEEN 200 AND 499")},
+		hourlyColumn{"latency_bucket_1000", s.d.ConditionalSum("latency_ms BETWEEN 500 AND 999")},
+		hourlyColumn{"latency_bucket_2000", s.d.ConditionalSum("latency_ms BETWEEN 1000 AND 1999")},
+		hourlyColumn{"latency_bucket_5000", s.d.ConditionalSum("latency_ms BETWEEN 2000 AND 4999")},
+		hourlyColumn{"latency_bucket_slow", s.d.ConditionalSum("latency_ms >= 5000")},
+		hourlyColumn{"ctx_system_tokens", s.d.ConditionalSumCol("system_tokens", ctxAnalyzedCond)},
+		hourlyColumn{"ctx_history_tokens", s.d.ConditionalSumCol("history_tokens", ctxAnalyzedCond)},
+		hourlyColumn{"ctx_question_tokens", s.d.ConditionalSumCol("question_tokens", ctxAnalyzedCond)},
+		hourlyColumn{"ctx_tool_tokens", s.d.ConditionalSumCol("tool_tokens", ctxAnalyzedCond)},
+		hourlyColumn{"ctx_tool_output_tokens", s.d.ConditionalSumCol("tool_output_tokens", ctxAnalyzedCond)},
+		hourlyColumn{"ctx_total_window", s.d.ConditionalSumCol("context_window", ctxAnalyzedCond)},
+		hourlyColumn{"ctx_analyzed_count", s.d.ConditionalCountWhere(ctxAnalyzedCond)},
+		hourlyColumn{"ctx_overflow_count", s.d.ConditionalSum(ctxAnalyzedCond + " AND (analysis_flags & 1) != 0")},
+		hourlyColumn{"ctx_window_unknown_count", s.d.ConditionalSum(ctxAnalyzedCond + " AND (analysis_flags & 8) != 0")},
+		hourlyColumn{"ctx_util_bucket_lt50", s.d.ConditionalSum(ctxAnalyzedCond + " AND context_utilization_bp >= 0 AND context_utilization_bp < 5000")},
+		hourlyColumn{"ctx_util_bucket_50_80", s.d.ConditionalSum(ctxAnalyzedCond + " AND context_utilization_bp >= 5000 AND context_utilization_bp < 8000")},
+		hourlyColumn{"ctx_util_bucket_80_95", s.d.ConditionalSum(ctxAnalyzedCond + " AND context_utilization_bp >= 8000 AND context_utilization_bp < 9500")},
+		hourlyColumn{"ctx_util_bucket_gt95", s.d.ConditionalSum(ctxAnalyzedCond + " AND context_utilization_bp >= 9500")},
+	)
+	groupBy = append(groupBy, statusGroupCASE(), hourTrunc)
+	return cols, groupBy, nil
+}
+
+// hourlySelect is the SELECT behind the hourly aggregation for one dimension
+// set: what usage_logs adds up to per (org, dimensions, status group, hour),
+// over a window bound by two placeholders (start, end). With a level name the
+// rows carry agg_level, as the INSERT into datalens_hourly_metrics needs
+// (buildHourlySQL); without one the row set is what OnTheFly hands a query.
+func (s *DataLensAggregatorService) hourlySelect(level string, dims []string) (string, error) {
+	cols, groupBy, err := s.hourlyColumns(dims)
+	if err != nil {
+		return "", err
+	}
+	names := []string{"org_id"}
+	selects := []string{"org_id"}
+	if level != "" {
+		names = append(names, "agg_level")
+		selects = append(selects, fmt.Sprintf("'%s' AS agg_level", level))
+	}
+	for _, c := range cols {
+		names = append(names, c.col)
+		selects = append(selects, c.expr+" AS "+c.col)
+	}
+	sql := fmt.Sprintf("SELECT %s\nFROM usage_logs\nWHERE %s AND %s AND org_id IS NOT NULL\nGROUP BY %s",
+		strings.Join(selects, ", "), s.d.TimeGteExpr("created_at"), s.d.TimeLtExpr("created_at"), strings.Join(groupBy, ", "))
+	if level == "" {
+		return sql, nil
+	}
+	return "INSERT INTO datalens_hourly_metrics (" + strings.Join(names, ", ") + ")\n" + sql, nil
+}
+
+// buildHourlySQL is the hourly window replacement of one level: its INSERT
+// ... SELECT over usage_logs, bound to [start, end).
+func (s *DataLensAggregatorService) buildHourlySQL(level AggregateLevel, start, end time.Time) (string, []any, error) {
+	sql, err := s.hourlySelect(level.Name, level.Dimensions)
+	if err != nil {
+		return "", nil, fmt.Errorf("level %s: %w", level.Name, err)
+	}
+	return sql, []any{start, end}, nil
+}
+
+// OnTheFly is the usage_logs source of repository.PgMetricsStore
+// (repository.OnTheFlySource): the hourly aggregation's SELECT for the given
+// DataLens dimensions, with two placeholders for the window's start and end.
+// Only the requested dimensions are grouped by, so a query no pre-aggregation
+// level covers — project × user, a team-scoped caller filtering by team, a
+// drill-down path — is answered from the same measures the levels hold.
+func (s *DataLensAggregatorService) OnTheFly(dims []string) (string, error) {
+	cols := make([]string, 0, len(dims))
+	for _, d := range dims {
+		col, ok := queryDimColumns[d]
+		if !ok {
+			return "", fmt.Errorf("dimension %q has no column in usage_logs", d)
+		}
+		cols = append(cols, col)
+	}
+	return s.hourlySelect("", cols)
 }
 
 // aggregateHourly runs the hourly window replacement for all levels.
@@ -190,7 +369,10 @@ func (s *DataLensAggregatorService) aggregateHourly(ctx context.Context) error {
 			delSQL,
 			[]any{level.Name, start, now},
 			func(tx *gorm.DB) (int64, error) {
-				sql, args := s.buildHourlySQL(level, start, now)
+				sql, args, err := s.buildHourlySQL(level, start, now)
+				if err != nil {
+					return 0, err
+				}
 				result := tx.Exec(sql, args...)
 				return result.RowsAffected, result.Error
 			})
@@ -253,144 +435,40 @@ func (s *DataLensAggregatorService) bucketBound(col, op, gran string) string {
 	return fmt.Sprintf("%s %s ?", col, op)
 }
 
-// dayKeySource names one table a daily replace reads: the column it buckets
-// by and the filter selecting the window's rows in it. The filter binds the
-// window's start and end.
-type dayKeySource struct {
-	table, col, where string
+// dayOfBound is the session time zone's day of a bound, cut by the database
+// itself — the cut the daily rows are bucketed by. PostgreSQL cannot type a
+// bare parameter inside date_trunc, so it is cast there; SQLite's DATE reads
+// the bound as it is.
+func (s *DataLensAggregatorService) dayOfBound() string {
+	if s.d.Name() == "sqlite" {
+		return s.d.DateTrunc("day", "?")
+	}
+	return s.d.DateTrunc("day", "CAST(? AS TIMESTAMPTZ)")
 }
 
-// windowDelete clears the daily rows a replace is about to rewrite: the
-// window's own day range — its bounds are UTC midnights — plus every day its
-// sources bucket into. The two differ on PostgreSQL under a non-UTC session
-// zone: date_trunc('day', ts) follows the zone while the range follows UTC,
-// so the hours at the window's edge land on the neighbouring local day. Rows
-// left standing there made the insert fail on the unique index (idx_ddm_upsert,
-// idx_dtdm_upsert) for the rest of that local day.
-func (s *DataLensAggregatorService) windowDelete(table string, dayStart, dayEnd time.Time, sources ...dayKeySource) (string, []any) {
-	sql := "DELETE FROM " + table + " WHERE (" +
-		s.bucketBound("day_bucket", ">=", "day") + " AND " +
-		s.bucketBound("day_bucket", "<", "day") + ")"
-	args := []any{dayStart, dayEnd}
-	keySets := make([]string, 0, len(sources))
-	for _, src := range sources {
-		keySets = append(keySets, "SELECT DISTINCT "+s.d.DateTrunc("day", src.col)+" FROM "+src.table+" WHERE "+src.where)
-		args = append(args, dayStart, dayEnd)
-	}
-	if len(keySets) > 0 {
-		sql += " OR day_bucket IN (" + strings.Join(keySets, " UNION ") + ")"
-	}
-	return sql, args
+// dayWindow selects the rows of a timestamp column whose day — in the session
+// time zone, the day the daily tables are bucketed by — is at least the day
+// of dayStart and before the day of dayEnd. A day is always taken whole. The
+// window's bounds are instants (UTC midnights): cutting the rows at them
+// leaves the day at each edge with only the hours inside the window, and it
+// stays that way once the day has left the window. The first comparison is a
+// plain instant one, a day early, so the column's index still narrows the
+// scan; the day comparisons make the exact cut.
+func (s *DataLensAggregatorService) dayWindow(col string, dayStart, dayEnd time.Time) (string, []any) {
+	dayOf := s.d.DateTrunc("day", col)
+	sql := s.bucketBound(col, ">=", "day") + " AND " +
+		dayOf + " >= " + s.dayOfBound() + " AND " +
+		dayOf + " < " + s.dayOfBound()
+	return sql, []any{dayStart.Add(-24 * time.Hour), dayStart, dayEnd}
 }
 
-func (s *DataLensAggregatorService) buildHourlySQL(level AggregateLevel, start, end time.Time) (string, []any) {
-	hourTrunc := s.d.DateTrunc("hour", "created_at")
-
-	// Build dimension-related SELECT / INSERT / GROUP BY fragments.
-	var dimSelects, dimInserts, dimGroups []string
-	for _, dim := range level.Dimensions {
-		info, ok := dimMapping[dim]
-		if !ok {
-			continue
-		}
-		dimSelects = append(dimSelects, info.selectExpr)
-		dimInserts = append(dimInserts, info.insertCol)
-		dimGroups = append(dimGroups, info.groupCol)
-	}
-
-	// INSERT column list
-	insertCols := []string{
-		"org_id", "agg_level",
-	}
-	insertCols = append(insertCols, dimInserts...)
-	insertCols = append(insertCols,
-		"status_group", "hour_bucket",
-		"request_count", "input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens",
-		"cache_creation_tokens", "prompt_cache_input_tokens", "tiered_requests", "tool_requests",
-		"total_cost", "total_billable_cost", "total_latency_ms", "min_latency_ms", "max_latency_ms", "latency_samples",
-		"total_first_token_ms", "first_token_samples",
-		"error_count", "fallback_count", "retry_count", "guardrail_blocks", "cache_hits",
-		"distinct_sessions", "distinct_keys",
-		"latency_bucket_50", "latency_bucket_100", "latency_bucket_200",
-		"latency_bucket_500", "latency_bucket_1000", "latency_bucket_2000",
-		"latency_bucket_5000", "latency_bucket_slow",
-		"ctx_system_tokens", "ctx_history_tokens", "ctx_question_tokens", "ctx_tool_tokens",
-		"ctx_tool_output_tokens", "ctx_total_window",
-		"ctx_analyzed_count", "ctx_overflow_count", "ctx_window_unknown_count",
-		"ctx_util_bucket_lt50", "ctx_util_bucket_50_80", "ctx_util_bucket_80_95", "ctx_util_bucket_gt95",
-	)
-
-	// SELECT expressions
-	selectExprs := []string{
-		"org_id",
-		fmt.Sprintf("'%s' AS agg_level", level.Name),
-	}
-	selectExprs = append(selectExprs, dimSelects...)
-	selectExprs = append(selectExprs,
-		statusGroupCASE(),
-		hourTrunc+" AS hour_bucket",
-
-		"COUNT(*) AS request_count",
-		"SUM(input_tokens) AS input_tokens",
-		"SUM(output_tokens) AS output_tokens",
-		"SUM(reasoning_tokens) AS reasoning_tokens",
-		"SUM(cache_read_tokens) AS cache_read_tokens",
-		// Billing observability (批次二 + KV-cache P2).
-		"SUM(cache_creation_tokens) AS cache_creation_tokens",
-		s.d.ConditionalSumCol("input_tokens", "NOT cache_hit")+" AS prompt_cache_input_tokens",
-		s.d.ConditionalSum("service_tier != ''")+" AS tiered_requests",
-		s.d.ConditionalSum("tools_used IS NOT NULL")+" AS tool_requests",
-		"SUM(cost) AS total_cost",
-		"SUM(CASE WHEN billable_cost > 0 THEN billable_cost ELSE cost END) AS total_billable_cost",
-		"SUM(latency_ms) AS total_latency_ms",
-		"MIN(latency_ms) AS min_latency_ms",
-		"MAX(latency_ms) AS max_latency_ms",
-		"COUNT(*) AS latency_samples",
-		"SUM(COALESCE(first_token_ms, 0)) AS total_first_token_ms",
-		"COUNT(first_token_ms) AS first_token_samples",
-		s.d.ConditionalSum("status_code >= 400")+" AS error_count",
-		s.d.ConditionalSum("fallback_count > 0")+" AS fallback_count",
-		s.d.ConditionalSum("retry_count > 0")+" AS retry_count",
-		s.d.ConditionalSum("guardrail_triggered")+" AS guardrail_blocks",
-		s.d.ConditionalSum("cache_hit")+" AS cache_hits",
-		"COUNT(DISTINCT CASE WHEN session_id != '' THEN session_id END) AS distinct_sessions",
-		"COUNT(DISTINCT api_key_id) AS distinct_keys",
-		s.d.ConditionalSum("latency_ms BETWEEN 0 AND 49")+" AS latency_bucket_50",
-		s.d.ConditionalSum("latency_ms BETWEEN 50 AND 99")+" AS latency_bucket_100",
-		s.d.ConditionalSum("latency_ms BETWEEN 100 AND 199")+" AS latency_bucket_200",
-		s.d.ConditionalSum("latency_ms BETWEEN 200 AND 499")+" AS latency_bucket_500",
-		s.d.ConditionalSum("latency_ms BETWEEN 500 AND 999")+" AS latency_bucket_1000",
-		s.d.ConditionalSum("latency_ms BETWEEN 1000 AND 1999")+" AS latency_bucket_2000",
-		s.d.ConditionalSum("latency_ms BETWEEN 2000 AND 4999")+" AS latency_bucket_5000",
-		s.d.ConditionalSum("latency_ms >= 5000")+" AS latency_bucket_slow",
-		s.d.ConditionalSumCol("system_tokens", ctxAnalyzedCond)+" AS ctx_system_tokens",
-		s.d.ConditionalSumCol("history_tokens", ctxAnalyzedCond)+" AS ctx_history_tokens",
-		s.d.ConditionalSumCol("question_tokens", ctxAnalyzedCond)+" AS ctx_question_tokens",
-		s.d.ConditionalSumCol("tool_tokens", ctxAnalyzedCond)+" AS ctx_tool_tokens",
-		s.d.ConditionalSumCol("tool_output_tokens", ctxAnalyzedCond)+" AS ctx_tool_output_tokens",
-		s.d.ConditionalSumCol("context_window", ctxAnalyzedCond)+" AS ctx_total_window",
-		s.d.ConditionalCountWhere(ctxAnalyzedCond)+" AS ctx_analyzed_count",
-		s.d.ConditionalSum(ctxAnalyzedCond+" AND (analysis_flags & 1) != 0")+" AS ctx_overflow_count",
-		s.d.ConditionalSum(ctxAnalyzedCond+" AND (analysis_flags & 8) != 0")+" AS ctx_window_unknown_count",
-		s.d.ConditionalSum(ctxAnalyzedCond+" AND context_utilization_bp >= 0 AND context_utilization_bp < 5000")+" AS ctx_util_bucket_lt50",
-		s.d.ConditionalSum(ctxAnalyzedCond+" AND context_utilization_bp >= 5000 AND context_utilization_bp < 8000")+" AS ctx_util_bucket_50_80",
-		s.d.ConditionalSum(ctxAnalyzedCond+" AND context_utilization_bp >= 8000 AND context_utilization_bp < 9500")+" AS ctx_util_bucket_80_95",
-		s.d.ConditionalSum(ctxAnalyzedCond+" AND context_utilization_bp >= 9500")+" AS ctx_util_bucket_gt95",
-	)
-
-	// GROUP BY columns
-	groupBy := []string{"org_id"}
-	groupBy = append(groupBy, dimGroups...)
-	groupBy = append(groupBy, statusGroupCASE(), hourTrunc)
-
-	sql := fmt.Sprintf(
-		"INSERT INTO datalens_hourly_metrics (%s)\nSELECT %s\nFROM usage_logs\nWHERE created_at >= ? AND created_at < ? AND org_id IS NOT NULL\nGROUP BY %s",
-		strings.Join(insertCols, ", "),
-		strings.Join(selectExprs, ",\n"),
-		strings.Join(groupBy, ", "),
-	)
-
-	return sql, []any{start, end}
+// windowDelete clears the daily rows a replace is about to rewrite: the days
+// of the window in the session time zone, from the day of dayStart up to the
+// day before that of dayEnd — the days dayWindow selects from the sources, so
+// each of them is cleared before it is inserted again, whole or not at all.
+func (s *DataLensAggregatorService) windowDelete(table string, dayStart, dayEnd time.Time) (string, []any) {
+	return "DELETE FROM " + table + " WHERE day_bucket >= " + s.dayOfBound() +
+		" AND day_bucket < " + s.dayOfBound(), []any{dayStart, dayEnd}
 }
 
 // aggregateDaily runs the two-step daily aggregation.
@@ -400,9 +478,10 @@ func (s *DataLensAggregatorService) aggregateDaily(ctx context.Context) error {
 	// Re-aggregate the last few complete days each cycle — aggregation is a
 	// per-day UPSERT (idempotent), so a wider window self-heals a missed run
 	// (process down across midnight, transient failure) instead of leaving a
-	// permanent gap. Steady-state used to touch only yesterday.
-	const dailyLookbackDays = 3
-	dayStart := dayEnd.Add(-dailyLookbackDays * 24 * time.Hour)
+	// permanent gap. Steady-state used to touch only yesterday. Day-granularity
+	// queries read this window plus today from the hourly table instead
+	// (repository.preAggSource), so the two must agree on its length.
+	dayStart := dayEnd.Add(-repository.DailyFoldLookbackDays * 24 * time.Hour)
 
 	// Step 1: Aggregate from hourly_metrics to daily_metrics (SUM/MIN/MAX).
 	if err := s.aggregateDailyFromHourly(ctx, dayStart, dayEnd); err != nil {
@@ -436,12 +515,14 @@ func (s *DataLensAggregatorService) aggregateDailyFromHourly(ctx context.Context
 	}
 
 	// Build SELECT: SUM for most, MIN for min_latency, MAX for max_latency, 0 for distinct.
+	// The dimension columns are spelled out here and in the INSERT and GROUP BY
+	// lists below: a column added to the tables has to join all three.
+	dimensionCols := []string{"team_id", "api_key_id", "provider_id", "user_id", "project_id", "cost_center_id",
+		"model_name", "route_type", "status_group"}
 	var selectExprs []string
-	selectExprs = append(selectExprs,
-		"org_id", "agg_level", "team_id", "api_key_id", "provider_id",
-		"model_name", "route_type", "status_group",
-		dayTrunc+" AS day_bucket",
-	)
+	selectExprs = append(selectExprs, "org_id", "agg_level")
+	selectExprs = append(selectExprs, dimensionCols...)
+	selectExprs = append(selectExprs, dayTrunc+" AS day_bucket")
 	for _, col := range sumCols {
 		selectExprs = append(selectExprs, "SUM("+col+") AS "+col)
 	}
@@ -453,37 +534,34 @@ func (s *DataLensAggregatorService) aggregateDailyFromHourly(ctx context.Context
 	)
 
 	// INSERT column list: all dimension + metric columns.
-	insertCols := []string{
-		"org_id", "agg_level", "team_id", "api_key_id", "provider_id",
-		"model_name", "route_type", "status_group", "day_bucket",
-	}
+	insertCols := []string{"org_id", "agg_level"}
+	insertCols = append(insertCols, dimensionCols...)
+	insertCols = append(insertCols, "day_bucket")
 	insertCols = append(insertCols, sumCols...)
 	insertCols = append(insertCols, "min_latency_ms", "max_latency_ms", "distinct_sessions", "distinct_keys")
 
 	// GROUP BY
-	groupBy := []string{
-		"org_id", "agg_level", "team_id", "api_key_id", "provider_id",
-		"model_name", "route_type", "status_group",
-		dayTrunc,
-	}
+	groupBy := []string{"org_id", "agg_level"}
+	groupBy = append(groupBy, dimensionCols...)
+	groupBy = append(groupBy, dayTrunc)
 
+	// Whole days of the session time zone, see dayWindow.
+	where, args := s.dayWindow("hour_bucket", dayStart, dayEnd)
 	sql := fmt.Sprintf(
-		"INSERT INTO datalens_daily_metrics (%s)\nSELECT %s\nFROM datalens_hourly_metrics\nWHERE %s AND %s\nGROUP BY %s",
+		"INSERT INTO datalens_daily_metrics (%s)\nSELECT %s\nFROM datalens_hourly_metrics\nWHERE %s\nGROUP BY %s",
 		strings.Join(insertCols, ", "),
 		strings.Join(selectExprs, ",\n"),
-		s.bucketBound("hour_bucket", ">=", "day"),
-		s.bucketBound("hour_bucket", "<", "day"),
+		where,
 		strings.Join(groupBy, ", "),
 	)
 
 	t0 := time.Now()
 	// One statement covers every agg_level (GROUP BY includes agg_level), so
 	// the delete clears the window for all levels at once.
-	delSQL, delArgs := s.windowDelete("datalens_daily_metrics", dayStart, dayEnd,
-		dayKeySource{"datalens_hourly_metrics", "hour_bucket", s.bucketBound("hour_bucket", ">=", "day") + " AND " + s.bucketBound("hour_bucket", "<", "day")})
+	delSQL, delArgs := s.windowDelete("datalens_daily_metrics", dayStart, dayEnd)
 	rows, err := s.replaceWindow(ctx, "", delSQL, delArgs,
 		func(tx *gorm.DB) (int64, error) {
-			result := tx.Exec(sql, dayStart, dayEnd)
+			result := tx.Exec(sql, args...)
 			return result.RowsAffected, result.Error
 		})
 	elapsed := time.Since(t0)
@@ -500,14 +578,6 @@ func (s *DataLensAggregatorService) aggregateDailyFromHourly(ctx context.Context
 func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Context, dayStart, dayEnd time.Time) error {
 	dayTrunc := s.d.DateTrunc("day", "created_at")
 
-	// dimensionColumnMap maps dimension names used in AggregateLevel to usage_logs columns.
-	dimensionColumnMap := map[string]string{
-		"model_requested": "model_name", // in daily table, stored as model_name
-		"team_id":         "team_id",
-		"api_key_id":      "api_key_id",
-		"provider_id":     "provider_id",
-	}
-
 	var firstErr error
 	// UPDATE ... FROM (sub) ... WHERE. SQLite takes no alias on the UPDATE
 	// target and SET columns must be bare, so the target is spelled by its
@@ -519,21 +589,19 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 		var selectCols []string
 		var groupByCols []string
 		var joinConds []string
-		var whereExtras []string
 
 		selectCols = append(selectCols, "sub.org_id")
 		groupByCols = append(groupByCols, "sub.org_id")
 		joinConds = append(joinConds, tq+".org_id = sub.org_id")
 
 		for _, dim := range level.Dimensions {
-			col := dimensionColumnMap[dim]
-			if col == "" {
-				continue
-			}
+			col := dimMapping[dim].insertCol
 			selectCols = append(selectCols, "sub."+col)
 			groupByCols = append(groupByCols, "sub."+col)
-			joinConds = append(joinConds, fmt.Sprintf("%s.%s = sub.%s", tq, col, col))
-			whereExtras = append(whereExtras, dim+" IS NOT NULL")
+			// NULL is the unassigned bucket — the requests with no owner of this
+			// kind. "=" never matches it, so both sides are folded onto a
+			// sentinel first, the same ones the tables' unique indexes use.
+			joinConds = append(joinConds, nullSafeEq(tq+"."+col, "sub."+col, col))
 		}
 
 		groupByCols = append(groupByCols, "sub.day_bucket", "sub.status_group")
@@ -544,22 +612,17 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 			fmt.Sprintf("%s.agg_level = '%s'", tq, level.Name),
 		)
 
-		whereClause := "created_at >= ? AND created_at < ? AND org_id IS NOT NULL"
-		if len(whereExtras) > 0 {
-			whereClause += " AND " + strings.Join(whereExtras, " AND ")
-		}
+		// Whole days of the session time zone, see dayWindow.
+		whereClause, args := s.dayWindow("created_at", dayStart, dayEnd)
+		whereClause += " AND org_id IS NOT NULL"
 
-		// For model_requested dim, we need to SELECT it as model_name alias to match the daily table column.
-		// Build the subquery SELECT with proper aliasing.
+		// Build the subquery SELECT with the column names of the daily table. The user
+		// dimension is read through the key-holder stand-in, like the hourly and daily rows it
+		// is matched against.
 		var subSelectParts []string
 		subSelectParts = append(subSelectParts, "org_id")
 		for _, dim := range level.Dimensions {
-			col := dimensionColumnMap[dim]
-			if dim == "model_requested" {
-				subSelectParts = append(subSelectParts, "model_requested AS model_name")
-			} else {
-				subSelectParts = append(subSelectParts, col)
-			}
+			subSelectParts = append(subSelectParts, dimSourceExpr(dim)+" AS "+dimMapping[dim].insertCol)
 		}
 		subSelectParts = append(subSelectParts,
 			dayTrunc+" AS day_bucket",
@@ -573,12 +636,7 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 		var subGroupBy []string
 		subGroupBy = append(subGroupBy, "org_id")
 		for _, dim := range level.Dimensions {
-			if dim == "model_requested" {
-				subGroupBy = append(subGroupBy, "model_requested")
-			} else {
-				col := dimensionColumnMap[dim]
-				subGroupBy = append(subGroupBy, col)
-			}
+			subGroupBy = append(subGroupBy, dimSourceExpr(dim))
 		}
 		subGroupBy = append(subGroupBy, dayTrunc, statusGroupCASE())
 
@@ -590,7 +648,7 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 			strings.Join(joinConds, " AND "),
 		)
 
-		result := s.db.WithContext(ctx).Exec(sql, dayStart, dayEnd)
+		result := s.db.WithContext(ctx).Exec(sql, args...)
 		elapsed := time.Since(t0)
 		rows := 0
 		if result.RowsAffected >= 0 {
@@ -624,10 +682,7 @@ func (s *DataLensAggregatorService) aggregateToolDaily(ctx context.Context) erro
 
 	sql, args := s.buildToolDailySQL(dayStart, dayEnd)
 	t0 := time.Now()
-	// Same day keys buildToolDailySQL reads, with its own filters.
-	delSQL, delArgs := s.windowDelete("datalens_tool_daily_metrics", dayStart, dayEnd,
-		dayKeySource{"mcp_tool_call_logs l", "l.created_at", "l.created_at >= ? AND l.created_at < ? AND l.method = 'tools/call' AND l.org_id IS NOT NULL"},
-		dayKeySource{"agent_toolset_events e", "e.created_at", "e.created_at >= ? AND e.created_at < ? AND e.org_id IS NOT NULL"})
+	delSQL, delArgs := s.windowDelete("datalens_tool_daily_metrics", dayStart, dayEnd)
 	rows, err := s.replaceWindow(ctx, "tool", delSQL, delArgs,
 		func(tx *gorm.DB) (int64, error) {
 			result := tx.Exec(sql, args...)
@@ -651,10 +706,14 @@ func (s *DataLensAggregatorService) aggregateToolDaily(ctx context.Context) erro
 // tool call, tools/list is discovery traffic). Tool names get the mcp/
 // {server}/{tool} prefix to match agent_toolset_profiles (M4 naming).
 // Source 2: agent_toolset_events (first_seen / definition_changed history).
-// api_key_id 0 (config-auth MCP traffic) normalizes to NULL.
+// api_key_id 0 (config-auth MCP traffic) normalizes to NULL. Each source
+// reads whole days of the session time zone (dayWindow) and binds its own
+// window: dayStart a day early, dayStart, dayEnd.
 func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (string, []any) {
 	mcpDay := s.d.DateTrunc("day", "l.created_at")
 	evDay := s.d.DateTrunc("day", "e.created_at")
+	mcpWindow, mcpArgs := s.dayWindow("l.created_at", start, end)
+	evWindow, evArgs := s.dayWindow("e.created_at", start, end)
 
 	insertCols := []string{
 		"org_id", "day_bucket", "api_key_id", "tool_name",
@@ -680,7 +739,7 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 			"    %s AS duration_samples,\n"+
 			"    0 AS first_seen_count, 0 AS definition_changed_count, 0 AS disappeared_count\n"+
 			"  FROM mcp_tool_call_logs l\n"+
-			"  WHERE l.created_at >= ? AND l.created_at < ? AND l.method = 'tools/call' AND l.org_id IS NOT NULL\n"+
+			"  WHERE "+mcpWindow+" AND l.method = 'tools/call' AND l.org_id IS NOT NULL\n"+
 			"  GROUP BY l.org_id, %s, NULLIF(l.api_key_id, 0), l.server_name, l.tool_name\n"+
 			"  UNION ALL\n"+
 			"  SELECT e.org_id AS org_id, %s AS day_bucket, NULLIF(e.api_key_id, 0) AS api_key_id,\n"+
@@ -690,7 +749,7 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 			"    %s AS definition_changed_count,\n"+
 			"    %s AS disappeared_count\n"+
 			"  FROM agent_toolset_events e\n"+
-			"  WHERE e.created_at >= ? AND e.created_at < ? AND e.org_id IS NOT NULL\n"+
+			"  WHERE "+evWindow+" AND e.org_id IS NOT NULL\n"+
 			"  GROUP BY e.org_id, %s, NULLIF(e.api_key_id, 0), e.tool_name\n"+
 			") src\n"+
 			"GROUP BY org_id, day_bucket, api_key_id, tool_name",
@@ -707,8 +766,8 @@ func (s *DataLensAggregatorService) buildToolDailySQL(start, end time.Time) (str
 		s.d.ConditionalSum("e.event_type = 'disappeared'"),
 		evDay,
 	)
-	// Each source binds its own window placeholders (no shared $1/$2).
-	return sql, []any{start, end, start, end}
+	// No shared placeholders between the sources: each brings its own.
+	return sql, append(mcpArgs, evArgs...)
 }
 
 // backfill aggregates historical data for the last backfillDays days.
@@ -741,7 +800,10 @@ func (s *DataLensAggregatorService) backfill(ctx context.Context) {
 					s.bucketBound("hour_bucket", "<", "hour"),
 				[]any{level.Name, dayStart, dayEnd},
 				func(tx *gorm.DB) (int64, error) {
-					sql, args := s.buildHourlySQL(level, dayStart, dayEnd)
+					sql, args, err := s.buildHourlySQL(level, dayStart, dayEnd)
+					if err != nil {
+						return 0, err
+					}
 					result := tx.Exec(sql, args...)
 					return result.RowsAffected, result.Error
 				})
@@ -760,11 +822,8 @@ func (s *DataLensAggregatorService) backfill(ctx context.Context) {
 		}
 		// Tool rollup for this day (M3b).
 		toolSQL, toolArgs := s.buildToolDailySQL(dayStart, dayEnd)
-		if _, err := s.replaceWindow(ctx, "tool",
-			"DELETE FROM datalens_tool_daily_metrics WHERE "+
-				s.bucketBound("day_bucket", ">=", "day")+" AND "+
-				s.bucketBound("day_bucket", "<", "day"),
-			[]any{dayStart, dayEnd},
+		delSQL, delArgs := s.windowDelete("datalens_tool_daily_metrics", dayStart, dayEnd)
+		if _, err := s.replaceWindow(ctx, "tool", delSQL, delArgs,
 			func(tx *gorm.DB) (int64, error) {
 				result := tx.Exec(toolSQL, toolArgs...)
 				return result.RowsAffected, result.Error
@@ -884,6 +943,17 @@ func (s *DataLensAggregatorService) updateAggStatus(ctx context.Context, level, 
 // statusGroupCASE returns the SQL CASE expression for mapping status_code to status_group.
 func statusGroupCASE() string {
 	return `CASE WHEN status_code >= 200 AND status_code < 300 THEN 200 WHEN status_code = 429 THEN 429 WHEN status_code >= 400 AND status_code < 500 THEN 400 WHEN status_code >= 500 THEN 500 ELSE 0 END`
+}
+
+// nullSafeEq compares a dimension column of two row sets so that NULL
+// matches NULL. The sentinel is the one the pre-agg tables' unique indexes
+// fold the column onto: the empty string for the model name, -1 for every id.
+func nullSafeEq(a, b, col string) string {
+	sentinel := "-1"
+	if col == "model_name" {
+		sentinel = "''"
+	}
+	return fmt.Sprintf("COALESCE(%s, %s) = COALESCE(%s, %s)", a, sentinel, b, sentinel)
 }
 
 // ctxAnalyzedCond is the shared WHERE condition for context-analysis aggregation:

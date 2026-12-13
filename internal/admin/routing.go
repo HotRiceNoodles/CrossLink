@@ -176,9 +176,10 @@ func (h *RoutingHandler) Stats(c *gin.Context) {
 	// 2. Actual traffic from usage_logs grouped by provider_id.
 	// Supports optional start_date/end_date (calendar days in statsLoc; falls
 	// back to rolling days when start_date is absent), plus team_id, api_key_id,
-	// status, and exclude_test filters. Non-admin callers are team-scoped and
-	// see customer-billable cost so neither cross-team traffic nor upstream
-	// pricing is leaked.
+	// status, and exclude_test filters. Callers other than the platform and org
+	// admins are team-scoped (applyTeamScope), and everyone but the platform
+	// admin sees customer-billable cost, so neither another team's traffic nor
+	// upstream pricing is leaked.
 	costExpr := "COALESCE(SUM(cost), 0)"
 	if !IsAdmin(c) {
 		costExpr = "COALESCE(SUM(" + usageBillableSQL + "), 0)"

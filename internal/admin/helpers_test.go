@@ -14,9 +14,10 @@ func TestSanitizeURL(t *testing.T) {
 		want string
 	}{
 		{"empty", "", ""},
-		{"simple webhook", "https://example.com/webhook", "https://example.com/%2A%2A%2A"},
-		{"with credentials", "https://user:pass@example.com/hook", "https://%2A%2A%2A:%2A%2A%2A@example.com/%2A%2A%2A"},
-		{"with query string", "https://example.com/hook?secret=abc", "https://example.com/%2A%2A%2A"},
+		{"simple webhook", "https://example.com/webhook", "https://example.com/***"},
+		{"with credentials", "https://user:pass@example.com/hook", "https://***:***@example.com/***"},
+		{"with query string", "https://example.com/hook?secret=abc", "https://example.com/***"},
+		{"port and fragment", "http://127.0.0.1:9099/hook#x", "http://127.0.0.1:9099/***"},
 		{"root path with slash", "https://example.com/", "https://example.com/"},
 		{"no path", "https://example.com", "https://example.com"},
 	}

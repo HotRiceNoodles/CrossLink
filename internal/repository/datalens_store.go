@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,10 @@ type QueryParams struct {
 	SortBy      string    `json:"sort_by"`
 	SortOrder   string    `json:"sort_order"` // "asc", "desc"
 	Limit       int       `json:"limit"`
+	// ExportRowCap is the row limit an export may read in place of
+	// MaxQueryLimit. Only the export handlers set it: the JSON tag keeps a
+	// request body from raising its own limit.
+	ExportRowCap int `json:"-"`
 	// Accept camelCase variants from frontend — handler maps these after binding.
 	FrontendTimeRange *TimeRange `json:"timeRange"`
 	FrontendSortBy    string     `json:"sortBy"`
@@ -80,6 +85,10 @@ type QueryMeta struct {
 	Currency         string `json:"currency"`
 	LastAggregatedAt string `json:"last_aggregated_at,omitempty"`
 	StaleWarning     bool   `json:"stale_warning"`
+	// OnTheFly is set when the rows were aggregated from usage_logs for this
+	// query instead of read from a pre-aggregation level (DataSource is then
+	// "usage_logs").
+	OnTheFly bool `json:"on_the_fly,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -149,29 +158,49 @@ type MetricsStore interface {
 // GROUP BY, WHERE, and ORDER BY clauses.
 // ---------------------------------------------------------------------------
 
-// queryableDimensions lists dimensions that produce meaningful results from
-// pre-aggregated tables. Dimensions like route/error_type/agent are present
-// in dimensionColumnMap (for filter SQL mapping) but are always NULL in the
-// pre-agg tables, so querying by them silently returns empty results.
+// queryableDimensions lists the dimensions a query may group or filter by.
+// Each one has an entry in dimensionColumnMap (the column it is read back
+// as) and a usage_logs column behind it (service.queryDimColumns). Most have
+// a pre-aggregation level of their own (service.DefaultLevels, mirrored by
+// levelDimensions); the rest are onTheFlyOnlyDimensions and are always
+// answered from usage_logs.
 var queryableDimensions = map[string]bool{
-	"model":    true,
-	"team":     true,
-	"key":      true,
-	"provider": true,
-	"status":   true,
-	"tool":     true, // M3b: routes to datalens_tool_daily_metrics
+	"model":       true,
+	"team":        true,
+	"key":         true,
+	"provider":    true,
+	"status":      true,
+	"tool":        true, // M3b: routes to datalens_tool_daily_metrics
+	"user":        true,
+	"project":     true,
+	"cost_center": true,
+	"route":       true,
+	"error_type":  true,
+	"agent":       true,
 }
 
 var dimensionColumnMap = map[string]string{
-	"model":      "model_name",
-	"team":       "team_id",
-	"key":        "api_key_id",
-	"provider":   "provider_id",
-	"route":      "route_type",
-	"status":     "status_group",
-	"error_type": "error_type",
-	"agent":      "agent_type",
-	"tool":       "tool_name",
+	"model":       "model_name",
+	"team":        "team_id",
+	"key":         "api_key_id",
+	"provider":    "provider_id",
+	"route":       "route_type",
+	"status":      "status_group",
+	"error_type":  "error_type",
+	"agent":       "agent_type",
+	"tool":        "tool_name",
+	"user":        "user_id",
+	"project":     "project_id",
+	"cost_center": "cost_center_id",
+}
+
+// DimensionColumn is the column a query dimension is read back as
+// (dimensionColumnMap for callers outside the repository). The service
+// package checks it against the column each dimension is stored under
+// (service.TestQueryDimensions_AgreeWithRepository).
+func DimensionColumn(dim string) (string, bool) {
+	col, ok := dimensionColumnMap[dim]
+	return col, ok
 }
 
 // allowedOperators is the set of valid filter operators.
@@ -431,32 +460,13 @@ func isToolQuery(p *QueryParams) bool {
 }
 
 // queryToolMetrics executes a query against datalens_tool_daily_metrics.
-// Dimensions are limited to time/tool/key; granularity is daily or coarser.
+// Dimensions are limited to time/tool/key and granularity is daily or
+// coarser — validateQueryParams enforces both before the query gets here.
 func (s *PgMetricsStore) queryToolMetrics(ctx context.Context, params QueryParams) (*QueryResult, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	start := time.Now()
-
-	// Dimensions: only tool/key carry meaning in the rollup table.
-	for _, d := range params.Dimensions {
-		if d == "time" {
-			continue
-		}
-		if d != "tool" && d != "key" {
-			return nil, fmt.Errorf("dimension %q cannot be combined with tool metrics (allowed: tool, key)", d)
-		}
-	}
-	// Granularity: the rollup is daily; hour would be silently wrong.
-	if params.Granularity == "hour" {
-		return nil, fmt.Errorf("tool metrics are daily-granularity only")
-	}
-	// Metrics: all must come from the tool registry (no usage metrics here).
-	for _, m := range params.Metrics {
-		if _, ok := toolMetricDefs[m]; !ok {
-			return nil, fmt.Errorf("metric %q is not available for the tool dimension", m)
-		}
-	}
 
 	rangeStart, rangeEnd, err := resolveTimeRange(&params.TimeRange)
 	if err != nil {
@@ -508,12 +518,9 @@ func (s *PgMetricsStore) queryToolMetrics(ctx context.Context, params QueryParam
 	whereArgs = append(whereArgs, rangeEnd)
 
 	for _, f := range params.Filters {
-		if f.Dimension != "tool" && f.Dimension != "key" {
-			return nil, fmt.Errorf("filter dimension %q cannot be combined with tool metrics (allowed: tool, key)", f.Dimension)
-		}
 		cond, args, err := buildFilterCondition(dimensionColumnMap[f.Dimension], f)
 		if err != nil {
-			return nil, fmt.Errorf("filter %s: %w", f.Dimension, err)
+			return nil, invalidf("filter %s: %s", f.Dimension, err)
 		}
 		if cond != "" {
 			whereConds = append(whereConds, cond)
@@ -526,17 +533,7 @@ func (s *PgMetricsStore) queryToolMetrics(ctx context.Context, params QueryParam
 	if len(groupCols) > 0 {
 		sql += " GROUP BY " + strings.Join(groupCols, ", ")
 	}
-	if params.SortBy != "" {
-		dir := "ASC"
-		if strings.EqualFold(params.SortOrder, "desc") {
-			dir = "DESC"
-		}
-		sortCol := params.SortBy
-		if col, ok := dimensionColumnMap[params.SortBy]; ok {
-			sortCol = col
-		}
-		sql += fmt.Sprintf(" ORDER BY %s %s", sortCol, dir)
-	}
+	sql += orderByClause(params)
 	if params.Limit > 0 {
 		sql += fmt.Sprintf(" LIMIT %d", params.Limit)
 	}
@@ -573,6 +570,9 @@ type PgMetricsStore struct {
 	db       *gorm.DB
 	d        dialect.Dialect
 	dimCache sync.Map // dimension ID→name cache: "team:123" → "Engineering"
+	// onTheFly aggregates usage_logs for a query no pre-aggregation level
+	// covers (queryOnTheFly); nil until SetOnTheFlySource wires it.
+	onTheFly OnTheFlySource
 }
 
 // NewPgMetricsStore creates a new PgMetricsStore.
@@ -584,7 +584,17 @@ func NewPgMetricsStore(db *gorm.DB, d dialect.Dialect) *PgMetricsStore {
 // Query — core SQL-building logic
 // ---------------------------------------------------------------------------
 
-// Query builds and executes a pre-aggregation query.
+// Query answers a DataLens query.
+//
+// A query whose dimensions and filters all sit in one pre-aggregation level
+// reads that level: the hourly rows, or — for day and coarser granularities —
+// the daily rows with the newest days, which the daily table does not hold
+// yet, summed up from the hourly table.
+//
+// Anything else is aggregated from usage_logs on the fly (queryOnTheFly): a
+// dimension combination no level carries, a filter whose column the level
+// does not have (which is what a team-scoped caller's team filter is on
+// every non-team level), or a dimension only usage_logs has.
 func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryResult, error) {
 	// Backend-side timeout safety net — don't hang beyond 15s even if client is slow.
 	queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -610,18 +620,21 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 		return nil, fmt.Errorf("resolve time range: %w", err)
 	}
 
-	// 3. Select target table based on granularity.
+	// 3. Pick the source. A level answers the query only if it has every
+	// column the query groups or filters by.
+	needed := neededDimensions(params.Dimensions, params.Filters)
+	aggLevel := resolveAggLevel(needed)
+	if aggLevel == "" || hasAny(needed, onTheFlyOnlyDimensions) {
+		return s.queryOnTheFly(queryCtx, params, rangeStart, rangeEnd, start)
+	}
+
+	gran := granularityOf(params)
 	table := "datalens_daily_metrics"
-	bucketCol := "day_bucket"
-	if params.Granularity == "hour" {
+	if gran == "hour" {
 		table = "datalens_hourly_metrics"
-		bucketCol = "hour_bucket"
 	} else {
 		rangeStart, rangeEnd = alignDailyRange(rangeStart, rangeEnd)
 	}
-
-	// 3b. Resolve aggregation level early - needed by WHERE.
-	aggLevel := resolveAggLevel(params.Dimensions)
 	slog.Info("datalens query: resolved agg level", "aggLevel", aggLevel, "table", table,
 		"dimensions", params.Dimensions, "timeMs", time.Since(start).Milliseconds())
 
@@ -632,110 +645,32 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 	defs := getMetricDefs()
 	primaryCurrency := settings.PlatformCurrency()
 
-	// 5. Build SELECT columns.
-	var selectCols []string
-	var groupCols []string
-	var columnMeta []ColumnMeta
+	// 5. Build SELECT columns: the time bucket, the dimensions and the
+	// metrics, over a source whose bucket column is bkt.
+	selectCols, groupCols, columnMeta := queryProjection(params, defs, s.d.DateTrunc(gran, "bkt"))
 
-	// Time bucket column (always present).
-	timeExpr := s.d.DateTrunc(params.Granularity, bucketCol)
-	selectCols = append(selectCols, timeExpr+" AS time_bucket")
-	groupCols = append(groupCols, timeExpr)
-	columnMeta = append(columnMeta, ColumnMeta{
-		Key: "time_bucket", Label: "Time", Type: "time",
-	})
-
-	// Filter out the "time" pseudo-dimension — it's already emitted as time_bucket above.
-	dims := make([]string, 0, len(params.Dimensions))
-	for _, d := range params.Dimensions {
-		if d != "time" {
-			dims = append(dims, d)
-		}
+	// 6. The row set, and the dimension filters over it.
+	source := func(from, to time.Time) (string, []any) {
+		return s.preAggSource(params, aggLevel, gran, from, to)
 	}
-
-	// Dimension columns (whitelisted).
-	for _, dim := range dims {
-		col, ok := dimensionColumnMap[dim]
-		if !ok {
-			return nil, fmt.Errorf("unknown dimension: %s", dim)
-		}
-		selectCols = append(selectCols, col)
-		groupCols = append(groupCols, col)
-		columnMeta = append(columnMeta, ColumnMeta{
-			Key: dim, Label: dimLabel(dim), Type: "dimension",
-		})
-	}
-
-	// Metric columns.
-	for _, m := range params.Metrics {
-		def, ok := defs[m]
-		if !ok {
-			return nil, fmt.Errorf("unknown metric: %s", m)
-		}
-		selectCols = append(selectCols, def.Expr+" AS "+m)
-		columnMeta = append(columnMeta, ColumnMeta{
-			Key: m, Label: def.Label, Type: "metric", Format: def.Format,
-		})
-	}
-
-	// 6. Build WHERE clause.
-	var whereConds []string
-	var whereArgs []any
-
-	// OrgID == 0 (super admin, no org context) = unscoped global view.
-	if params.OrgID > 0 {
-		whereConds = append(whereConds, "org_id = ?")
-		whereArgs = append(whereArgs, params.OrgID)
-	}
-
-	// Filter by agg_level to avoid summing across all 7 aggregation levels.
-	whereConds = append(whereConds, "agg_level = ?")
-	whereArgs = append(whereArgs, aggLevel)
-
-	whereConds = append(whereConds, bucketCol+" >= ?")
-	whereArgs = append(whereArgs, rangeStart)
-
-	whereConds = append(whereConds, bucketCol+" < ?")
-	whereArgs = append(whereArgs, rangeEnd)
-
-	for _, f := range params.Filters {
-		col, ok := dimensionColumnMap[f.Dimension]
-		if !ok {
-			continue // skip unknown dimensions (already validated above)
-		}
-		cond, args, err := buildFilterCondition(col, f)
-		if err != nil {
-			return nil, fmt.Errorf("filter %s: %w", f.Dimension, err)
-		}
-		if cond != "" {
-			whereConds = append(whereConds, cond)
-			whereArgs = append(whereArgs, args...)
-		}
+	srcSQL, srcArgs := source(rangeStart, rangeEnd)
+	whereSQL, whereArgs, err := whereClause(params, "")
+	if err != nil {
+		return nil, err
 	}
 
 	// 7. Build full SQL.
-	sql := fmt.Sprintf("SELECT %s FROM %s WHERE %s",
+	sql := fmt.Sprintf("SELECT %s FROM (%s) src%s",
 		strings.Join(selectCols, ", "),
-		table,
-		strings.Join(whereConds, " AND "),
+		srcSQL,
+		whereSQL,
 	)
 
 	if len(groupCols) > 0 {
 		sql += " GROUP BY " + strings.Join(groupCols, ", ")
 	}
 
-	// ORDER BY
-	if params.SortBy != "" {
-		dir := "ASC"
-		if strings.EqualFold(params.SortOrder, "desc") {
-			dir = "DESC"
-		}
-		sortCol := params.SortBy
-		if col, ok := dimensionColumnMap[params.SortBy]; ok {
-			sortCol = col
-		}
-		sql += fmt.Sprintf(" ORDER BY %s %s", sortCol, dir)
-	}
+	sql += orderByClause(params)
 
 	// LIMIT
 	if params.Limit > 0 {
@@ -744,16 +679,15 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 
 	// 8. Execute.
 	slog.Info("datalens query: executing main SQL", "table", table, "aggLevel", aggLevel, "timeMs", time.Since(start).Milliseconds())
-	slog.Debug("datalens query: SQL detail", "sql", sql, "args", whereArgs)
+	slog.Debug("datalens query: SQL detail", "sql", sql, "args", srcArgs)
 	var rows []map[string]any
-	if rows, err = scanMaps(queryCtx, s.db, sql, whereArgs, columnMeta); err != nil {
+	if rows, err = scanMaps(queryCtx, s.db, sql, append(srcArgs, whereArgs...), columnMeta); err != nil {
 		return nil, fmt.Errorf("execute query: %w", err)
 	}
 	slog.Debug("datalens query: main SQL done", "rows", len(rows), "timeMs", time.Since(start).Milliseconds())
 
 	// 8b. Period-over-period comparison for Enterprise metrics.
-	if err := s.computeComparisonMetrics(queryCtx, params, defs, table, bucketCol, aggLevel, primaryCurrency,
-		rangeStart, rangeEnd, selectCols, whereArgs, whereConds, rows); err != nil {
+	if err := s.computeComparisonMetrics(queryCtx, params, defs, source, whereSQL, whereArgs, rangeStart, rangeEnd, rows); err != nil {
 		return nil, fmt.Errorf("compute comparison metrics: %w", err)
 	}
 	slog.Debug("datalens query: comparison metrics done", "timeMs", time.Since(start).Milliseconds())
@@ -783,14 +717,21 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 // QueryDrillDown translates the drill-down path into QueryParams filters
 // and delegates to Query.
 func (s *PgMetricsStore) QueryDrillDown(ctx context.Context, params DrillDownParams) (*QueryResult, error) {
-	qp := QueryParams{
-		OrgID:      params.OrgID,
-		Dimensions: []string{params.TargetDim},
-		Metrics:    params.Metrics,
-		TimeRange:  params.TimeRange,
-	}
+	return s.Query(ctx, drillQueryParams(params))
+}
 
-	// Convert drill steps into filters.
+// drillQueryParams is a drill-down as a query: grouped by the target
+// dimension, filtered by the path's steps and the request's other filters.
+// The console sends each step again as an eq filter; a condition the path
+// already carries is kept once.
+func drillQueryParams(params DrillDownParams) QueryParams {
+	qp := QueryParams{
+		OrgID:       params.OrgID,
+		Dimensions:  []string{params.TargetDim},
+		Metrics:     params.Metrics,
+		TimeRange:   params.TimeRange,
+		Granularity: "day",
+	}
 	for _, step := range params.Path {
 		qp.Filters = append(qp.Filters, Filter{
 			Dimension: step.Dimension,
@@ -798,16 +739,22 @@ func (s *PgMetricsStore) QueryDrillDown(ctx context.Context, params DrillDownPar
 			Value:     step.Value,
 		})
 	}
-
-	// Append any additional filters from the drill-down request.
-	qp.Filters = append(qp.Filters, params.Filters...)
-
-	// Default granularity: day.
-	if qp.Granularity == "" {
-		qp.Granularity = "day"
+	for _, f := range params.Filters {
+		if f.Operator == "eq" {
+			dup := false
+			for _, step := range params.Path {
+				if step.Dimension == f.Dimension && step.Value == f.Value {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+		}
+		qp.Filters = append(qp.Filters, f)
 	}
-
-	return s.Query(ctx, qp)
+	return qp
 }
 
 // GetTimeRange returns the earliest and latest data timestamps for an org.
@@ -855,7 +802,8 @@ func (s *PgMetricsStore) GetAggStatus(ctx context.Context) (*AggregationStatus, 
 // ---------------------------------------------------------------------------
 
 // resolveDimensionNames replaces numeric IDs with display names for
-// team_id, api_key_id, and provider_id columns.
+// team_id, api_key_id, provider_id and the attribution owners. An id whose
+// row is deleted stays a number.
 func (s *PgMetricsStore) resolveDimensionNames(ctx context.Context, rows []map[string]any, dimensions []string) error {
 	for _, dim := range dimensions {
 		switch dim {
@@ -871,6 +819,18 @@ func (s *PgMetricsStore) resolveDimensionNames(ctx context.Context, rows []map[s
 			if err := s.resolveDimIDs(ctx, rows, "provider", "providers", "id", "display_name"); err != nil {
 				return err
 			}
+		case "user":
+			if err := s.resolveDimIDs(ctx, rows, "user", "users", "id", "COALESCE(NULLIF(display_name, ''), username)"); err != nil {
+				return err
+			}
+		case "project":
+			if err := s.resolveDimIDs(ctx, rows, "project", "projects", "id", "name"); err != nil {
+				return err
+			}
+		case "cost_center":
+			if err := s.resolveDimIDs(ctx, rows, "cost_center", "cost_centers", "id", "name"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -879,8 +839,11 @@ func (s *PgMetricsStore) resolveDimensionNames(ctx context.Context, rows []map[s
 // resolveDimIDs looks up display names for a single dimension column,
 // using an in-memory cache with 5-minute TTL.
 func (s *PgMetricsStore) resolveDimIDs(ctx context.Context, rows []map[string]any, dim, table, idCol, nameCol string) error {
-	// Collect unique IDs that need lookup.
+	// Collect unique IDs that need lookup. A name served from the cache goes
+	// straight into the result map — a cache hit must not skip the rewrite
+	// below, or the second query inside the TTL returns bare IDs.
 	colKey := dimensionColumnMap[dim] // e.g. "team_id"
+	nameMap := map[int64]string{}
 	var toLookup []any
 	seen := map[any]bool{}
 	for _, row := range rows {
@@ -896,6 +859,9 @@ func (s *PgMetricsStore) resolveDimIDs(ctx context.Context, rows []map[string]an
 			if cached, ok := s.dimCache.Load(cacheKey); ok {
 				entry := cached.(dimCacheEntry)
 				if time.Since(entry.cachedAt) < 5*time.Minute {
+					if idInt, ok := dimIDInt(id); ok {
+						nameMap[idInt] = entry.name
+					}
 					continue
 				}
 				s.dimCache.Delete(cacheKey)
@@ -903,31 +869,28 @@ func (s *PgMetricsStore) resolveDimIDs(ctx context.Context, rows []map[string]an
 			toLookup = append(toLookup, id)
 		}
 	}
-	if len(toLookup) == 0 {
-		return nil
-	}
+	if len(toLookup) > 0 {
+		// Batch lookup from DB.
+		type nameRow struct {
+			ID   int64
+			Name string
+		}
+		var nameRows []nameRow
+		err := s.db.WithContext(ctx).Raw(
+			fmt.Sprintf("SELECT %s AS id, %s AS name FROM %s WHERE %s IN (?) AND deleted_at IS NULL",
+				idCol, nameCol, table, idCol),
+			toLookup,
+		).Scan(&nameRows).Error
+		if err != nil {
+			return err
+		}
 
-	// Batch lookup from DB.
-	type nameRow struct {
-		ID   int64
-		Name string
-	}
-	var nameRows []nameRow
-	err := s.db.WithContext(ctx).Raw(
-		fmt.Sprintf("SELECT %s AS id, %s AS name FROM %s WHERE %s IN (?) AND deleted_at IS NULL",
-			idCol, nameCol, table, idCol),
-		toLookup,
-	).Scan(&nameRows).Error
-	if err != nil {
-		return err
-	}
-
-	// Populate cache.
-	nameMap := map[int64]string{}
-	for _, nr := range nameRows {
-		nameMap[nr.ID] = nr.Name
-		cacheKey := fmt.Sprintf("%s:%d", dim, nr.ID)
-		s.dimCache.Store(cacheKey, dimCacheEntry{name: nr.Name, cachedAt: time.Now()})
+		// Populate cache.
+		for _, nr := range nameRows {
+			nameMap[nr.ID] = nr.Name
+			cacheKey := fmt.Sprintf("%s:%d", dim, nr.ID)
+			s.dimCache.Store(cacheKey, dimCacheEntry{name: nr.Name, cachedAt: time.Now()})
+		}
 	}
 
 	// Replace IDs with names in result rows.
@@ -936,13 +899,8 @@ func (s *PgMetricsStore) resolveDimIDs(ctx context.Context, rows []map[string]an
 		if !ok || id == nil {
 			continue
 		}
-		var idInt int64
-		switch v := id.(type) {
-		case int64:
-			idInt = v
-		case float64:
-			idInt = int64(v)
-		default:
+		idInt, ok := dimIDInt(id)
+		if !ok {
 			continue
 		}
 		if name, found := nameMap[idInt]; found {
@@ -950,6 +908,17 @@ func (s *PgMetricsStore) resolveDimIDs(ctx context.Context, rows []map[string]an
 		}
 	}
 	return nil
+}
+
+// dimIDInt is the integer behind an ID cell, however the driver returned it.
+func dimIDInt(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case float64:
+		return int64(x), true
+	}
+	return 0, false
 }
 
 // dimCacheEntry stores a cached dimension name with its TTL timestamp.
@@ -983,18 +952,18 @@ func (s *PgMetricsStore) enrichMeta(ctx context.Context, meta *QueryMeta) {
 
 // computeComparisonMetrics handles period-over-period Enterprise metrics.
 // For each requested metric with NeedsComparison=true, it executes a second
-// query over the previous period, matches rows by dimension values, and
-// writes the relative change as a fraction of the previous value (0.5 = up
-// half), the same scale as every other percent-format metric.
+// query over the previous period — from the same source as the main query,
+// for the shifted window — matches rows by dimension values, and writes the
+// relative change as a fraction of the previous value (0.5 = up half), the
+// same scale as every other percent-format metric.
 func (s *PgMetricsStore) computeComparisonMetrics(
 	ctx context.Context,
 	params QueryParams,
 	defs map[string]metricDef,
-	table, bucketCol, aggLevel, primaryCurrency string,
-	rangeStart, rangeEnd time.Time,
-	selectCols []string,
+	source func(from, to time.Time) (string, []any),
+	whereSQL string,
 	whereArgs []any,
-	whereConds []string,
+	rangeStart, rangeEnd time.Time,
 	rows []map[string]any,
 ) error {
 	// Collect comparison metrics that were actually requested.
@@ -1059,47 +1028,24 @@ func (s *PgMetricsStore) computeComparisonMetrics(
 		}
 		prevSelectCols = append(prevSelectCols, baseDef.Expr+" AS "+comp.baseMetric)
 
-		// Build WHERE for previous period — clone conditions, replace time bounds.
-		var prevWhereConds []string
-		var prevWhereArgs []any
-		if params.OrgID > 0 {
-			prevWhereConds = append(prevWhereConds, "org_id = ?")
-			prevWhereArgs = append(prevWhereArgs, params.OrgID)
+		// The previous period reads the same level, filters and scope as the
+		// main query — only the window moves. A daily-granularity window is
+		// widened to whole days like the main one.
+		if params.Granularity != "hour" {
+			prevStart, prevEnd = alignDailyRange(prevStart, prevEnd)
 		}
-		prevWhereConds = append(prevWhereConds, "agg_level = ?")
-		prevWhereArgs = append(prevWhereArgs, aggLevel)
-		prevWhereConds = append(prevWhereConds, bucketCol+" >= ?")
-		prevWhereArgs = append(prevWhereArgs, prevStart)
-		prevWhereConds = append(prevWhereConds, bucketCol+" < ?")
-		prevWhereArgs = append(prevWhereArgs, prevEnd)
-
-		// Copy dimension filters (skip currency — already resolved).
-		for _, f := range params.Filters {
-			col, ok := dimensionColumnMap[f.Dimension]
-			if !ok {
-				continue
-			}
-			cond, args, err := buildFilterCondition(col, f)
-			if err != nil {
-				return err
-			}
-			if cond != "" {
-				prevWhereConds = append(prevWhereConds, cond)
-				prevWhereArgs = append(prevWhereArgs, args...)
-			}
-		}
-
-		prevSQL := fmt.Sprintf("SELECT %s FROM %s WHERE %s",
+		prevSrcSQL, prevSrcArgs := source(prevStart, prevEnd)
+		prevSQL := fmt.Sprintf("SELECT %s FROM (%s) src%s",
 			strings.Join(prevSelectCols, ", "),
-			table,
-			strings.Join(prevWhereConds, " AND "),
+			prevSrcSQL,
+			whereSQL,
 		)
 		if len(prevGroupCols) > 0 {
 			prevSQL += " GROUP BY " + strings.Join(prevGroupCols, ", ")
 		}
 
 		prevColumns := []ColumnMeta{{Key: comp.baseMetric, Type: "metric"}}
-		prevRows, err := scanMaps(ctx, s.db, prevSQL, prevWhereArgs, prevColumns)
+		prevRows, err := scanMaps(ctx, s.db, prevSQL, append(prevSrcArgs, whereArgs...), prevColumns)
 		if err != nil {
 			return fmt.Errorf("execute comparison query for %s: %w", comp.metricKey, err)
 		}
@@ -1162,45 +1108,174 @@ func toFloat64(v any) float64 {
 // Validation & SQL helpers (package-level)
 // ---------------------------------------------------------------------------
 
+// allowedGranularities and allowedSortOrders bound two request fields that
+// are spelled into SQL (date_trunc('<granularity>', …), ORDER BY … <order>):
+// a value outside its set is refused, never interpolated.
+var allowedGranularities = map[string]bool{"": true, "hour": true, "day": true, "week": true, "month": true}
+
+var allowedSortOrders = map[string]bool{"": true, "asc": true, "desc": true}
+
+// MaxQueryLimit is the most rows one query returns. An export may raise it
+// (QueryParams.ExportRowCap).
+const MaxQueryLimit = 10000
+
+func (p *QueryParams) limitCeiling() int {
+	if p.ExportRowCap > 0 {
+		return p.ExportRowCap
+	}
+	return MaxQueryLimit
+}
+
 // validateQueryParams enforces query complexity limits and input safety.
+// Every failure is a QueryValidationError — the caller's mistake, which the
+// handlers answer with 400 rather than 500.
 func validateQueryParams(p *QueryParams) error {
 	if len(p.Dimensions) > 3 {
-		return fmt.Errorf("too many dimensions (max 3, got %d)", len(p.Dimensions))
+		return invalidf("too many dimensions (max 3, got %d)", len(p.Dimensions))
 	}
 	if len(p.Metrics) > 6 {
-		return fmt.Errorf("too many metrics (max 6, got %d)", len(p.Metrics))
+		return invalidf("too many metrics (max 6, got %d)", len(p.Metrics))
 	}
 	if len(p.Filters) > 10 {
-		return fmt.Errorf("too many filters (max 10, got %d)", len(p.Filters))
+		return invalidf("too many filters (max 10, got %d)", len(p.Filters))
 	}
-	if p.Limit > 10000 {
-		return fmt.Errorf("limit too large (max 10000, got %d)", p.Limit)
+	if p.Limit > p.limitCeiling() {
+		return invalidf("limit too large (max %d, got %d)", p.limitCeiling(), p.Limit)
+	}
+	if !allowedGranularities[p.Granularity] {
+		return invalidf("invalid granularity %q (hour, day, week or month)", p.Granularity)
+	}
+	if !allowedSortOrders[p.SortOrder] {
+		return invalidf("invalid sort order %q (asc or desc)", p.SortOrder)
 	}
 
-	// Validate dimension names against whitelist.
+	tool := isToolQuery(p)
+	// The tool rollup is daily: an hour bucket would be silently wrong.
+	if tool && p.Granularity == "hour" {
+		return invalidf("tool metrics are daily-granularity only")
+	}
+
+	// Validate dimension names against whitelist. A dimension may appear once:
+	// twice would select the same column twice.
 	// "time" is a pseudo-dimension — it's always present as time_bucket, so skip it.
+	seenDims := map[string]bool{}
 	for _, d := range p.Dimensions {
 		if d == "time" {
 			continue
 		}
-		if _, ok := dimensionColumnMap[d]; !ok {
-			return fmt.Errorf("unknown dimension: %s", d)
+		if seenDims[d] {
+			return invalidf("duplicate dimension: %s", d)
+		}
+		seenDims[d] = true
+		if tool {
+			if d != "tool" && d != "key" {
+				return invalidf("dimension %q cannot be combined with tool metrics (allowed: tool, key)", d)
+			}
+			continue
 		}
 		if !queryableDimensions[d] {
-			return fmt.Errorf("dimension %q is not available in pre-aggregated data", d)
+			if _, known := dimensionColumnMap[d]; !known {
+				return invalidf("unknown dimension: %s", d)
+			}
+			return invalidf("dimension %q is not available in DataLens", d)
+		}
+	}
+
+	// Validate metrics against their registry.
+	for _, m := range p.Metrics {
+		if tool {
+			if _, ok := toolMetricDefs[m]; !ok {
+				return invalidf("metric %q is not available for the tool dimension", m)
+			}
+			continue
+		}
+		if _, ok := getMetricDefs()[m]; !ok {
+			return invalidf("unknown metric: %s", m)
 		}
 	}
 
 	// Validate filter dimensions and operators.
 	for _, f := range p.Filters {
-		if _, ok := dimensionColumnMap[f.Dimension]; !ok {
-			return fmt.Errorf("unknown filter dimension: %s", f.Dimension)
+		if tool {
+			if f.Dimension != "tool" && f.Dimension != "key" {
+				return invalidf("filter dimension %q cannot be combined with tool metrics (allowed: tool, key)", f.Dimension)
+			}
+		} else if _, ok := dimensionColumnMap[f.Dimension]; !ok {
+			return invalidf("unknown filter dimension: %s", f.Dimension)
 		}
 		if !allowedOperators[f.Operator] {
-			return fmt.Errorf("invalid filter operator: %s", f.Operator)
+			return invalidf("invalid filter operator: %s", f.Operator)
+		}
+		if err := validateFilterValue(f); err != nil {
+			return invalidf("filter %s: %s", f.Dimension, err)
+		}
+	}
+	return validateSortBy(p)
+}
+
+// idDimensions are stored as an id column (team_id, user_id, …): a filter on
+// one of them compares with whole numbers only.
+var idDimensions = map[string]bool{"team": true, "key": true, "provider": true, "user": true, "project": true, "cost_center": true}
+
+// validateFilterValue refuses a value the column cannot be compared with.
+// Values are bound as parameters, so nothing can be injected through them —
+// but an id column compared with anything but a whole number would reach the
+// database and fail there with a type error (SQLSTATE 22P02), a 500 for what
+// is a bad request.
+func validateFilterValue(f Filter) error {
+	if !idDimensions[f.Dimension] {
+		return nil
+	}
+	values := []any{f.Value}
+	switch f.Operator {
+	case "is_null", "is_not_null":
+		return nil
+	case "in", "not_in", "between":
+		values = f.Values
+	}
+	for _, v := range values {
+		if !isWholeNumber(v) {
+			return fmt.Errorf("operator %s needs a whole-number value, got %v", f.Operator, v)
 		}
 	}
 	return nil
+}
+
+// isWholeNumber reads a filter value the way JSON brings it in — a number or
+// a string of digits — or an int from Go code.
+func isWholeNumber(v any) bool {
+	switch x := v.(type) {
+	case int, int32, int64:
+		return true
+	case float64:
+		return !math.IsNaN(x) && x == math.Trunc(x) && x >= -(1<<62) && x <= 1<<62
+	case string:
+		_, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return err == nil
+	}
+	return false
+}
+
+// validateSortBy checks a sort key: it is spelled into ORDER BY, so it must
+// name a column the query selects — the time bucket, a dimension it groups
+// by, or a metric it asked for. Sorting by a dimension that is only filtered
+// on is refused too: SQL rejects it (not in GROUP BY), and that would be a
+// 500 for what is a bad request.
+func validateSortBy(p *QueryParams) error {
+	if p.SortBy == "" || p.SortBy == "time_bucket" {
+		return nil
+	}
+	for _, d := range p.Dimensions {
+		if d == p.SortBy && d != "time" {
+			return nil
+		}
+	}
+	for _, m := range p.Metrics {
+		if m == p.SortBy {
+			return nil
+		}
+	}
+	return invalidf("invalid sort_by %q (the time bucket, a grouped dimension or a requested metric)", p.SortBy)
 }
 
 // scanMaps runs a raw query and returns one map per row, keyed by SQL column
@@ -1383,37 +1458,77 @@ func dimLabel(dim string) string {
 		return "Agent"
 	case "tool":
 		return "Tool"
+	case "user":
+		return "User"
+	case "project":
+		return "Project"
+	case "cost_center":
+		return "Cost Center"
 	default:
 		return dim
 	}
 }
 
-// resolveAggLevel picks the best pre-aggregation level for the given dimensions.
-// The pre-agg tables contain 7 levels: global, by_model, by_team, by_provider,
-// by_key, team_model, key_model. We must query exactly one level to avoid
-// inflating metrics by summing across all levels.
-func resolveAggLevel(dims []string) string {
-	if len(dims) == 0 {
-		return "global"
-	}
-	has := make(map[string]bool, len(dims))
-	for _, d := range dims {
-		has[d] = true
-	}
-	switch {
-	case has["model"] && has["key"]:
-		return "key_model"
-	case has["model"] && has["team"]:
-		return "team_model"
-	case has["model"]:
-		return "by_model"
-	case has["team"]:
-		return "by_team"
-	case has["provider"]:
-		return "by_provider"
-	case has["key"]:
-		return "by_key"
-	default:
-		return "global"
-	}
+// levelDimensions is what each pre-aggregation level carries, in DataLens
+// dimension names. It is the read side of service.DefaultLevels — the
+// aggregator writes one row set per level — and TestDefaultLevels_QuerySideReadsEveryLevel
+// pins the two together: a level missing or misspelled here reads no rows at
+// runtime. "time" is the bucket and "status" sits in every level, so neither
+// is listed.
+var levelDimensions = []struct {
+	level string
+	dims  []string
+}{
+	{"global", nil},
+	{"by_model", []string{"model"}},
+	{"by_team", []string{"team"}},
+	{"by_provider", []string{"provider"}},
+	{"by_key", []string{"key"}},
+	{"team_model", []string{"team", "model"}},
+	{"key_model", []string{"key", "model"}},
+	{"by_user", []string{"user"}},
+	{"by_project", []string{"project"}},
+	{"by_cost_center", []string{"cost_center"}},
 }
+
+// resolveAggLevel picks the pre-aggregation level that carries exactly the
+// given dimensions. The pre-agg tables hold one row set per level, and a
+// query must read the one that has every column it groups or filters by —
+// any other level either sums the same requests several times over or has
+// that column NULL throughout. "time" and "status" sit in every level and
+// decide nothing here.
+//
+// The result is "" when no level carries them all. Such a query used to fall
+// back to the level of one of its dimensions and answer with the other
+// columns empty; it is now aggregated from usage_logs on the fly
+// (queryOnTheFly).
+func resolveAggLevel(dims []string) string {
+	need := map[string]bool{}
+	for _, d := range dims {
+		if d != "time" && d != "status" {
+			need[d] = true
+		}
+	}
+	for _, lv := range levelDimensions {
+		if len(lv.dims) == len(need) && coversAll(lv.dims, need) {
+			return lv.level
+		}
+	}
+	return ""
+}
+
+// coversAll reports whether every dimension in dims is wanted (dims has no
+// duplicates, so lengths equal means the sets are the same).
+func coversAll(dims []string, need map[string]bool) bool {
+	for _, d := range dims {
+		if !need[d] {
+			return false
+		}
+	}
+	return true
+}
+
+// AggLevelFor is resolveAggLevel for callers outside the repository. It
+// exists so the service package can check its level table against the level
+// a query reads (service imports repository, so not the other way round).
+func AggLevelFor(dims []string) string { return resolveAggLevel(dims) }

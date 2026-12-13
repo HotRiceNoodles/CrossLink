@@ -6,7 +6,13 @@ type AggregateLevel struct {
 	Dimensions []string // column names from usage_logs: "model_requested", "team_id", etc.
 }
 
-// DefaultLevels returns the 7 standard aggregation levels.
+// DefaultLevels returns the 10 standard aggregation levels: the whole window,
+// one level per single dimension, and the two dimension pairs that carry
+// their own columns. Distinct sessions and keys are counted per level from
+// raw usage, so they cannot be summed across levels — a dimension set that
+// has no level of its own has no pre-aggregated answer (resolveAggLevel in
+// the repository picks the level a query reads; TestDefaultLevels pin both
+// lists together).
 func DefaultLevels() []AggregateLevel {
 	return []AggregateLevel{
 		{Name: "global", Dimensions: nil},
@@ -16,6 +22,11 @@ func DefaultLevels() []AggregateLevel {
 		{Name: "by_key", Dimensions: []string{"api_key_id"}},
 		{Name: "team_model", Dimensions: []string{"team_id", "model_requested"}},
 		{Name: "key_model", Dimensions: []string{"api_key_id", "model_requested"}},
+		// Attribution owners, each on its own: applications are left out
+		// (they nest under projects, which the usage page groups instead).
+		{Name: "by_user", Dimensions: []string{"user_id"}},
+		{Name: "by_project", Dimensions: []string{"project_id"}},
+		{Name: "by_cost_center", Dimensions: []string{"cost_center_id"}},
 	}
 }
 

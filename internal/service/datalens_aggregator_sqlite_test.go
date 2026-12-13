@@ -57,8 +57,10 @@ func newAggSQLite(t *testing.T) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
+	// api_keys: the user dimension reads a row's key holder (usageUserExpr).
 	require.NoError(t, db.AutoMigrate(
 		&model.UsageLog{},
+		&model.APIKey{},
 		&model.DataLensHourlyMetric{},
 		&model.DataLensDailyMetric{},
 		&model.DataLensToolDailyMetric{},
@@ -257,7 +259,7 @@ func assertAggregatorLifecycle(t *testing.T, db *gorm.DB, svc *DataLensAggregato
 	assert.Equal(t, int64(3), n, "rerun: same three rows, no duplicates")
 	assert.Equal(t, int64(5), req, "rerun: request sum unchanged")
 	db.Raw(`SELECT COUNT(*) FROM datalens_daily_metrics`).Scan(&n)
-	assert.Equal(t, int64(14), n, "rerun: 7 levels × 2 status groups, no duplicates")
+	assert.Equal(t, int64(20), n, "rerun: 10 levels × 2 status groups, no duplicates")
 	db.Raw(`SELECT COUNT(*) FROM datalens_tool_daily_metrics`).Scan(&tools)
 	assert.Equal(t, int64(1), tools, "rerun: tool rollup not duplicated")
 }

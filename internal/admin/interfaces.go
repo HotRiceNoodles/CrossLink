@@ -43,6 +43,11 @@ type TeamRepository interface {
 	ListByUserID(ctx context.Context, userID int64) ([]model.Team, error)
 }
 
+// ProjectRepository defines the project repository methods needed by BudgetHandler.
+type ProjectRepository interface {
+	GetByID(ctx context.Context, id int64) (*model.Project, error)
+}
+
 // BudgetService defines the budget service methods needed by BudgetHandler.
 type BudgetService interface {
 	GetCurrentSpent(ctx context.Context, scope, targetID, period string) float64
@@ -58,6 +63,7 @@ type KeyService interface {
 	List(ctx context.Context, orgID int64) ([]model.APIKey, error)
 	ListByTeam(ctx context.Context, teamID int64) ([]model.APIKey, error)
 	Create(ctx context.Context, input *service.CreateKeyInput) (*service.CreateKeyResult, error)
+	FileKey(ctx context.Context, key *model.APIKey, projectID, applicationID *int64) error
 	Update(ctx context.Context, key *model.APIKey) error
 	Delete(ctx context.Context, id int64) error
 	Rotate(ctx context.Context, apiKeyID int64, gracePeriod time.Duration) (*service.RotateResult, error)

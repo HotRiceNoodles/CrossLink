@@ -95,6 +95,10 @@ func urlParseReason(err error) string {
 	return err.Error()
 }
 
+// sanitizeURL replaces the credentials and the path of a URL with *** for
+// logs, audit details and API responses. It is put together by hand rather
+// than with URL.String: that percent-encodes the asterisks, and the consoles
+// show the result as it is.
 func sanitizeURL(raw string) string {
 	if raw == "" {
 		return raw
@@ -103,13 +107,25 @@ func sanitizeURL(raw string) string {
 	if err != nil {
 		return raw
 	}
-	if u.User != nil {
-		u.User = url.UserPassword("***", "***")
+	if u.Opaque != "" {
+		return u.Scheme + ":" + u.Opaque
 	}
-	if u.Path != "" && u.Path != "/" {
-		u.Path = "/***"
+	var b strings.Builder
+	if u.Scheme != "" || u.Host != "" || u.User != nil {
+		if u.Scheme != "" {
+			b.WriteString(u.Scheme)
+			b.WriteByte(':')
+		}
+		b.WriteString("//")
+		if u.User != nil {
+			b.WriteString("***:***@")
+		}
+		b.WriteString(u.Host)
 	}
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
+	if u.Path == "/" {
+		b.WriteString("/")
+	} else if u.Path != "" {
+		b.WriteString("/***")
+	}
+	return b.String()
 }

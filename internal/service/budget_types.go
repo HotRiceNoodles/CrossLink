@@ -22,9 +22,9 @@ type BudgetServiceInterface interface {
 }
 
 // BudgetScope identifies one budget counter to reserve against during
-// pre-request reservation. Ordered key → team → org.
+// pre-request reservation. Ordered key → team → project → org.
 type BudgetScope struct {
-	Scope  string // "key" | "team" | "org"
+	Scope  string // "key" | "team" | "project" | "org"
 	ID     string
 	Period string
 	Limit  float64 // 0 = no limit at this level (skip)

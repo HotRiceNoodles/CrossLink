@@ -297,7 +297,7 @@ func logRequestStageError(usageSvc *service.UsageService, c *gin.Context, routeT
 		}
 	}
 	c.Set("usage_logged", true)
-	submitUsageEntry(usageSvc, &service.UsageEntry{
+	submitAttributedUsage(usageSvc, c, &service.UsageEntry{
 		GinRequestID:   c.GetString("request_id"),
 		RouteType:      routeType,
 		ModelRequested: model,
@@ -309,5 +309,5 @@ func logRequestStageError(usageSvc *service.UsageService, c *gin.Context, routeT
 		ErrorMessage:   sanitizeMessageForLog(message),
 		ErrorStage:     stage,
 		LatencyMs:      time.Since(start).Milliseconds(),
-	})
+	}, nil)
 }

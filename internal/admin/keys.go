@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/crosslink/internal/license"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
 	"github.com/crosslink/internal/service"
@@ -17,11 +18,12 @@ import (
 )
 
 type KeyHandler struct {
-	keySvc   KeyService
-	teamRepo TeamRepository
-	userRepo UserRepository
-	rdb      *redis.Client
-	auditSvc *service.AuditService
+	keySvc     KeyService
+	teamRepo   TeamRepository
+	userRepo   UserRepository
+	authorizer ActionAuthorizer
+	rdb        *redis.Client
+	auditSvc   *service.AuditService
 }
 
 // OnKeyCreated is set ONCE at startup by commercial edition to dispatch key emails.
@@ -36,6 +38,66 @@ func NewKeyHandler(keySvc KeyService, teamRepo TeamRepository, rdb *redis.Client
 func (h *KeyHandler) WithUserRepo(userRepo UserRepository) *KeyHandler {
 	h.userRepo = userRepo
 	return h
+}
+
+// WithAuthorizer wires the RBAC action checker that decides whether the
+// caller may file a key under a project. nil fails CLOSED: a handler without
+// an authorizer is a wiring bug, not a licence to skip the check.
+func (h *KeyHandler) WithAuthorizer(a ActionAuthorizer) *KeyHandler {
+	h.authorizer = a
+	return h
+}
+
+// canFileKeys reports whether the caller may choose the project and
+// application a key is filed under.
+func (h *KeyHandler) canFileKeys(c *gin.Context) bool {
+	const action = "project:list"
+	return h.authorizer != nil && h.authorizer.HasPermission(GetRoleID(c), action) && license.TierAllowsAction(action)
+}
+
+// asksFiling reports whether a key request names a project or application.
+func asksFiling(projectID, applicationID *int64) bool {
+	return (projectID != nil && *projectID != 0) || (applicationID != nil && *applicationID != 0)
+}
+
+// filingRejection names the error code a rejected project or application is
+// answered with. The second result is false for any other error.
+func filingRejection(err error) (string, bool) {
+	switch {
+	case errors.Is(err, service.ErrFilingCrossOrg):
+		return ErrInsufficientPermissions, true
+	case errors.Is(err, service.ErrProjectUnavailable):
+		return ErrProjectUnavailable, true
+	case errors.Is(err, service.ErrApplicationUnavailable):
+		return ErrApplicationUnavailable, true
+	case errors.Is(err, service.ErrFilingMismatch):
+		return ErrFilingMismatch, true
+	}
+	return "", false
+}
+
+// filingErrorResp answers a rejected project or application. It reports false
+// for any other error, which the caller handles as its own.
+func filingErrorResp(c *gin.Context, err error) bool {
+	code, rejected := filingRejection(err)
+	if !rejected {
+		return false
+	}
+	status := http.StatusBadRequest
+	if code == ErrInsufficientPermissions {
+		status = http.StatusForbidden
+	}
+	errorResp(c, status, code, err.Error())
+	return true
+}
+
+// denyFiling answers a key write that names a project or application the
+// caller is not allowed to choose.
+func (h *KeyHandler) denyFiling(c *gin.Context, action, resourceID, name string) {
+	if h.auditSvc != nil {
+		h.auditSvc.LogFailure(c, action, "key", resourceID, name, service.AuditDetail(map[string]any{"reason": "permission_denied", "action": "project:list"}))
+	}
+	errorResp(c, http.StatusForbidden, ErrInsufficientPermissions, "insufficient permissions")
 }
 
 // checkKeyOwnership verifies the caller has access to the key.
@@ -53,25 +115,36 @@ func (h *KeyHandler) checkKeyOwnership(c *gin.Context, key *model.APIKey) bool {
 
 func (h *KeyHandler) Create(c *gin.Context) {
 	var input struct {
-		Name            string     `json:"name" binding:"required,max=64"`
-		Email           string     `json:"email" binding:"omitempty,email"`
-		Lang            string     `json:"lang"`
-		AllowedModels   []string   `json:"allowed_models"`
-		AllowedRoutes   []string   `json:"allowed_routes"`
-		TPMLimit        int        `json:"tpm_limit"`
-		RPMLimit        int        `json:"rpm_limit"`
-		MaxBudget       float64    `json:"max_budget"`
-		BudgetPeriod    string     `json:"budget_period"`
-		MaxCalls        int        `json:"max_calls"`
-		CallPeriod      string     `json:"call_period"`
-		ExpiresAt       *time.Time `json:"expires_at"`
-		PriceMultiplier *float64   `json:"price_multiplier"`
+		Name          string   `json:"name" binding:"required,max=64"`
+		Email         string   `json:"email" binding:"omitempty,email"`
+		Lang          string   `json:"lang"`
+		AllowedModels []string `json:"allowed_models"`
+		AllowedRoutes []string `json:"allowed_routes"`
+		TPMLimit      int      `json:"tpm_limit"`
+		RPMLimit      int      `json:"rpm_limit"`
+		MaxBudget     float64  `json:"max_budget"`
+		BudgetPeriod  string   `json:"budget_period"`
+		MaxCalls      int      `json:"max_calls"`
+		CallPeriod    string   `json:"call_period"`
+		// In-flight requests allowed for this key at once, per process.
+		// 0 follows the deployment's key-level limit.
+		ConcurrencyLimit int        `json:"concurrency_limit"`
+		ExpiresAt        *time.Time `json:"expires_at"`
+		PriceMultiplier  *float64   `json:"price_multiplier"`
+		// Filing under a project and application. 0 = none. A lone application
+		// brings its project along.
+		ProjectID     *int64 `json:"project_id"`
+		ApplicationID *int64 `json:"application_id"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
+	if asksFiling(input.ProjectID, input.ApplicationID) && !h.canFileKeys(c) {
+		h.denyFiling(c, "key:create", "", input.Name)
 		return
 	}
 	if input.ExpiresAt != nil && input.ExpiresAt.Before(time.Now()) {
@@ -109,6 +182,13 @@ func (h *KeyHandler) Create(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrBudgetPeriodInvalid, "max_calls must be >= 0")
 		return
 	}
+	if input.ConcurrencyLimit < 0 {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "concurrency_limit must be >= 0")
+		return
+	}
 	if input.PriceMultiplier != nil && (*input.PriceMultiplier < 0.01 || *input.PriceMultiplier > 10) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
@@ -118,32 +198,42 @@ func (h *KeyHandler) Create(c *gin.Context) {
 	}
 
 	result, err := h.keySvc.Create(c.Request.Context(), &service.CreateKeyInput{
-		Name:            input.Name,
-		Email:           input.Email,
-		AllowedModels:   input.AllowedModels,
-		AllowedRoutes:   input.AllowedRoutes,
-		TPMLimit:        input.TPMLimit,
-		RPMLimit:        input.RPMLimit,
-		MaxBudget:       input.MaxBudget,
-		BudgetPeriod:    input.BudgetPeriod,
-		MaxCalls:        input.MaxCalls,
-		CallPeriod:      input.CallPeriod,
-		ExpiresAt:       input.ExpiresAt,
-		PriceMultiplier: input.PriceMultiplier,
-		CreatedByID:     GetUserID(c),
-		TeamID:          GetTeamID(c),
-		OrgID:           GetOrgID(c),
+		Name:             input.Name,
+		Email:            input.Email,
+		AllowedModels:    input.AllowedModels,
+		AllowedRoutes:    input.AllowedRoutes,
+		TPMLimit:         input.TPMLimit,
+		RPMLimit:         input.RPMLimit,
+		MaxBudget:        input.MaxBudget,
+		BudgetPeriod:     input.BudgetPeriod,
+		MaxCalls:         input.MaxCalls,
+		CallPeriod:       input.CallPeriod,
+		ConcurrencyLimit: input.ConcurrencyLimit,
+		ExpiresAt:        input.ExpiresAt,
+		PriceMultiplier:  input.PriceMultiplier,
+		CreatedByID:      GetUserID(c),
+		TeamID:           GetTeamID(c),
+		OrgID:            GetOrgID(c),
+		ProjectID:        input.ProjectID,
+		ApplicationID:    input.ApplicationID,
 	})
 	if err != nil {
+		reason := "internal_error"
+		if code, rejected := filingRejection(err); rejected {
+			reason = code
+		}
 		if h.auditSvc != nil {
-			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": "internal_error", "error": err.Error()}))
+			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": reason, "error": err.Error()}))
+		}
+		if filingErrorResp(c, err) {
+			return
 		}
 		internalErr(c, err, "create key failed")
 		return
 	}
 
 	if h.auditSvc != nil {
-		h.auditSvc.LogFromContext(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"after": map[string]any{"name": input.Name, "key_prefix": result.KeyPrefix, "max_calls": input.MaxCalls, "call_period": input.CallPeriod}}))
+		h.auditSvc.LogFromContext(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"after": map[string]any{"name": input.Name, "key_prefix": result.KeyPrefix, "max_calls": input.MaxCalls, "call_period": input.CallPeriod, "concurrency_limit": input.ConcurrencyLimit, "project_id": result.ProjectID, "application_id": result.ApplicationID}}))
 	}
 
 	emailSent := false
@@ -188,23 +278,32 @@ func (h *KeyHandler) Update(c *gin.Context) {
 	}
 
 	var input struct {
-		Status          *int16     `json:"status"`
-		TPMLimit        *int       `json:"tpm_limit"`
-		RPMLimit        *int       `json:"rpm_limit"`
-		MaxBudget       *float64   `json:"max_budget"`
-		BudgetPeriod    *string    `json:"budget_period"`
-		MaxCalls        *int       `json:"max_calls"`
-		CallPeriod      *string    `json:"call_period"`
-		AllowedModels   *[]string  `json:"allowed_models"`
-		AllowedRoutes   *[]string  `json:"allowed_routes"`
-		ExpiresAt       *time.Time `json:"expires_at"`
-		PriceMultiplier *float64   `json:"price_multiplier"`
+		Status           *int16     `json:"status"`
+		TPMLimit         *int       `json:"tpm_limit"`
+		RPMLimit         *int       `json:"rpm_limit"`
+		MaxBudget        *float64   `json:"max_budget"`
+		BudgetPeriod     *string    `json:"budget_period"`
+		MaxCalls         *int       `json:"max_calls"`
+		CallPeriod       *string    `json:"call_period"`
+		ConcurrencyLimit *int       `json:"concurrency_limit"`
+		AllowedModels    *[]string  `json:"allowed_models"`
+		AllowedRoutes    *[]string  `json:"allowed_routes"`
+		ExpiresAt        *time.Time `json:"expires_at"`
+		PriceMultiplier  *float64   `json:"price_multiplier"`
+		// Absent leaves the filing unchanged; 0 clears it. A changed project
+		// without an application files the key under the project alone.
+		ProjectID     *int64 `json:"project_id"`
+		ApplicationID *int64 `json:"application_id"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
+	if asksFiling(input.ProjectID, input.ApplicationID) && !h.canFileKeys(c) {
+		h.denyFiling(c, "key:update", fmt.Sprintf("%d", id), "")
 		return
 	}
 
@@ -236,6 +335,13 @@ func (h *KeyHandler) Update(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrBudgetPeriodInvalid, "max_calls must be >= 0")
 		return
 	}
+	if input.ConcurrencyLimit != nil && *input.ConcurrencyLimit < 0 {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "concurrency_limit must be >= 0")
+		return
+	}
 	if input.PriceMultiplier != nil && (*input.PriceMultiplier < 0.01 || *input.PriceMultiplier > 10) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
@@ -262,7 +368,26 @@ func (h *KeyHandler) Update(c *gin.Context) {
 		return
 	}
 
-	before := map[string]any{"name": key.Name, "status": key.Status, "tpm_limit": key.TPMLimit, "rpm_limit": key.RPMLimit, "max_budget": key.MaxBudget, "budget_period": key.BudgetPeriod, "allowed_models": string(key.AllowedModels), "allowed_routes": string(key.AllowedRoutes), "max_calls": key.MaxCalls, "call_period": key.CallPeriod, "expires_at": key.ExpiresAt, "price_multiplier": key.PriceMultiplier}
+	before := map[string]any{"name": key.Name, "status": key.Status, "tpm_limit": key.TPMLimit, "rpm_limit": key.RPMLimit, "max_budget": key.MaxBudget, "budget_period": key.BudgetPeriod, "allowed_models": string(key.AllowedModels), "allowed_routes": string(key.AllowedRoutes), "max_calls": key.MaxCalls, "call_period": key.CallPeriod, "concurrency_limit": key.ConcurrencyLimit, "expires_at": key.ExpiresAt, "price_multiplier": key.PriceMultiplier, "project_id": key.ProjectID, "application_id": key.ApplicationID}
+
+	// A request that names neither leaves the filing alone.
+	if input.ProjectID != nil || input.ApplicationID != nil {
+		err := h.keySvc.FileKey(c.Request.Context(), key, input.ProjectID, input.ApplicationID)
+		if err != nil {
+			reason := "internal_error"
+			if code, rejected := filingRejection(err); rejected {
+				reason = code
+			}
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", key.ID), key.Name, service.AuditDetail(map[string]any{"reason": reason, "error": err.Error()}))
+			}
+			if filingErrorResp(c, err) {
+				return
+			}
+			internalErr(c, err, "update key failed")
+			return
+		}
+	}
 
 	if input.Status != nil {
 		key.Status = *input.Status
@@ -284,6 +409,9 @@ func (h *KeyHandler) Update(c *gin.Context) {
 	}
 	if input.CallPeriod != nil {
 		key.CallPeriod = *input.CallPeriod
+	}
+	if input.ConcurrencyLimit != nil {
+		key.ConcurrencyLimit = *input.ConcurrencyLimit
 	}
 	if input.PriceMultiplier != nil {
 		key.PriceMultiplier = *input.PriceMultiplier
@@ -319,7 +447,7 @@ func (h *KeyHandler) Update(c *gin.Context) {
 	}
 
 	if h.auditSvc != nil {
-		h.auditSvc.LogFromContext(c, "key:update", "key", fmt.Sprintf("%d", key.ID), key.Name, service.AuditDetail(map[string]any{"before": before, "after": map[string]any{"name": key.Name, "status": key.Status, "tpm_limit": key.TPMLimit, "rpm_limit": key.RPMLimit, "max_budget": key.MaxBudget, "budget_period": key.BudgetPeriod, "allowed_models": string(key.AllowedModels), "allowed_routes": string(key.AllowedRoutes), "max_calls": key.MaxCalls, "call_period": key.CallPeriod, "expires_at": key.ExpiresAt}}))
+		h.auditSvc.LogFromContext(c, "key:update", "key", fmt.Sprintf("%d", key.ID), key.Name, service.AuditDetail(map[string]any{"before": before, "after": map[string]any{"name": key.Name, "status": key.Status, "tpm_limit": key.TPMLimit, "rpm_limit": key.RPMLimit, "max_budget": key.MaxBudget, "budget_period": key.BudgetPeriod, "allowed_models": string(key.AllowedModels), "allowed_routes": string(key.AllowedRoutes), "max_calls": key.MaxCalls, "call_period": key.CallPeriod, "concurrency_limit": key.ConcurrencyLimit, "expires_at": key.ExpiresAt, "price_multiplier": key.PriceMultiplier, "project_id": key.ProjectID, "application_id": key.ApplicationID}}))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": key})
 }

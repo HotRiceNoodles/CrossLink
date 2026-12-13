@@ -8,6 +8,7 @@ import (
 
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -36,7 +37,19 @@ func noteBudgetScopeDegrade(scope string, id int64) {
 	}
 }
 
-func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache, orgCache *OrgCache) gin.HandlerFunc {
+// tokenQuotaMinReservation is the floor of a project token-quota reservation
+// when the request body yields no estimate — the same figure the TPM limiter
+// falls back to.
+const tokenQuotaMinReservation = 2000
+
+// BudgetCheck admits a request against the limits of its key and, when it has
+// them, its team, its project and its organization. scopes is published as
+// "budget_scopes" for the handler's pre-request reservation, in the order
+// they were checked. projectCache may be nil (no project-level enforcement).
+// A project with a token quota is published as "token_quota_project"; the
+// reservation itself is made by reserveTokenQuota, on the way into
+// ReportBudgetUsage.
+func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache, orgCache *OrgCache, projectCache *ProjectCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if budgetSvc == nil {
 			c.Next()
@@ -51,8 +64,8 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 
 		// Collect the budget scopes that have a limit, so the handler can do an
 		// atomic pre-request reservation (closing the check-then-act race that the
-		// GET-based checks above cannot). Order matters: key → team → org.
-		scopes := make([]service.BudgetScope, 0, 3)
+		// GET-based checks above cannot). Order matters: key → team → project → org.
+		scopes := make([]service.BudgetScope, 0, 4)
 
 		if apiKey.MaxBudget > 0 {
 			spent, limit, exceeded := budgetSvc.CheckBudget(
@@ -124,6 +137,44 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 			}
 		}
 
+		// Project-level check: the budget of the key's project, when it has one.
+		if apiKey.ProjectID != nil && *apiKey.ProjectID > 0 && projectCache != nil {
+			project, mode := projectCache.GetSafe(c.Request.Context(), *apiKey.ProjectID)
+			if mode == CacheModeUnavailable {
+				noteBudgetScopeDegrade("project", *apiKey.ProjectID)
+				c.Set("budget_metadata_unavailable", true)
+				writeGatewayError(c, http.StatusServiceUnavailable, "budget_metadata_unavailable", "project budget metadata is temporarily unavailable (cold cache during a database outage); request rejected rather than admitted without the project limit")
+				return
+			}
+			if mode == CacheModeStaleLKG {
+				noteBudgetScopeDegradeStale("project", *apiKey.ProjectID)
+			}
+			if project != nil {
+				if project.TokenQuotaLimit > 0 {
+					c.Set("token_quota_project", project.ID)
+					c.Set("token_quota_period", project.TokenQuotaPeriod)
+					c.Set("token_quota_limit", project.TokenQuotaLimit)
+				}
+				if project.BudgetLimit > 0 {
+					spent, limit, exceeded := budgetSvc.CheckBudget(
+						c.Request.Context(), "project",
+						fmt.Sprintf("%d", project.ID),
+						project.BudgetPeriod, project.BudgetLimit,
+					)
+					if exceeded {
+						c.Set("budget_exceeded", true)
+						writeGatewayError(c, http.StatusTooManyRequests, "budget_exceeded", fmt.Sprintf("Project budget exceeded: %.4f/%.4f", spent, limit))
+						return
+					}
+					c.Set("project_budget_period", project.BudgetPeriod)
+					scopes = append(scopes, service.BudgetScope{
+						Scope: "project", ID: fmt.Sprintf("%d", project.ID),
+						Period: project.BudgetPeriod, Limit: project.BudgetLimit,
+					})
+				}
+			}
+		}
+
 		// 3. Org-level check
 		if orgCache != nil {
 			if orgID := c.GetInt64("org_id"); orgID != 0 {
@@ -155,6 +206,56 @@ func BudgetCheck(budgetSvc service.BudgetServiceInterface, teamCache *TeamCache,
 		c.Set("budget_scopes", scopes)
 		c.Next()
 	}
+}
+
+// reserveTokenQuota holds an estimate of the request's tokens against the
+// project quota BudgetCheck published ("token_quota_project"). It runs on the
+// way into ReportBudgetUsage rather than in BudgetCheck on purpose: the TPM
+// limiter sits between the two and refuses a request without ever reaching
+// the settle that releases a reservation, so one made in BudgetCheck held its
+// estimate for a day (the marker TTL). Endpoints that report no tokens up
+// front (video, images, audio, embeddings, batch) are not reserved — the same
+// skip the TPM limiter makes; what they do report is counted at settlement,
+// and batch tokens arrive through the ledger. Reports false once the request
+// has been refused.
+func reserveTokenQuota(c *gin.Context, budgetSvc service.BudgetServiceInterface) bool {
+	pid, ok := c.Get("token_quota_project")
+	if !ok {
+		return true
+	}
+	quota, ok := budgetSvc.(service.TokenQuotaLimiter)
+	if !ok || isNonTokenEndpoint(c.Request.URL.Path) {
+		return true
+	}
+	projectID, _ := pid.(int64)
+	period, _ := c.Get("token_quota_period")
+	periodStr, _ := period.(string)
+	limitv, _ := c.Get("token_quota_limit")
+	limit, _ := limitv.(int64)
+	estimate := estimateTokens(c)
+	if estimate <= 0 || estimate < tokenQuotaMinReservation {
+		estimate = tokenQuotaMinReservation
+	}
+	reqID := c.GetString("request_id")
+	if reqID == "" {
+		reqID = uuid.NewString()
+	}
+	usage, exceeded, pk, err := quota.ReserveTokens(c.Request.Context(), projectID, periodStr, limit, int64(estimate), reqID)
+	if err != nil {
+		// Fail open, like the TPM limiter: the quota is a ceiling on
+		// spending, not a safety gate.
+		slog.Warn("token quota reserve failed; request admitted without a reservation", "project_id", projectID, "error", err)
+		return true
+	}
+	if exceeded {
+		c.Set("token_quota_exceeded", true)
+		writeGatewayError(c, http.StatusTooManyRequests, "token_quota_exceeded", fmt.Sprintf("Project token quota exceeded: %d/%d", usage, limit))
+		return false
+	}
+	c.Set("token_quota_reserved", estimate)
+	c.Set("token_quota_pk", pk)
+	c.Set("token_quota_req_id", reqID)
+	return true
 }
 
 // AdminBudgetCheck checks team and org budget for admin/playground routes.

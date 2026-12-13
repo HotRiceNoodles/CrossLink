@@ -10,8 +10,17 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc service.BudgetAlertServiceInterface, teamCache *TeamCache, orgCache *OrgCache) gin.HandlerFunc {
+func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc service.BudgetAlertServiceInterface, teamCache *TeamCache, orgCache *OrgCache, projectCache *ProjectCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// The project token quota is reserved here, on the way in, so that
+		// everything after this point releases it through the settle below. A
+		// request refused its quota never reached the provider: the deferred
+		// reconciliation hands its call back, as for any refusal before
+		// upstream work.
+		admitted := reserveTokenQuota(c, budgetSvc)
+		if !admitted {
+			c.Set("skip_call_count", true)
+		}
 		// Deferred so reservations are reconciled (refunded) even when a
 		// handler panics — otherwise the reservation leaks as phantom spend
 		// until the hourly calibration fixes the counter.
@@ -64,6 +73,36 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 				callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				budgetSvc.ReportCallUsage(callCtx, fmt.Sprintf("%d", apiKey.ID), apiKey.CallPeriod)
 				callCancel()
+			}
+
+			// Project token quota. Settled before the early exits below: a request
+			// that produced no tokens still holds a reservation from admission.
+			if pid, ok := c.Get("token_quota_project"); ok {
+				if quota, ok := budgetSvc.(service.TokenQuotaLimiter); ok {
+					projectID, _ := pid.(int64)
+					period, _ := c.Get("token_quota_period")
+					periodStr, _ := period.(string)
+					reserved, _ := c.Get("token_quota_reserved")
+					reservedInt, _ := reserved.(int)
+					pkv, _ := c.Get("token_quota_pk")
+					pk, _ := pkv.(string)
+					reqIDv, _ := c.Get("token_quota_req_id")
+					reqID, _ := reqIDv.(string)
+					if reqID == "" {
+						reqID = c.GetString("request_id")
+					}
+					inV, _ := inTok.(int)
+					outV, _ := outTok.(int)
+					actual := inV + outV
+					if pk == "" && actual > 0 {
+						pk = service.PeriodKey(periodStr)
+					}
+					if pk != "" {
+						quotaCtx, quotaCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						quota.SettleTokens(quotaCtx, projectID, periodStr, pk, int64(reservedInt), int64(actual), reqID)
+						quotaCancel()
+					}
+				}
 			}
 
 			if inTok == nil && outTok == nil && !hasPrecomputedCost && !hasReservations {
@@ -131,6 +170,11 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 						scopes = append(scopes, service.SettleScopeRef{Scope: "team", TargetID: fmt.Sprintf("%d", *apiKey.TeamID), Period: p})
 					}
 				}
+				if projectPeriod, ok2 := c.Get("project_budget_period"); ok2 {
+					if p, _ := projectPeriod.(string); p != "" && apiKey.ProjectID != nil {
+						scopes = append(scopes, service.SettleScopeRef{Scope: "project", TargetID: fmt.Sprintf("%d", *apiKey.ProjectID), Period: p})
+					}
+				}
 				if orgCache != nil {
 					if orgID := c.GetInt64("org_id"); orgID != 0 {
 						if orgPd, _ := c.Get("org_budget_period"); orgPd != nil {
@@ -190,6 +234,31 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 				}
 			}
 
+			// Report project-level budget usage
+			if projectPeriod, ok := c.Get("project_budget_period"); ok {
+				if p, _ := projectPeriod.(string); p != "" && apiKey.ProjectID != nil {
+					projectID := fmt.Sprintf("%d", *apiKey.ProjectID)
+					applyBudgetDelta(budgetSvc, bgCtx, "project", projectID, p, cost, reservations, c.GetString("request_id"))
+
+					if alertSvc != nil && projectCache != nil {
+						project := projectCache.Get(bgCtx, *apiKey.ProjectID)
+						if project != nil && project.BudgetLimit > 0 {
+							spent, limit, _ := budgetSvc.CheckBudget(bgCtx, "project", projectID, project.BudgetPeriod, project.BudgetLimit)
+							go func() {
+								defer func() {
+									if r := recover(); r != nil {
+										slog.Warn("budget alert goroutine panic", "error", r)
+									}
+								}()
+								alertCtx, alertCancel := context.WithTimeout(context.Background(), 30*time.Second)
+								defer alertCancel()
+								alertSvc.CheckAndAlert(alertCtx, "project", projectID, project.BudgetPeriod, spent, limit)
+							}()
+						}
+					}
+				}
+			}
+
 			// 3. Org-level reporting. No cost>0 gate: a failed request (cost=0)
 			// must still run applyBudgetDelta so its reservation is refunded,
 			// matching the key/team scopes above.
@@ -221,7 +290,9 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 				}
 			}
 		}()
-		c.Next()
+		if admitted {
+			c.Next()
+		}
 	}
 }
 

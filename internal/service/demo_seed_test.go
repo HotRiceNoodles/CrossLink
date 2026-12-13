@@ -67,6 +67,24 @@ func TestEnsureDemoSeed_Idempotent(t *testing.T) {
 	assert.Equal(t, int64(1), hashCount, "hash not duplicated")
 }
 
+// Starts before the boot backfill stopped touching providers claimed the demo
+// provider for the default organization; the mock models then belonged to that
+// organization alone. The seed puts its provider back on the platform.
+func TestEnsureDemoSeed_ReleasesProviderClaimedByAnOrganization(t *testing.T) {
+	t.Parallel()
+	db := setupDemoSeedDB(t)
+	cp, _ := crypto.NewProvider("standard")
+	require.NoError(t, EnsureDemoSeed(db, demoKeyLiteral, cp))
+	org := int64(1)
+	require.NoError(t, db.Model(&model.Provider{}).Where("name = ?", "mock-demo").Update("org_id", org).Error)
+
+	require.NoError(t, EnsureDemoSeed(db, demoKeyLiteral, cp))
+
+	var provider model.Provider
+	require.NoError(t, db.Where("name = ?", "mock-demo").First(&provider).Error)
+	assert.Nil(t, provider.OrgID)
+}
+
 func TestEnsureDemoSeed_RealProvidersStillSeeds(t *testing.T) {
 	// A public demo key alongside real providers is safe: allowed_models bounds
 	// it to mock models only, so it cannot route to billed backends.

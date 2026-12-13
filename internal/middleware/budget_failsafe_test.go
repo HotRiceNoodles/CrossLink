@@ -146,7 +146,7 @@ func TestBudgetFailSafe_BeyondWindow_Typed503ThroughChain(t *testing.T) {
 		c.Set("request_id", "11111111-2222-3333-4444-555555555555")
 		c.Next()
 	})
-	r.Use(BudgetCheck(budgetSvc, tc, oc))
+	r.Use(BudgetCheck(budgetSvc, tc, oc, nil))
 	r.POST("/v1/chat/completions", func(c *gin.Context) { t.Fatal("handler must not run on a beyond-window rejection") })
 
 	// Warm the entry, age it past the horizon (GetSafe predicate:

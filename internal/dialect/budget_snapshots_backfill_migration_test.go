@@ -23,8 +23,10 @@ func TestBudgetSnapshotsBillableBackfillMigration(t *testing.T) {
 	ownerID := int64(5)
 	require.NoError(t, db.Exec(`INSERT INTO users (id, username, password_hash, display_name, role_id)
 		VALUES (?, 'budget-owner', 'x', 'Budget owner', (SELECT id FROM roles WHERE name = 'admin'))`, ownerID).Error)
-	require.NoError(t, db.Create(&model.Team{ID: teamID, OrgID: &orgID, Name: "team", Status: 1, CreatedByID: ownerID}).Error)
-	require.NoError(t, db.Create(&model.APIKey{ID: keyID, OrgID: &orgID, TeamID: &teamID, Name: "k", KeyPrefix: "cl-", KeyHash: "h", Status: 1, PriceMultiplier: 2.0}).Error)
+	// Columns 000128 adds to teams and api_keys and 000129 adds to api_keys:
+	// the models carry them, the table this migration runs on does not.
+	require.NoError(t, db.Omit("cost_center_id").Create(&model.Team{ID: teamID, OrgID: &orgID, Name: "team", Status: 1, CreatedByID: ownerID}).Error)
+	require.NoError(t, db.Omit("project_id", "application_id", "concurrency_limit").Create(&model.APIKey{ID: keyID, OrgID: &orgID, TeamID: &teamID, Name: "k", KeyPrefix: "cl-", KeyHash: "h", Status: 1, PriceMultiplier: 2.0}).Error)
 
 	// Historical snapshots with pre-migration cost-basis spent and NULL org_id.
 	snaps := []model.BudgetSnapshot{
@@ -56,9 +58,9 @@ func TestBudgetSnapshotsBillableBackfillMigration(t *testing.T) {
 		usage("bf-w1b", time.Date(2026, 1, 4, 23, 0, 0, 0, time.UTC), 5, 2.5),
 		usage("bf-w2", time.Date(2026, 1, 5, 0, 30, 0, 0, time.UTC), 100, 200),
 	}
-	// Columns the chain adds to usage_logs after 000120 (000123, 000125): the
-	// model carries them, the table this migration runs on does not.
-	laterColumns := []string{"provider_account_id", "plan_overflow", "affinity_hit", "plan_overflow_from_provider_id"}
+	// Columns the chain adds to usage_logs after 000120 (000123, 000125, 000128):
+	// the model carries them, the table this migration runs on does not.
+	laterColumns := []string{"provider_account_id", "plan_overflow", "affinity_hit", "plan_overflow_from_provider_id", "user_id", "project_id", "application_id", "cost_center_id"}
 	for i := range logs {
 		require.NoError(t, db.Omit(laterColumns...).Create(&logs[i]).Error)
 	}

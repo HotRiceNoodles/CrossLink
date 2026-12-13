@@ -150,7 +150,7 @@ func (h *AnthropicHandler) logFailure(c *gin.Context, model string, statusCode i
 		attempts = attemptsJSON(routeErr.Attempts)
 	}
 	c.Set("usage_logged", true)
-	submitUsageEntry(h.usageSvc, &service.UsageEntry{
+	submitAttributedUsage(h.usageSvc, c, &service.UsageEntry{
 		GinRequestID:               c.GetString("request_id"),
 		RouteType:                  "anthropic",
 		ModelRequested:             model,
@@ -176,7 +176,7 @@ func (h *AnthropicHandler) logFailure(c *gin.Context, model string, statusCode i
 		RetryCount:                 retryCount,
 		TemplateID:                 templateID,
 		PriceMultiplier:            priceMult,
-	})
+	}, nil)
 }
 
 func extractLastUserMessage(messages []domain.AnthropicMessage) string {
@@ -604,7 +604,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		PrecomputedCost:       cc.Cost,
 		CacheDiscount:         &cc.Discount,
 	}
-	submitUsageEntryFunc(h.usageSvc, entry, func() {
+	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
 			if b, _ := v.(bool); b {
 				entry.GuardrailTriggered = true
@@ -1116,7 +1116,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		PrecomputedCost:       cc.Cost,
 		CacheDiscount:         &cc.Discount,
 	}
-	submitUsageEntryFunc(h.usageSvc, entry, func() {
+	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
 			if b, _ := v.(bool); b {
 				entry.GuardrailTriggered = true

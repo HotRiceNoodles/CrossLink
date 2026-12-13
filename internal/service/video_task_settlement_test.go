@@ -194,6 +194,37 @@ func TestVideoSettlement_ReportsBillableCostWithMultiplier(t *testing.T) {
 	assert.Equal(t, []budgetReport{{"team", "7", "monthly", 3.0}}, e.budget.snapshot(), "budget report must use billable_cost")
 }
 
+// The usage row of a completed task carries the attribution read when the
+// task was submitted, not whatever the key points at by the time it settles.
+func TestVideoSettlement_RowCarriesTheSubmittedAttribution(t *testing.T) {
+	t.Parallel()
+	e := newVideoEnv(t)
+	ctx := context.Background()
+
+	_, err := e.svc.SubmitTask(ctx, VideoSubmitParams{
+		UpstreamTaskID: "up-attr", ProviderName: "stub-video", APIKey: "vendor-key", Model: "vid",
+		OrgID: 9, APIKeyID: 11, TeamID: 7, InputPrice: 1.5,
+		Attribution: Attribution{UserID: 7, ProjectID: 3, ApplicationID: 4, CostCenterID: 9},
+	})
+	require.NoError(t, err)
+
+	e.stub.setStatus("completed", false)
+	e.svc.settlePending(ctx)
+
+	rows := e.usageRows(t)
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].APIKeyID)
+	assert.Equal(t, int64(11), *rows[0].APIKeyID)
+	require.NotNil(t, rows[0].UserID)
+	assert.Equal(t, int64(7), *rows[0].UserID)
+	require.NotNil(t, rows[0].ProjectID)
+	assert.Equal(t, int64(3), *rows[0].ProjectID)
+	require.NotNil(t, rows[0].ApplicationID)
+	assert.Equal(t, int64(4), *rows[0].ApplicationID)
+	require.NotNil(t, rows[0].CostCenterID)
+	assert.Equal(t, int64(9), *rows[0].CostCenterID)
+}
+
 // A transient upstream failure keeps the task tracked; a record that has
 // expired is dropped instead of being polled forever.
 func TestVideoSettlement_KeepsRunningAndDropsHopeless(t *testing.T) {

@@ -128,6 +128,10 @@ func (k *KingbaseDialect) DateTrunc(granularity, column string) string {
 	return k.pg.DateTrunc(granularity, column)
 }
 
+// TimeGteExpr / TimeLtExpr: typed timestamps compare directly.
+func (k *KingbaseDialect) TimeGteExpr(column string) string { return column + " >= ?" }
+func (k *KingbaseDialect) TimeLtExpr(column string) string  { return column + " < ?" }
+
 func (k *KingbaseDialect) DateFormat(column, format string) string {
 	return k.pg.DateFormat(column, format)
 }

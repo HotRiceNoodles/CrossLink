@@ -47,6 +47,7 @@ func TestGatewayChain_MiddlewareOrder(t *testing.T) {
 		"gwGroup.Use(middleware.UsageLog(",
 		"gwGroup.Use(middleware.AuthFailureLimit(",
 		"gwGroup.Use(middleware.Auth(",
+		"gwGroup.Use(middleware.AttributionResolve(",
 		"gwGroup.Use(middleware.TenantConcurrencyLimit(",
 		"gwGroup.Use(middleware.ReadBodyWithBudget(",
 		"gwGroup.Use(middleware.ContextAssembler(",
@@ -82,6 +83,7 @@ func TestGatewayChain_MiddlewareOrder(t *testing.T) {
 		t.Fatal("Auth is not registered on the gateway chain")
 	}
 	for _, call := range []string{
+		"gwGroup.Use(middleware.AttributionResolve(",
 		"gwGroup.Use(middleware.TenantConcurrencyLimit(",
 		"gwGroup.Use(middleware.ReadBodyWithBudget(",
 		"gwGroup.Use(middleware.ContextAssembler(",

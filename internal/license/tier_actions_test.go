@@ -109,6 +109,23 @@ func TestAuditActionsProTier(t *testing.T) {
 	}
 }
 
+// TestGovernanceActionsEnterpriseTier：项目、应用、成本中心的 12 个动作只开在
+// Enterprise。project:list 同时是「给 Key 标注项目」的前置（KeyHandler 内联
+// 判断），低档位必须保持关闭，否则标注会绕过档位。
+func TestGovernanceActionsEnterpriseTier(t *testing.T) {
+	for _, noun := range []string{"project", "application", "cost_center"} {
+		for _, verb := range []string{"list", "create", "update", "delete"} {
+			action := noun + ":" + verb
+			if !enterpriseExtraActions[action] || !TierActionSet[TierEnterprise][action] {
+				t.Errorf("Enterprise must allow %s", action)
+			}
+			if TierActionSet[TierCommunity][action] || TierActionSet[TierPro][action] {
+				t.Errorf("%s must stay closed below Enterprise", action)
+			}
+		}
+	}
+}
+
 // TestTierActionsMatchValidActions guards against drift between tier_actions
 // and model.ValidActions: every action registered in any tier must exist in
 // model.ValidActions (otherwise RoleRepo rejects it on custom roles and

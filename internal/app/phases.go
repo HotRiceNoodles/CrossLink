@@ -237,7 +237,13 @@ func ensureDefaultOrganization(db *gorm.DB) {
 func backfillOrgID(db *gorm.DB, defaultOrgID int64, adminUserID int64) {
 	db.Model(&model.Team{}).Where("org_id IS NULL AND deleted_at IS NULL").Update("org_id", defaultOrgID)
 	db.Model(&model.APIKey{}).Where("org_id IS NULL AND deleted_at IS NULL").Update("org_id", defaultOrgID)
-	db.Model(&model.Provider{}).Where("org_id IS NULL AND deleted_at IS NULL").Update("org_id", defaultOrgID)
+	// Providers are not backfilled: an unset org_id is the steady state of a
+	// platform-level provider, which every organization's catalog includes
+	// (ProviderModelRepo.FindByModelName). Claiming it for the default org on
+	// every start took each platform-level provider — the demo mock included —
+	// away from every other organization at the next restart ("no provider
+	// found for model"). Providers that predate the organizations were claimed
+	// by migration 000047.
 	db.Model(&model.Role{}).Where("is_system = false AND org_id IS NULL AND deleted_at IS NULL").Update("org_id", defaultOrgID)
 	// Non-admin users get org_id
 	db.Model(&model.User{}).Where("org_id IS NULL AND id != ? AND deleted_at IS NULL", adminUserID).Update("org_id", defaultOrgID)

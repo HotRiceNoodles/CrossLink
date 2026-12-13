@@ -86,6 +86,7 @@ func UsageLog(usageSvc *service.UsageService) gin.HandlerFunc {
 			TeamID:         teamID,
 			OrgID:          orgID,
 		}
+		AttributeUsage(c, entry)
 		// Guardrail context keys (set for every fired rule, blocks included):
 		// the client-facing body is deliberately generic ("blocked by
 		// guardrail"), so rule/reason detail travels in the usage row only.
@@ -157,6 +158,9 @@ func mapStatusToErrorType(c *gin.Context, status int) string {
 		}
 		if _, ok := c.Get("call_limit_exceeded"); ok {
 			return "call_limit_exceeded"
+		}
+		if _, ok := c.Get("token_quota_exceeded"); ok {
+			return "token_quota_exceeded"
 		}
 		return "rate_limit"
 	}

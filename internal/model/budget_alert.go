@@ -6,10 +6,14 @@ import (
 	"gorm.io/gorm"
 )
 
+// BudgetAlert watches one budget target — a team, a key or a project; exactly
+// one of the three id columns is set (chk_alert_target). OrgID only records
+// the owning organization and is NULL for a platform-created alert.
 type BudgetAlert struct {
 	ID              int64          `gorm:"primaryKey" json:"id"`
 	TeamID          *int64         `gorm:"index" json:"team_id"`
 	KeyID           *int64         `gorm:"index" json:"key_id"`
+	ProjectID       *int64         `gorm:"index" json:"project_id"`
 	OrgID           *int64         `gorm:"index" json:"org_id"`
 	ThresholdPct    int16          `gorm:"not null" json:"threshold_pct"`
 	WebhookURL      string         `gorm:"size:512;not null" json:"webhook_url"`

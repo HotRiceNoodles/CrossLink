@@ -181,15 +181,18 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	appCtx, appCancel := context.WithCancel(context.Background())
 	teamCache := middleware.NewTeamCache(repos.TeamRepo, appCtx)
 	orgCache := middleware.NewOrgCache(repos.OrgRepo, appCtx)
+	projectCache := middleware.NewProjectCache(repos.ProjectRepo, appCtx)
 	// Fail-safe budget metadata (r61 53-request class): keep enforcing on a
 	// last-known-good snapshot while the DB is down; cold cache = reject.
 	if d, err := time.ParseDuration(cfg.Gateway.BudgetMetadataStaleWindow); err == nil && d > 0 {
 		teamCache.SetStaleWindow(d)
 		orgCache.SetStaleWindow(d)
+		projectCache.SetStaleWindow(d)
 	}
 	if d, err := time.ParseDuration(cfg.Gateway.BudgetMetadataTTL); err == nil && d > 0 {
 		teamCache.SetTTL(d)
 		orgCache.SetTTL(d)
+		projectCache.SetTTL(d)
 	}
 	// r78 availability bound: cache-miss lookups against an unreachable DB
 	// release the admission slot in bounded time and fall through to the
@@ -197,7 +200,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	if d, err := time.ParseDuration(cfg.Gateway.BudgetMetadataLookupTimeout); err == nil && d > 0 {
 		teamCache.SetLookupTimeout(d)
 		orgCache.SetLookupTimeout(d)
+		projectCache.SetLookupTimeout(d)
 	}
+	// A lost project token-quota counter is rebuilt from the usage ledger.
+	svcs.BudgetSvc.SetTokenUsageSource(repos.UsageLogRepo.SumProjectTokens)
 	// r78e follow-up: the two remaining UNBOUNDED request-path DB lookups —
 	// auth cold-key hash lookup (+ last_used_at write) in KeyService, and the
 	// semantic-cache middleware's provider_models config lookup, which runs
@@ -363,6 +369,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 
 	// Handlers
 
+	// A DataLens query no pre-aggregation level covers is aggregated from
+	// usage_logs, with the hourly aggregation's own SELECT.
+	dataLensStore := repository.NewPgMetricsStore(db, dia)
+	dataLensStore.SetOnTheFlySource(svcs.DataLensAggSvc.OnTheFly)
+
 	// Populate extension deps for Commercial
 	ext.Deps = &AppDeps{
 		DB:             db,
@@ -387,7 +398,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		DebugStore:     debugStore,
 		Crypto:         cryptoProvider,
 		OrgCache:       orgCache,
-		DataLensStore:  repository.NewPgMetricsStore(db, dia),
+		DataLensStore:  dataLensStore,
 		DataLensRepo:   repos.DataLensRepo,
 		DataLensAggSvc: svcs.DataLensAggSvc,
 		AppCtx:         appCtx,
@@ -596,6 +607,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		// Audit item 1: Commit gates provider/model/key creation by the same
 		// RBAC actions the individual CRUD routes use.
 		handlers.Onboarding.SetAuthorizer(permCache)
+		// Filing a key under a project is gated inside the key handler, since
+		// it rides on the ordinary key create and update routes.
+		handlers.Key.WithAuthorizer(permCache)
 		// M1: model-mapping mutations broadcast invalidate_model; receiving
 		// nodes drop that model's resolver routes (targeted, all orgs).
 		modelChangeFn := func(modelName string) {
@@ -778,6 +792,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.GET("/usage/reconciliation/export", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.ReconciliationExport)
 		adminGroup.GET("/usage/sessions", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.Sessions)
 		adminGroup.GET("/usage/team-stats", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.TeamStats)
+		adminGroup.GET("/usage/attribution", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.Attribution)
 		adminGroup.GET("/usage/:id", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.Get)
 		adminGroup.GET("/routing/stats", middleware.RequireAction(permCache, "routing:stats"), handlers.Routing.Stats)
 
@@ -992,6 +1007,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// likewise answered template lookups before any credential was verified
 	// (audit #22). gateway_chain_order_test.go pins this ordering.
 	gwGroup.Use(middleware.Auth(cfg.Gateway.AuthKey, svcs.KeySvc, rdb, ext.IPPolicy, ext.KeyWindowPolicy, orgCache))
+	// Right after Auth, so a request refused further down the chain still
+	// carries its attribution on the usage row the failure logger writes.
+	gwGroup.Use(middleware.AttributionResolve(teamCache))
 	concurrencyLimit := cfg.Gateway.ConcurrencyLimit
 	if concurrencyLimit <= 0 {
 		concurrencyLimit = 2000
@@ -1020,10 +1038,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	gwGroup.Use(middleware.RateLimitFromProvider(rdb, settingsProvider, teamCache, orgCache))
 	// BudgetCheck before TPMLimit: a budget-rejected request must not make a
 	// TPM reservation (the aborting chain never reaches ReportTokens).
-	gwGroup.Use(middleware.BudgetCheck(svcs.BudgetSvc, teamCache, orgCache))
+	gwGroup.Use(middleware.BudgetCheck(svcs.BudgetSvc, teamCache, orgCache, projectCache))
 	gwGroup.Use(middleware.TPMLimitFromProvider(rdb, settingsProvider, teamCache, orgCache))
 	gwGroup.Use(middleware.ReportTokens(rdb, orgCache))
-	gwGroup.Use(middleware.ReportBudgetUsage(svcs.BudgetSvc, svcs.BudgetAlertSvc, teamCache, orgCache))
+	gwGroup.Use(middleware.ReportBudgetUsage(svcs.BudgetSvc, svcs.BudgetAlertSvc, teamCache, orgCache, projectCache))
 	// Cache INNERMOST, above the handlers (r63 probe defect): a HIT aborts
 	// the rest of the chain, so it may only cut off handler execution.
 	// Mounted here every HIT still passes auth → rate limit → BudgetCheck

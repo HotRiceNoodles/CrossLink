@@ -99,8 +99,8 @@ func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client,
 		c.Set("request_id", fmt.Sprintf("11111111-2222-3333-4444-%012d", reqSeq))
 		c.Next()
 	})
-	r.Use(BudgetCheck(budgetSvc, nil, nil))
-	r.Use(ReportBudgetUsage(budgetSvc, nopAlertSvc{}, nil, nil))
+	r.Use(BudgetCheck(budgetSvc, nil, nil, nil))
+	r.Use(ReportBudgetUsage(budgetSvc, nopAlertSvc{}, nil, nil, nil))
 	r.Use(Cache(cacheSvc, cp, nil, rec.bill))
 	r.POST("/v1/chat/completions", func(c *gin.Context) {
 		// Stand-in for the non-stream handler: publishes the billing context

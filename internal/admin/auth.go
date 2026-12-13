@@ -712,6 +712,15 @@ func IsOrgAdmin(c *gin.Context) bool {
 	return GetRoleName(c) == model.RoleOrgAdmin
 }
 
+// SeesWholeOrg returns true for a caller who is not held to one team's rows:
+// the org admin, who reads every row of their organization, and the platform
+// admin, who reads every organization's. It is about which rows are read.
+// Which costs are read is IsAdmin alone — an org admin reads the whole org on
+// the customer-billable basis.
+func SeesWholeOrg(c *gin.Context) bool {
+	return IsAdmin(c) || IsOrgAdmin(c)
+}
+
 // isAdminUser checks if a user has the admin role by preloaded Role relation.
 func isAdminUser(u *model.User) bool {
 	return u.Role.ID != 0 && u.Role.Name == model.RoleAdmin

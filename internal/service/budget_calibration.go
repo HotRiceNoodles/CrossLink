@@ -148,7 +148,7 @@ func (s *BudgetCalibrationService) calibrateOnceLocked(ctx context.Context) erro
 	}
 
 	for _, step := range []func(context.Context, string) error{
-		s.calibrateTeams, s.calibrateOrgs, s.calibrateKeys,
+		s.calibrateTeams, s.calibrateOrgs, s.calibrateKeys, s.calibrateProjects,
 	} {
 		if err := step(runCtx, token); err != nil {
 			if errors.Is(err, ErrCalibrationLockLost) {
@@ -396,7 +396,7 @@ func fetchSubstituteDollar(q string) string {
 // nor marked this round (they are owned by the normal settle path or the
 // journal replay — never silently absorbed).
 func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, scope string, id int64, pk, period string, start, end time.Time) (float64, error) {
-	idCol := map[string]string{"team": "team_id", "org": "org_id", "key": "api_key_id"}[scope]
+	idCol := map[string]string{"team": "team_id", "org": "org_id", "key": "api_key_id", "project": "project_id"}[scope]
 	if idCol == "" {
 		return 0, fmt.Errorf("calibrateTarget: unknown scope %q", scope)
 	}
@@ -1038,6 +1038,74 @@ func (s *BudgetCalibrationService) calibrateKeys(ctx context.Context, token stri
 		}
 	}
 	return nil
+}
+
+// calibrateProjects converges the two project-level counters. The money
+// budget walks the same path as teams, orgs and keys. The token quota keeps
+// no reservations in its counter and has no journal, so it only needs the
+// raise-only convergence to the ledger total. A row can in principle be
+// counted twice — its settle still pending when the round reads the ledger —
+// for the tokens of that one request; the quota is a ceiling, so erring
+// upward is the safe side.
+func (s *BudgetCalibrationService) calibrateProjects(ctx context.Context, token string) error {
+	var projects []model.Project
+	if err := s.db.WithContext(ctx).Where("budget_limit > 0 OR token_quota_limit > 0").Find(&projects).Error; err != nil {
+		return fmt.Errorf("query projects: %w", err)
+	}
+	for _, project := range projects {
+		if project.BudgetLimit > 0 {
+			period := project.BudgetPeriod
+			start, end := periodBoundaries(period)
+			spent, cerr := s.calibrateTarget(ctx, token, "project", project.ID, PeriodKey(period), period, start, end)
+			if cerr != nil {
+				if errors.Is(cerr, ErrCalibrationLockLost) {
+					return cerr
+				}
+				slog.Warn("budget calibration: target failed (watermark NOT advanced; retried next round)",
+					"scope", "project", "id", project.ID, "error", cerr)
+			} else {
+				s.finalizeTarget(ctx, "project", project.ID, PeriodKey(period), period, spent, project.BudgetLimit, &project.OrgID)
+			}
+		}
+		if project.TokenQuotaLimit > 0 {
+			s.raiseTokenQuota(ctx, token, project.ID, project.TokenQuotaPeriod)
+		}
+	}
+	return nil
+}
+
+// tokenQuotaCalibrateScript raises the quota counter to the ledger total,
+// and only while the caller still owns the calibration lease.
+var tokenQuotaCalibrateScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+	return -1
+end
+if tonumber(redis.call('GET', KEYS[2]) or '0') < tonumber(ARGV[2]) then
+	redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[3]))
+end
+return 1
+`)
+
+func (s *BudgetCalibrationService) raiseTokenQuota(ctx context.Context, token string, projectID int64, period string) {
+	start, end := periodBoundaries(period)
+	var row struct{ Tokens int64 }
+	qCtx, qCancel := context.WithTimeout(ctx, 30*time.Second)
+	err := s.db.WithContext(qCtx).Model(&model.UsageLog{}).
+		Select("COALESCE(SUM(input_tokens + output_tokens), 0) as tokens").
+		Where("project_id = ? AND created_at >= ? AND created_at < ?", projectID, start, end).
+		Scan(&row).Error
+	qCancel()
+	if err != nil {
+		slog.Warn("budget calibration: failed to aggregate project tokens", "project_id", projectID, "error", err)
+		return
+	}
+	pk := PeriodKey(period)
+	res, err := tokenQuotaCalibrateScript.Run(ctx, s.rdb,
+		[]string{calibrationLockKey, tokenQuotaKey(projectID, pk)},
+		token, row.Tokens, int(PeriodTTL(period).Seconds())).Int()
+	if err != nil || res == -1 {
+		slog.Warn("budget calibration: token quota convergence skipped", "project_id", projectID, "lease", res, "error", err)
+	}
 }
 
 // calibratedWriteScript performs the raise-only convergence of one budget

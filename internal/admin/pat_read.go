@@ -173,12 +173,13 @@ type patKeyDTO struct {
 	TodayCost     float64    `json:"today_cost"`
 }
 
-// patCallerScope is the PAT caller's tenant scope — the rule the JWT admin
-// surface follows (applyTeamScope): the platform admin is unscoped, anyone
-// else is limited to their team and, through it, their org. The PAT
-// middleware used to stamp org_id = 0 on every request, which the repository
-// layer reads as "no filter", so every PAT saw every tenant's rows
-// (audit #11).
+// patCallerScope is the PAT caller's tenant scope: the platform admin is
+// unscoped, anyone else is limited to their team and, through it, their org.
+// It does not follow applyTeamScope for org admins, who read the whole org on
+// the admin surface but have no team to scope a PAT to — they get nothing
+// here. The PAT middleware used to stamp org_id = 0 on every request, which
+// the repository layer reads as "no filter", so every PAT saw every tenant's
+// rows (audit #11).
 func patCallerScope(c *gin.Context) (orgID, teamID int64, admin bool) {
 	if IsAdmin(c) {
 		return 0, 0, true

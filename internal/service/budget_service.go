@@ -376,6 +376,9 @@ type BudgetService struct {
 	rdb          *redis.Client
 	markerTTL    time.Duration
 	reapInterval time.Duration
+	// tokenUsageSum feeds the project token quota's rebuild of a lost
+	// counter (SetTokenUsageSource); nil rebuilds it as zero.
+	tokenUsageSum TokenUsageSum
 }
 
 func NewBudgetService(rdb *redis.Client) *BudgetService {

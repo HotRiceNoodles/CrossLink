@@ -34,16 +34,24 @@ type APIKey struct {
 	PriceMultiplier    float64        `gorm:"type:decimal(6,4);not null;default:1.0" json:"price_multiplier"` // 1.0 = no markup; 1.3 = charge customer 30% more
 	MaxCalls           int            `gorm:"not null;default:0" json:"max_calls"`
 	CallPeriod         string         `gorm:"size:16;not null;default:'daily'" json:"call_period"`
-	ExpiresAt          *time.Time     `json:"expires_at"`
-	CreatedAt          time.Time      `gorm:"not null" json:"created_at"`
-	UpdatedAt          time.Time      `gorm:"not null" json:"updated_at"`
-	LastUsedAt         *time.Time     `json:"last_used_at"`
-	CreatedBy          string         `gorm:"size:64;not null;default:'admin'" json:"created_by"`
-	CreatedByID        *int64         `gorm:"index" json:"created_by_id"`
-	TeamID             *int64         `gorm:"index" json:"team_id"`
-	OrgID              *int64         `gorm:"index" json:"org_id"`
-	DeletedAt          gorm.DeletedAt `json:"-" gorm:"index"`
-	Email              *string        `gorm:"size:255" json:"email,omitempty"`
+	// ConcurrencyLimit caps this key's in-flight requests per process; 0 falls
+	// back to the deployment's key-level limit.
+	ConcurrencyLimit int        `gorm:"not null;default:0" json:"concurrency_limit"`
+	ExpiresAt        *time.Time `json:"expires_at"`
+	CreatedAt        time.Time  `gorm:"not null" json:"created_at"`
+	UpdatedAt        time.Time  `gorm:"not null" json:"updated_at"`
+	LastUsedAt       *time.Time `json:"last_used_at"`
+	CreatedBy        string     `gorm:"size:64;not null;default:'admin'" json:"created_by"`
+	CreatedByID      *int64     `gorm:"index" json:"created_by_id"`
+	TeamID           *int64     `gorm:"index" json:"team_id"`
+	OrgID            *int64     `gorm:"index" json:"org_id"`
+	// ProjectID / ApplicationID file the key under a project and, within it,
+	// an application; usage rows record both. An application always belongs
+	// to the key's project (KeyService keeps the two in step on write).
+	ProjectID     *int64         `gorm:"index" json:"project_id"`
+	ApplicationID *int64         `json:"application_id"`
+	DeletedAt     gorm.DeletedAt `json:"-" gorm:"index"`
+	Email         *string        `gorm:"size:255" json:"email,omitempty"`
 }
 
 func (APIKey) TableName() string { return "api_keys" }

@@ -171,6 +171,18 @@ var enterpriseExtraActions = map[string]bool{
 	"role:create":                 true,
 	"role:update":                 true,
 	"role:delete":                 true,
+	"project:list":                true,
+	"project:create":              true,
+	"project:update":              true,
+	"project:delete":              true,
+	"application:list":            true,
+	"application:create":          true,
+	"application:update":          true,
+	"application:delete":          true,
+	"cost_center:list":            true,
+	"cost_center:create":          true,
+	"cost_center:update":          true,
+	"cost_center:delete":          true,
 }
 
 // TierActionSet maps each tier name to its fully enumerated set of allowed actions.

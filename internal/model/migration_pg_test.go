@@ -36,12 +36,13 @@ func insertUsageLog(t *testing.T, db *gorm.DB, requestID, extraColumns, extraVal
 // Cache-fidelity acceptance: the 000111 migration must apply cleanly on the
 // real pre-migration table and round-trip down.
 func TestUsageCacheCreationMigration(t *testing.T) {
-	// 105 是 111 之前的最后一个版本（106–110 留给商业 overlay）。
+	// 105 是社区链上 111 之前的最后一个版本；合并树在 106–110 另有商业 overlay 的
+	// 迁移，所以按目标版本号迁移，不按步数。
 	pg, m := pgAtVersion(t, 105)
 	db := pg.DB
 
 	insertUsageLog(t, db, "r1", "", "")
-	require.NoError(t, m.Steps(1), "000111 up must apply on the pre-migration shape")
+	require.NoError(t, m.Migrate(111), "000111 up must apply on the pre-migration shape")
 
 	var zero int64
 	require.NoError(t, db.Raw(`SELECT cache_creation_tokens FROM usage_logs WHERE request_id='r1'`).Scan(&zero).Error)
@@ -124,4 +125,199 @@ func TestDataLensPromptCacheInputMigration(t *testing.T) {
 	for _, table := range tables {
 		require.False(t, db.Migrator().HasColumn(table, "prompt_cache_input_tokens"))
 	}
+}
+
+// Governance master data: the 000128 migration must apply cleanly on the real
+// pre-migration shape, leave legacy usage rows unattributed, free a name on
+// soft delete, grant the new actions to the system roles and round-trip down.
+func TestGovernanceAttributionMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 127)
+	db := pg.DB
+
+	insertUsageLog(t, db, "legacy", "", "")
+	require.NoError(t, m.Steps(1), "000128 up must apply on the pre-migration shape")
+
+	// A row written before the migration stays unattributed: NULL, not 0.
+	var legacy struct {
+		UserID, ProjectID, ApplicationID, CostCenterID *int64
+	}
+	require.NoError(t, db.Raw(`SELECT user_id, project_id, application_id, cost_center_id FROM usage_logs WHERE request_id='legacy'`).Scan(&legacy).Error)
+	require.Nil(t, legacy.UserID)
+	require.Nil(t, legacy.ProjectID)
+	require.Nil(t, legacy.ApplicationID)
+	require.Nil(t, legacy.CostCenterID)
+
+	// Unique per organization among undeleted rows only.
+	insert := `INSERT INTO cost_centers (org_id, name, created_by_id) VALUES (?, ?, 1)`
+	require.NoError(t, db.Exec(insert, 1, "财务").Error)
+	require.Error(t, db.Exec(insert, 1, "财务").Error, "the same name twice in one organization")
+	require.NoError(t, db.Exec(insert, 2, "财务").Error, "the same name in another organization")
+	require.NoError(t, db.Exec(`UPDATE cost_centers SET deleted_at = now() WHERE org_id = 1`).Error)
+	require.NoError(t, db.Exec(insert, 1, "财务").Error, "a deleted name frees up")
+
+	// The admin role is synced at boot; the others only get the actions here.
+	rows := []struct {
+		Role  string
+		Count int64
+	}{}
+	require.NoError(t, db.Raw(`SELECT r.name AS role, COUNT(*) AS count
+		FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE rp.action IN ('cost_center:list', 'cost_center:create', 'cost_center:update', 'cost_center:delete',
+			'project:list', 'project:create', 'project:update', 'project:delete',
+			'application:list', 'application:create', 'application:update', 'application:delete')
+		GROUP BY r.name`).Scan(&rows).Error)
+	got := map[string]int64{}
+	for _, row := range rows {
+		got[row.Role] = row.Count
+	}
+	require.Equal(t, map[string]int64{"admin": 12, "org_admin": 12, "member": 2}, got)
+
+	require.NoError(t, m.Steps(-1), "000128 down must apply cleanly")
+	for _, column := range []string{"user_id", "project_id", "application_id", "cost_center_id"} {
+		require.False(t, db.Migrator().HasColumn("usage_logs", column))
+	}
+	require.False(t, db.Migrator().HasColumn("api_keys", "project_id"))
+	require.False(t, db.Migrator().HasColumn("teams", "cost_center_id"))
+	for _, table := range []string{"cost_centers", "projects", "applications"} {
+		require.False(t, db.Migrator().HasTable(table))
+	}
+	var leftover int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions WHERE action LIKE 'cost_center:%' OR action LIKE 'project:%' OR action LIKE 'application:%'`).Scan(&leftover).Error)
+	require.Zero(t, leftover)
+}
+
+// 项目级预算与周期 Token 配额、单 Key 并发（000129）：在真实的 128 形态上迁移，修正告警的目标约束
+// （此前 org_id 与 team_id 同时非空会被拒，而写接口总是这样写），并回滚干净。不可 t.Parallel。
+func TestProjectBudgetQuotaMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 128)
+	db := pg.DB
+
+	// A team for the alert to point at (the foreign key needs a real user).
+	require.NoError(t, db.Exec(`INSERT INTO users (id, username, password_hash, display_name, role_id, org_id) VALUES (99, 'mig', 'x', 'mig', 1, 1)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO teams (id, name, display_name, org_id, created_by_id) VALUES (9101, 't9101', 't9101', 1, 99)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO projects (org_id, name, created_by_id) VALUES (1, 'p1', 99)`).Error)
+
+	// 迁移前：带 org_id 的团队告警被旧约束拒掉——这正是写接口一直失败的原因。
+	withOrg := `INSERT INTO budget_alerts (org_id, team_id, threshold_pct, webhook_url) VALUES (1, 9101, 50, 'http://example.com/hook')`
+	require.Error(t, db.Exec(withOrg).Error, "the old constraint refuses org_id together with a team")
+
+	require.NoError(t, m.Steps(1), "000129 up must apply on the pre-migration shape")
+
+	// 迁移后：org_id 只是归属，目标恰好一个。
+	require.NoError(t, db.Exec(withOrg).Error, "an alert may carry its organization")
+	require.NoError(t, db.Exec(`INSERT INTO budget_alerts (project_id, threshold_pct, webhook_url) SELECT id, 80, 'http://example.com/hook' FROM projects WHERE name = 'p1'`).Error)
+	require.Error(t, db.Exec(`INSERT INTO budget_alerts (team_id, project_id, threshold_pct, webhook_url) SELECT 9101, id, 80, 'http://example.com/hook' FROM projects WHERE name = 'p1'`).Error,
+		"two targets are still refused")
+
+	// The quota columns default to "no cap"; a key's concurrency limit to the deployment's.
+	var quota struct {
+		TokenQuotaLimit  int64
+		TokenQuotaPeriod string
+	}
+	require.NoError(t, db.Raw(`SELECT token_quota_limit, token_quota_period FROM projects WHERE name = 'p1'`).Scan(&quota).Error)
+	require.Equal(t, int64(0), quota.TokenQuotaLimit)
+	require.Equal(t, "monthly", quota.TokenQuotaPeriod)
+	require.True(t, db.Migrator().HasColumn("api_keys", "concurrency_limit"))
+
+	require.NoError(t, m.Steps(-1), "000129 down must apply cleanly")
+	require.False(t, db.Migrator().HasColumn("budget_alerts", "project_id"))
+	require.False(t, db.Migrator().HasColumn("projects", "token_quota_limit"))
+	require.False(t, db.Migrator().HasColumn("api_keys", "concurrency_limit"))
+	var alerts int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM budget_alerts`).Scan(&alerts).Error)
+	require.Equal(t, int64(1), alerts, "the down migration removes the project alert and keeps the team alert")
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM budget_alerts WHERE org_id IS NOT NULL`).Scan(&alerts).Error)
+	require.Zero(t, alerts, "org_id is cleared so the rows pass the old constraint")
+}
+
+// DataLens attribution levels (000130): both pre-aggregation tables get the
+// three owner columns and a unique index that rows of the new levels fit
+// under; rows written before the migration read NULL there. The down migration
+// drops the new levels' rows first — the old index cannot be rebuilt over
+// them. Not parallel: dialecttest.PG / t.Chdir.
+func TestDataLensAttributionLevelsMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 129)
+	db := pg.DB
+
+	tables := map[string]struct{ bucket, upsert string }{
+		"datalens_hourly_metrics": {"hour_bucket", "idx_dhm_upsert"},
+		"datalens_daily_metrics":  {"day_bucket", "idx_ddm_upsert"},
+	}
+	// Fixed buckets: the uniqueness checks below insert the same key twice.
+	legacyRow := func(table, bucket string) string {
+		return `INSERT INTO ` + table + ` (org_id, agg_level, team_id, ` + bucket + `) VALUES (0, 'by_team', 1, '2026-01-01')`
+	}
+	for table, cols := range tables {
+		require.NoError(t, db.Exec(legacyRow(table, cols.bucket)).Error)
+	}
+	require.NoError(t, m.Steps(1), "000130 up must apply on the pre-migration shape")
+
+	for table, cols := range tables {
+		// Rows written before the migration stay unattributed: NULL, not 0.
+		var legacy struct{ UserID, ProjectID, CostCenterID *int64 }
+		require.NoError(t, db.Raw(`SELECT user_id, project_id, cost_center_id FROM `+table+` WHERE team_id = 1`).Scan(&legacy).Error)
+		require.Nil(t, legacy.UserID)
+		require.Nil(t, legacy.ProjectID)
+		require.Nil(t, legacy.CostCenterID)
+
+		// The rebuilt index tells rows of a new level apart by their owner alone...
+		newLevel := `INSERT INTO ` + table + ` (org_id, agg_level, user_id, ` + cols.bucket + `) VALUES (0, 'by_user', ?, '2026-01-01')`
+		require.NoError(t, db.Exec(newLevel, 7).Error)
+		require.NoError(t, db.Exec(newLevel, 8).Error, "two users in one bucket")
+		// ...and still refuses the same row twice, at the old levels as at the new.
+		require.Error(t, db.Exec(newLevel, 7).Error, "the same owner twice in one bucket")
+		require.Error(t, db.Exec(legacyRow(table, cols.bucket)).Error, "the old levels keep their uniqueness")
+
+		// PostgreSQL normalizes the -1 literal in indexdef, so only the column is matched.
+		var def string
+		require.NoError(t, db.Raw(`SELECT indexdef::text FROM pg_indexes WHERE indexname = ?`, cols.upsert).Scan(&def).Error)
+		for _, col := range []string{"COALESCE(user_id,", "COALESCE(project_id,", "COALESCE(cost_center_id,"} {
+			require.Contains(t, def, col)
+		}
+	}
+
+	require.NoError(t, m.Steps(-1), "000130 down must apply cleanly")
+	for table, cols := range tables {
+		for _, column := range []string{"user_id", "project_id", "cost_center_id"} {
+			require.False(t, db.Migrator().HasColumn(table, column))
+		}
+		var leftover int64
+		require.NoError(t, db.Raw(`SELECT COUNT(*) FROM `+table+` WHERE agg_level IN ('by_user', 'by_project', 'by_cost_center')`).Scan(&leftover).Error)
+		require.Zero(t, leftover, "the rows of the removed levels go with them")
+		require.Error(t, db.Exec(legacyRow(table, cols.bucket)).Error, "the old unique index is back")
+	}
+}
+
+// 组织管理员默认能用 DataLens（000131）：在真实的 130 形态上迁移，org_admin 得到六个动作，
+// 没有 manage_aggregation（整实例的一轮聚合不是组织内的操作）；回滚只收回 org_admin 的这六条，
+// 别的角色手里的 DataLens 动作不受影响。不可 t.Parallel。
+func TestOrgAdminDataLensPermissionsMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 130)
+	db := pg.DB
+
+	const orgAdminDataLens = `SELECT COUNT(*) FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE r.name = 'org_admin' AND rp.action LIKE 'datalens:%'`
+	var count int64
+	require.NoError(t, db.Raw(orgAdminDataLens).Scan(&count).Error)
+	require.Zero(t, count, "org_admin starts without DataLens")
+
+	require.NoError(t, m.Steps(1), "000131 up must apply on the pre-migration shape")
+
+	var granted []string
+	require.NoError(t, db.Raw(`SELECT rp.action FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE r.name = 'org_admin' AND rp.action LIKE 'datalens:%' ORDER BY rp.action`).Scan(&granted).Error)
+	require.Equal(t, []string{
+		"datalens:create", "datalens:delete", "datalens:export", "datalens:schedule", "datalens:update", "datalens:view",
+	}, granted)
+
+	// A role that was given DataLens by hand keeps it across the down migration.
+	require.NoError(t, db.Exec(`INSERT INTO roles (name, display_name, is_system, created_at) VALUES ('mig-viewer', 'mig-viewer', false, NOW())`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO role_permissions (role_id, action) SELECT id, 'datalens:view' FROM roles WHERE name = 'mig-viewer'`).Error)
+
+	require.NoError(t, m.Steps(-1), "000131 down must apply cleanly")
+	require.NoError(t, db.Raw(orgAdminDataLens).Scan(&count).Error)
+	require.Zero(t, count)
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE r.name = 'mig-viewer' AND rp.action = 'datalens:view'`).Scan(&count).Error)
+	require.Equal(t, int64(1), count, "the actions existed before 000131: only org_admin's grants go")
 }

@@ -30,14 +30,21 @@ var (
 // direction: operational config lives in the DB, yaml is the bootstrap
 // default).
 func LoadStatsTimezone(db *gorm.DB) string {
-	var row model.SystemSetting
-	if err := db.Where("system_settings.key = ?", "stats_timezone").First(&row).Error; err != nil || row.Value == "" {
+	// A fresh install gets here before the migrations have created the table,
+	// and until the setup wizard writes one there is no row. Both are the
+	// "absent" case, not failed queries worth an error line — which is why the
+	// row is read with Find: First reports a missing row as an error.
+	if !db.Migrator().HasTable(&model.SystemSetting{}) {
 		return ""
 	}
-	if _, err := time.LoadLocation(row.Value); err != nil {
+	var rows []model.SystemSetting
+	if err := db.Where("system_settings.key = ?", "stats_timezone").Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 || rows[0].Value == "" {
 		return ""
 	}
-	return row.Value
+	if _, err := time.LoadLocation(rows[0].Value); err != nil {
+		return ""
+	}
+	return rows[0].Value
 }
 
 // SetStatsTimezone pins the statistics timezone (IANA name, e.g.
@@ -61,23 +68,54 @@ func SetStatsTimezone(name string) {
 	repository.SetStatsLocation(loc)
 }
 
-var tzNameSanitizer = regexp.MustCompile(`^[A-Za-z0-9_+\-/]+$`)
+// A zone as spelled inside AT TIME ZONE '…': an IANA name, such as
+// Asia/Shanghai or Etc/GMT+8. Nothing that could close the quote fits.
+var tzNameSanitizer = regexp.MustCompile(`^[A-Za-z0-9_+\-/:]+$`)
 
 // dayBucketExpr returns a SQL expression that truncates a timestamp column to
 // a calendar date in the statistics timezone instead of the DB session
 // default — so early-morning requests land in the user's "today" bucket even
 // when the database session runs in UTC.
 //
-//	postgres: DATE(created_at AT TIME ZONE 'Asia/Shanghai')   (timestamptz → wall clock)
-//	others:   DATE(created_at)                                 (plain date)
+//	postgres, zone known by name:   DATE(created_at AT TIME ZONE 'Asia/Shanghai')  (timestamptz → wall clock)
+//	postgres, zone without a name:  DATE((created_at AT TIME ZONE 'UTC') + INTERVAL '28800 second')
+//	others:                         DATE(created_at)                                (plain date)
 //
-// With no timezone configured the plain DATE(column) is used (server default).
+// With no timezone configured the days follow the process's own zone, the
+// one the date filters are cut in (statsLoc): plain DATE(column) cut them in
+// the database session's zone instead, and a trend could start a day away
+// from the range it was asked for.
 func dayBucketExpr(dialectName, column string) string {
-	if statsTZName == "" || dialectName != "postgres" {
+	return dayBucketExprIn(dialectName, column, time.Local, time.Now())
+}
+
+func dayBucketExprIn(dialectName, column string, local *time.Location, now time.Time) string {
+	if dialectName != "postgres" {
 		return "DATE(" + column + ")"
 	}
-	if !tzNameSanitizer.MatchString(statsTZName) {
-		return "DATE(" + column + ")"
+	if name := statsZoneName(local); name != "" {
+		return fmt.Sprintf("DATE(%s AT TIME ZONE '%s')", column, name)
 	}
-	return fmt.Sprintf("DATE(%s AT TIME ZONE '%s')", column, statsTZName)
+	// An unnamed zone is applied as its offset from UTC, taken at now — on a
+	// zone with daylight saving, dates from the other half of the year are
+	// then an hour off. The offset is spelled as arithmetic, not as
+	// AT TIME ZONE '+08:00': PostgreSQL reads a bare offset POSIX-style,
+	// where the sign is inverted ('+08:00' is UTC-8).
+	_, offset := now.In(local).Zone()
+	return fmt.Sprintf("DATE((%s AT TIME ZONE 'UTC') + INTERVAL '%d second')", column, offset)
+}
+
+// statsZoneName is the name dayBucketExprIn knows the statistics zone by: the
+// configured one, else the process's. Empty when that zone has no name — Go
+// leaves a system zone unnamed when there is no zone name to read, and the
+// database rejects "Local".
+func statsZoneName(local *time.Location) string {
+	name := statsTZName
+	if name == "" {
+		name = local.String()
+	}
+	if name == "" || name == "Local" || !tzNameSanitizer.MatchString(name) {
+		return ""
+	}
+	return name
 }

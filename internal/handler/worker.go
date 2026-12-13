@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/billingintegrity"
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/service"
 	"github.com/crosslink/internal/worker"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -258,6 +260,14 @@ func submitUsageEntryFunc(log usageEntryLogger, entry *service.UsageEntry, prepa
 		defer usageFallbackTasks.Done()
 		fn()
 	}()
+}
+
+// submitAttributedUsage stamps the request's attribution onto the entry and
+// submits it. Every usage row built on a request goes through here, so no
+// protocol path forgets the attribution (usage_entry_sites_test.go pins it).
+func submitAttributedUsage(log usageEntryLogger, c *gin.Context, entry *service.UsageEntry, prepare func()) {
+	middleware.AttributeUsage(c, entry)
+	submitUsageEntryFunc(log, entry, prepare)
 }
 
 // usageFallbackTasks tracks the goroutine fallback above — taken only when no

@@ -148,7 +148,7 @@ func TestBudgetCheck_RefusalMatchesRouteProtocol(t *testing.T) {
 		c.Set("api_key", &model.APIKey{ID: 1, MaxBudget: 5, BudgetPeriod: "monthly"})
 		c.Next()
 	})
-	r.Use(BudgetCheck(exhaustedBudgetStub{}, nil, nil))
+	r.Use(BudgetCheck(exhaustedBudgetStub{}, nil, nil, nil))
 	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
 	r.POST("/v1/chat/completions", ok)
 	r.POST("/v1/messages", ok)

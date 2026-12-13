@@ -102,7 +102,7 @@ func (h *OpenAIHandler) logFailure(c *gin.Context, reqModel string, statusCode i
 	det := errorInfo(result.FinalError)
 	attempts := attemptsJSON(result.Attempts)
 	c.Set("usage_logged", true)
-	submitUsageEntry(h.usageSvc, &service.UsageEntry{
+	submitAttributedUsage(h.usageSvc, c, &service.UsageEntry{
 		GinRequestID:               c.GetString("request_id"),
 		RouteType:                  "openai",
 		ModelRequested:             reqModel,
@@ -129,7 +129,7 @@ func (h *OpenAIHandler) logFailure(c *gin.Context, reqModel string, statusCode i
 		SessionID:                  sessionID,
 		TemplateID:                 templateID,
 		PriceMultiplier:            priceMult,
-	})
+	}, nil)
 }
 
 func extractLastOpenAIUserMessage(messages []domain.OpenAIMessage) string {
@@ -710,7 +710,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		TemplateID:            templateID,
 		PriceMultiplier:       priceMult,
 	}
-	submitUsageEntryFunc(h.usageSvc, entry, func() {
+	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if h.latencySvc != nil {
 			h.latencySvc.RecordLatency(context.Background(), pn, latency)
 		}
@@ -1161,7 +1161,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		TemplateID:            templateID,
 		PriceMultiplier:       priceMult,
 	}
-	submitUsageEntryFunc(h.usageSvc, entry, func() {
+	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if h.latencySvc != nil {
 			h.latencySvc.RecordLatency(context.Background(), pn, latency)
 		}

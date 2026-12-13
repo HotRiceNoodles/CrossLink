@@ -50,6 +50,7 @@ func TestMapStatusToErrorType(t *testing.T) {
 		{"429 rate_limit", 429, nil, "rate_limit"},
 		{"429 budget_exceeded", 429, map[string]bool{"budget_exceeded": true}, "budget_exceeded"},
 		{"429 call_limit_exceeded", 429, map[string]bool{"call_limit_exceeded": true}, "call_limit_exceeded"},
+		{"429 token_quota_exceeded", 429, map[string]bool{"token_quota_exceeded": true}, "token_quota_exceeded"},
 		{"400", 400, nil, "bad_request"},
 		{"401", 401, nil, "auth_failure"},
 		{"403", 403, nil, "forbidden"},

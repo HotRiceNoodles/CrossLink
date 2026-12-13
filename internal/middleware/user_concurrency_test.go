@@ -162,14 +162,14 @@ func TestUserConcurrencyLimit_Refusal(t *testing.T) {
 
 func TestKeyedCounter_ForgetsIdleKeys(t *testing.T) {
 	t.Parallel()
-	k := &keyedCounter{limit: 2, held: map[string]int{}}
-	a1, ok := k.acquire("a")
+	k := &keyedCounter{held: map[string]int{}}
+	a1, ok := k.acquire("a", 2)
 	require.True(t, ok)
-	a2, ok := k.acquire("a")
+	a2, ok := k.acquire("a", 2)
 	require.True(t, ok)
-	_, ok = k.acquire("a")
+	_, ok = k.acquire("a", 2)
 	assert.False(t, ok, "the key is at its limit")
-	b, ok := k.acquire("b")
+	b, ok := k.acquire("b", 2)
 	require.True(t, ok)
 	assert.Equal(t, map[string]int{"a": 2, "b": 1}, k.held)
 

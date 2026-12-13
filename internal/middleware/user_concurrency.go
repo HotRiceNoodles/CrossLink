@@ -17,9 +17,9 @@ const PlaygroundUserStreamLimit = 4
 // requests in flight on the routes it guards; nothing is queued. Share one
 // handler between routes to count them together. The count is per process.
 func UserConcurrencyLimit(limit int) gin.HandlerFunc {
-	inFlight := &keyedCounter{limit: limit, held: map[string]int{}}
+	inFlight := &keyedCounter{held: map[string]int{}}
 	return func(c *gin.Context) {
-		release, ok := inFlight.acquire(fmt.Sprint(c.GetInt64("user_id")))
+		release, ok := inFlight.acquire(fmt.Sprint(c.GetInt64("user_id")), limit)
 		if !ok {
 			c.Header("Retry-After", "1")
 			c.JSON(http.StatusTooManyRequests, gin.H{
@@ -35,18 +35,19 @@ func UserConcurrencyLimit(limit int) gin.HandlerFunc {
 
 // keyedCounter counts in-flight requests per key and forgets a key once
 // nothing holds it, so a limiter over caller-chosen keys (user, API key,
-// organization) does not grow with the number of keys ever seen.
+// organization) does not grow with the number of keys ever seen. The limit
+// is the caller's: acquire takes it per call.
 type keyedCounter struct {
-	mu    sync.Mutex
-	limit int
-	held  map[string]int
+	mu   sync.Mutex
+	held map[string]int
 }
 
-// acquire takes a slot for key. The returned release function is idempotent.
-func (k *keyedCounter) acquire(key string) (release func(), ok bool) {
+// acquire takes a slot for key against limit. The returned release function
+// is idempotent.
+func (k *keyedCounter) acquire(key string, limit int) (release func(), ok bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.held[key] >= k.limit {
+	if k.held[key] >= limit {
 		return nil, false
 	}
 	k.held[key]++

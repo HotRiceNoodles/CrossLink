@@ -16,6 +16,7 @@ import (
 	"github.com/crosslink/internal/debug/upstream"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
@@ -969,6 +970,6 @@ func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, rawBody []byte, re
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	cost, extra := priceResponsesUsage(c, rawBody, route, usage)
-	h.logUsage("", orgID, teamID, oaiReq, usage.inputTokens, usage.outputTokens, usage.cacheRead, usage.cacheCreation, cost, extra,
+	h.logUsage("", orgID, teamID, middleware.UsageAttribution(c), oaiReq, usage.inputTokens, usage.outputTokens, usage.cacheRead, usage.cacheCreation, cost, extra,
 		route, providerName, latencyMs, fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary)
 }

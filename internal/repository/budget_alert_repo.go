@@ -23,14 +23,20 @@ func (r *BudgetAlertRepo) Create(ctx context.Context, alert *model.BudgetAlert) 
 	return r.db.WithContext(ctx).Create(alert).Error
 }
 
+// ListByTarget returns the alerts watching one budget target. org_id on a
+// team, key or project alert is attribution, not a target, so the
+// organization scope matches rows that carry only an org_id.
 func (r *BudgetAlertRepo) ListByTarget(ctx context.Context, scope string, targetID int64) ([]model.BudgetAlert, error) {
 	var alerts []model.BudgetAlert
 	q := r.db.WithContext(ctx)
-	if scope == "team" {
+	switch scope {
+	case "project":
+		q = q.Where("project_id = ?", targetID)
+	case "team":
 		q = q.Where("team_id = ?", targetID)
-	} else if scope == "org" {
-		q = q.Where("org_id = ?", targetID)
-	} else {
+	case "org":
+		q = q.Where("org_id = ? AND team_id IS NULL AND key_id IS NULL AND project_id IS NULL", targetID)
+	default:
 		q = q.Where("key_id = ?", targetID)
 	}
 	err := q.Find(&alerts).Error

@@ -37,8 +37,22 @@ func (r *TeamRepo) Update(ctx context.Context, t *model.Team) error {
 	return r.db.WithContext(ctx).Save(t).Error
 }
 
-func (r *TeamRepo) Delete(ctx context.Context, id int64) error {
-	return r.db.WithContext(ctx).Delete(&model.Team{}, id).Error
+// DeleteDetachingProjects clears the team on every undeleted project that
+// belongs to it and deletes the team, in one transaction (the mirror of
+// CostCenterRepo.DeleteDetachingTeams): a project left pointing at a deleted
+// team could not be edited any more, because the update handler resolves the
+// team it names. It reports how many projects were detached.
+func (r *TeamRepo) DeleteDetachingProjects(ctx context.Context, id int64) (int64, error) {
+	var detached int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&model.Project{}).Where("team_id = ?", id).Update("team_id", nil)
+		if res.Error != nil {
+			return res.Error
+		}
+		detached = res.RowsAffected
+		return tx.Delete(&model.Team{}, id).Error
+	})
+	return detached, err
 }
 
 func (r *TeamRepo) baseQuery(orgID int64) *gorm.DB {

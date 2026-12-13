@@ -50,6 +50,21 @@ func applyUsageFiltersSince(query *gorm.DB, c *gin.Context, defaultStart string)
 	if apiKeyID := c.Query("api_key_id"); apiKeyID != "" {
 		query = query.Where("usage_logs.api_key_id = ?", apiKeyID)
 	}
+	if projectID := c.Query("project_id"); projectID != "" {
+		query = query.Where("usage_logs.project_id = ?", projectID)
+	}
+	if applicationID := c.Query("application_id"); applicationID != "" {
+		query = query.Where("usage_logs.application_id = ?", applicationID)
+	}
+	if costCenterID := c.Query("cost_center_id"); costCenterID != "" {
+		query = query.Where("usage_logs.cost_center_id = ?", costCenterID)
+	}
+	// Rows written before the column existed carry no user. They are the work
+	// of whoever holds their key now, so the filter stands that holder in
+	// rather than leaving history out of every by-person search.
+	if userID := c.Query("user_id"); userID != "" {
+		query = query.Where("(usage_logs.user_id = ? OR (usage_logs.user_id IS NULL AND usage_logs.api_key_id IN (SELECT id FROM api_keys WHERE created_by_id = ?)))", userID, userID)
+	}
 	if reqID := strings.TrimSpace(c.Query("request_id")); reqID != "" {
 		query = query.Where("usage_logs.request_id = ?", reqID)
 	}
@@ -124,18 +139,24 @@ func excludeSyntheticTraffic(query *gorm.DB, column string) *gorm.DB {
 	return query.Where("("+column+" NOT LIKE 'playground%' AND "+column+" NOT IN ?)", syntheticRouteTypes)
 }
 
-// applyTeamScope restricts query to the caller's team for non-admin users.
-// Non-admin users without a team see nothing.
+// applyTeamScope restricts the query to the caller's rows: everyone's for the
+// platform admin, the organization's for an org admin, the team's for a team
+// member, none for a member outside every team. The organization is part of
+// it — a query scoped by this alone (the fallback and retry statistics) must
+// not hand an org admin the whole instance; applyOrgScope repeats the same
+// condition where it is chained after it.
 func applyTeamScope(query *gorm.DB, c *gin.Context) *gorm.DB {
-	if !IsAdmin(c) {
-		teamID := GetTeamID(c)
-		if teamID <= 0 {
-			query = query.Where("1 = 0")
-		} else {
-			query = query.Where("team_id = ?", teamID)
+	switch {
+	case IsAdmin(c):
+		return query
+	case IsOrgAdmin(c):
+		if orgID := GetOrgID(c); orgID > 0 {
+			return query.Where("org_id = ?", orgID)
 		}
+	case GetTeamID(c) > 0:
+		return query.Where("team_id = ?", GetTeamID(c))
 	}
-	return query
+	return query.Where("1 = 0")
 }
 
 // applyOrgScope restricts query to the caller's org when org context is set.
@@ -158,6 +179,7 @@ var usageListColumns = []string{
 	"cost", "billable_cost", "currency", "cache_discount",
 	"latency_ms", "first_token_ms", "status_code", "error_type",
 	"team_id", "org_id", "session_id", "template_id",
+	"user_id", "project_id", "application_id", "cost_center_id",
 	"fallback_count", "retry_count", "guardrail_triggered", "guardrail_rule",
 	"plan_overflow", "affinity_hit",
 	"cache_hit", "agent_type", "security_events",
@@ -194,8 +216,10 @@ func (h *UsageHandler) Get(c *gin.Context) {
 }
 
 // usageListRow is a usage row with display names resolved for referenced IDs
-// (plan-pool account, API key, team, provider). Embedding keeps every UsageLog
-// column at the top level, where existing consumers read it.
+// (plan-pool account, API key, team, provider, and the four attribution
+// owners). Embedding keeps every UsageLog column at the top level, where
+// existing consumers read it. An owner deleted since the row was written keeps
+// its name and is flagged, so the list never degrades to a bare id.
 type usageListRow struct {
 	model.UsageLog
 	ProviderAccountName string `json:"provider_account_name,omitempty"`
@@ -203,18 +227,47 @@ type usageListRow struct {
 	APIKeyPrefix        string `json:"api_key_prefix,omitempty"`
 	TeamName            string `json:"team_name,omitempty"`
 	ProviderName        string `json:"provider_name,omitempty"`
+	UserName            string `json:"user_name,omitempty"`
+	UserDeleted         bool   `json:"user_deleted,omitempty"`
+	ProjectName         string `json:"project_name,omitempty"`
+	ProjectDeleted      bool   `json:"project_deleted,omitempty"`
+	ApplicationName     string `json:"application_name,omitempty"`
+	ApplicationDeleted  bool   `json:"application_deleted,omitempty"`
+	CostCenterName      string `json:"cost_center_name,omitempty"`
+	CostCenterDeleted   bool   `json:"cost_center_deleted,omitempty"`
 }
 
 type usageKeyDisplay struct {
 	Name   string
 	Prefix string
+	// Holder of the key now, the stand-in for rows written before user_id.
+	CreatedByID *int64
+}
+
+// usageEntityName is a display name plus whether its row has since been
+// deleted. Usage rows keep pointing at a deleted owner, and the list should
+// name it rather than show a bare id.
+type usageEntityName struct {
+	Name    string
+	Deleted bool
+}
+
+type usageNameMap map[int64]usageEntityName
+
+func (m usageNameMap) name(id int64) (string, bool) {
+	n := m[id]
+	return n.Name, n.Deleted
 }
 
 type usageResolvedNames struct {
-	accounts  map[int64]string
-	keys      map[int64]usageKeyDisplay
-	teams     map[int64]string
-	providers map[int64]string
+	accounts     map[int64]string
+	keys         map[int64]usageKeyDisplay
+	teams        map[int64]string
+	providers    map[int64]string
+	users        usageNameMap
+	projects     usageNameMap
+	applications usageNameMap
+	costCenters  usageNameMap
 }
 
 func (n *usageResolvedNames) decorate(log model.UsageLog) usageListRow {
@@ -227,6 +280,25 @@ func (n *usageResolvedNames) decorate(log model.UsageLog) usageListRow {
 			row.APIKeyName = kd.Name
 			row.APIKeyPrefix = kd.Prefix
 		}
+	}
+	switch {
+	case log.UserID != nil:
+		row.UserName, row.UserDeleted = n.users.name(*log.UserID)
+	case log.APIKeyID != nil:
+		// A row written before user_id existed is shown under the key's
+		// current holder, the same stand-in the user_id filter applies.
+		if kd, ok := n.keys[*log.APIKeyID]; ok && kd.CreatedByID != nil {
+			row.UserName, row.UserDeleted = n.users.name(*kd.CreatedByID)
+		}
+	}
+	if log.ProjectID != nil {
+		row.ProjectName, row.ProjectDeleted = n.projects.name(*log.ProjectID)
+	}
+	if log.ApplicationID != nil {
+		row.ApplicationName, row.ApplicationDeleted = n.applications.name(*log.ApplicationID)
+	}
+	if log.CostCenterID != nil {
+		row.CostCenterName, row.CostCenterDeleted = n.costCenters.name(*log.CostCenterID)
 	}
 	if log.TeamID != nil {
 		row.TeamName = n.teams[*log.TeamID]
@@ -245,8 +317,8 @@ func usageAccountIDOf(log *model.UsageLog) int64 {
 }
 
 // resolveUsageNames batch-resolves display names for accounts, API keys, teams,
-// and providers referenced by logs. Best-effort: missing tables (e.g. partial
-// unit-test schemas) never fail the usage query.
+// providers, and the attribution owners referenced by logs. Best-effort:
+// missing tables (e.g. partial unit-test schemas) never fail the usage query.
 func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) *usageResolvedNames {
 	res := &usageResolvedNames{}
 	if len(logs) == 0 {
@@ -258,11 +330,19 @@ func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) 
 	keyIDs := make([]int64, 0, len(logs))
 	teamIDs := make([]int64, 0, len(logs))
 	providerIDs := make([]int64, 0, len(logs))
+	projectIDs := make([]int64, 0, len(logs))
+	applicationIDs := make([]int64, 0, len(logs))
+	costCenterIDs := make([]int64, 0, len(logs))
 	seenAccount := map[int64]bool{}
 	seenKey := map[int64]bool{}
 	seenTeam := map[int64]bool{}
 	seenProvider := map[int64]bool{}
+	seenUser := map[int64]bool{}
+	seenProject := map[int64]bool{}
+	seenApplication := map[int64]bool{}
+	seenCostCenter := map[int64]bool{}
 
+	var userIDs []int64
 	for i := range logs {
 		if id := usageAccountIDOf(&logs[i]); id > 0 && !seenAccount[id] {
 			seenAccount[id] = true
@@ -279,6 +359,22 @@ func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) 
 		if logs[i].ProviderID != nil && *logs[i].ProviderID > 0 && !seenProvider[*logs[i].ProviderID] {
 			seenProvider[*logs[i].ProviderID] = true
 			providerIDs = append(providerIDs, *logs[i].ProviderID)
+		}
+		if logs[i].UserID != nil && *logs[i].UserID > 0 && !seenUser[*logs[i].UserID] {
+			seenUser[*logs[i].UserID] = true
+			userIDs = append(userIDs, *logs[i].UserID)
+		}
+		if logs[i].ProjectID != nil && *logs[i].ProjectID > 0 && !seenProject[*logs[i].ProjectID] {
+			seenProject[*logs[i].ProjectID] = true
+			projectIDs = append(projectIDs, *logs[i].ProjectID)
+		}
+		if logs[i].ApplicationID != nil && *logs[i].ApplicationID > 0 && !seenApplication[*logs[i].ApplicationID] {
+			seenApplication[*logs[i].ApplicationID] = true
+			applicationIDs = append(applicationIDs, *logs[i].ApplicationID)
+		}
+		if logs[i].CostCenterID != nil && *logs[i].CostCenterID > 0 && !seenCostCenter[*logs[i].CostCenterID] {
+			seenCostCenter[*logs[i].CostCenterID] = true
+			costCenterIDs = append(costCenterIDs, *logs[i].CostCenterID)
 		}
 	}
 
@@ -297,15 +393,27 @@ func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) 
 	}
 	if len(keyIDs) > 0 {
 		var rows []struct {
-			ID        int64
-			Name      string
-			KeyPrefix string
+			ID          int64
+			Name        string
+			KeyPrefix   string
+			CreatedByID *int64
 		}
 		if err := h.db.WithContext(ctx).Table("api_keys").
-			Select("id, name, key_prefix").Where("id IN ?", keyIDs).Find(&rows).Error; err == nil {
+			Select("id, name, key_prefix, created_by_id").Where("id IN ?", keyIDs).Find(&rows).Error; err == nil {
 			res.keys = make(map[int64]usageKeyDisplay, len(rows))
 			for _, r := range rows {
-				res.keys[r.ID] = usageKeyDisplay{Name: r.Name, Prefix: r.KeyPrefix}
+				res.keys[r.ID] = usageKeyDisplay{Name: r.Name, Prefix: r.KeyPrefix, CreatedByID: r.CreatedByID}
+			}
+		}
+		// Rows without a user of their own take the key's current holder, so
+		// that holder's name is needed too.
+		for i := range logs {
+			if logs[i].UserID != nil || logs[i].APIKeyID == nil {
+				continue
+			}
+			if kd, ok := res.keys[*logs[i].APIKeyID]; ok && kd.CreatedByID != nil && !seenUser[*kd.CreatedByID] {
+				seenUser[*kd.CreatedByID] = true
+				userIDs = append(userIDs, *kd.CreatedByID)
 			}
 		}
 	}
@@ -345,7 +453,44 @@ func (h *UsageHandler) resolveUsageNames(c *gin.Context, logs []model.UsageLog) 
 			}
 		}
 	}
+	res.users = usageEntityNames(h.db.WithContext(ctx), "users", "COALESCE(NULLIF(display_name, ''), username)", userIDs)
+	res.projects = usageEntityNames(h.db.WithContext(ctx), "projects", "name", projectIDs)
+	res.applications = usageEntityNames(h.db.WithContext(ctx), "applications", "name", applicationIDs)
+	res.costCenters = usageEntityNames(h.db.WithContext(ctx), "cost_centers", "name", costCenterIDs)
 	return res
+}
+
+// usageEntityNames resolves the ids of one attribution owner's table to
+// display names, deleted rows included. nameExpr is a column expression chosen
+// by the caller, never request input. Best effort for the list: a failed
+// lookup leaves the names off the rows.
+func usageEntityNames(db *gorm.DB, table, nameExpr string, ids []int64) usageNameMap {
+	names, _ := lookupUsageEntityNames(db, table, nameExpr, ids)
+	return names
+}
+
+// lookupUsageEntityNames is usageEntityNames with its error, for a caller that
+// must not hand out rows whose owners silently failed to resolve.
+// Deletion is read as a plain boolean: a gorm.DeletedAt destination would make
+// the lookup soft-delete aware and hide exactly the rows this exists to name.
+func lookupUsageEntityNames(db *gorm.DB, table, nameExpr string, ids []int64) (usageNameMap, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var rows []struct {
+		ID      int64
+		Name    string
+		Deleted bool
+	}
+	if err := db.Table(table).
+		Select("id, "+nameExpr+" AS name, deleted_at IS NOT NULL AS deleted").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	names := make(usageNameMap, len(rows))
+	for _, r := range rows {
+		names[r.ID] = usageEntityName{Name: r.Name, Deleted: r.Deleted}
+	}
+	return names, nil
 }
 
 // defaultUsageWindowStart returns the fallback 30-day calendar start date in
@@ -360,8 +505,8 @@ func defaultUsageWindowStart(c *gin.Context) string {
 }
 
 // maskUpstreamCost hides platform upstream procurement cost and upstream-basis
-// cache discount from non-admin (team-scoped) callers by presenting the
-// customer-billable basis consistently.
+// cache discount from every caller but the platform admin — team members and
+// org admins alike — by presenting the customer-billable basis consistently.
 func maskUpstreamCost(log *model.UsageLog) {
 	if log == nil {
 		return
@@ -972,6 +1117,157 @@ func (h *UsageHandler) TeamStats(c *gin.Context) {
 	})
 }
 
+// attributionDim describes one grouping of the attribution summary: the
+// usage_logs column, the table that owns its ids, and the expression naming a
+// row of that table. nameExpr is chosen here, never request input.
+type attributionDim struct {
+	col      string
+	table    string
+	nameExpr string
+}
+
+var attributionDims = map[string]attributionDim{
+	"project":     {col: "project_id", table: "projects", nameExpr: "name"},
+	"application": {col: "application_id", table: "applications", nameExpr: "name"},
+	"cost_center": {col: "cost_center_id", table: "cost_centers", nameExpr: "name"},
+	"user":        {col: "user_id", table: "users", nameExpr: "COALESCE(NULLIF(display_name, ''), username)"},
+}
+
+// AttributionStat is one row of the attribution summary. ID 0 is the unassigned
+// bucket (requests that carry no value for the dimension); its Name is empty.
+type AttributionStat struct {
+	ID                  int64   `json:"id"`
+	Name                string  `json:"name"`
+	Deleted             bool    `json:"deleted"`
+	TotalRequests       int64   `json:"total_requests"`
+	TotalTokens         int64   `json:"total_tokens"`
+	TotalCost           float64 `json:"total_cost"`
+	TotalBillableCost   float64 `json:"total_billable_cost"`
+	InputTokens         int64   `json:"input_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	CacheRequests       int64   `json:"cache_requests"`
+	CacheDiscount       float64 `json:"cache_discount"`
+}
+
+// Attribution summarizes requests, tokens and cost by one attribution owner —
+// project, application, cost center or person — over the list filters, in the
+// shape of TeamStats. Drilling down to models needs no second endpoint: the
+// same filters narrow /usage/models.
+func (h *UsageHandler) Attribution(c *gin.Context) {
+	dim, ok := attributionDims[c.Query("by")]
+	if !ok {
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "by must be one of project, application, cost_center, user")
+		return
+	}
+	days := 7 // same default window as the other usage endpoints
+	if d, err := strconv.Atoi(c.Query("days")); err == nil && d > 0 {
+		days = d
+	}
+	limit := 10
+	if l, err := strconv.Atoi(c.Query("limit")); err == nil && l > 0 {
+		if l > 100 {
+			l = 100
+		}
+		limit = l
+	}
+	page := 1
+	if p, err := strconv.Atoi(c.Query("page")); err == nil && p > 0 {
+		page = p
+	}
+	offset := (page - 1) * limit
+
+	// Single-currency design: no detection, no row filtering.
+	primaryCurrency := settings.PlatformCurrency()
+
+	// Rows written before user_id existed are filed under the holder of their
+	// key, as the user_id filter files them — so a person's row counts exactly
+	// what a search for that person returns.
+	groupExpr := "COALESCE(u." + dim.col + ", 0)"
+	byUser := dim.col == "user_id"
+	if byUser {
+		groupExpr = "COALESCE(u.user_id, k.created_by_id, 0)"
+	}
+	since := time.Now().AddDate(0, 0, -days)
+	// Filters run on usage_logs ALONE, as a subquery: applyTeamScope /
+	// applyOrgScope emit UNQUALIFIED column names, which the api_keys join
+	// would otherwise make ambiguous.
+	buildWindowed := func() *gorm.DB {
+		w := applyOrgScope(applyTeamScope(applyUsageFilters(h.db.WithContext(c.Request.Context()).
+			Model(&model.UsageLog{}), c), c), c).
+			Select("user_id", "project_id", "application_id", "cost_center_id", "api_key_id",
+				"input_tokens", "output_tokens", "cost", "billable_cost", "cache_read_tokens", "cache_creation_tokens", "cache_discount", "cache_hit")
+		if days > 0 {
+			w = w.Where("created_at >= ?", since)
+		}
+		return w
+	}
+	overWindow := func() *gorm.DB {
+		q := h.db.WithContext(c.Request.Context()).Table("(?) AS u", buildWindowed())
+		if byUser {
+			return q.Joins("LEFT JOIN api_keys k ON k.id = u.api_key_id")
+		}
+		return q
+	}
+
+	var total int64
+	if err := overWindow().
+		Select("COUNT(DISTINCT " + groupExpr + ")").
+		Scan(&total).Error; err != nil {
+		internalErr(c, err, "attribution count failed")
+		return
+	}
+
+	var results []AttributionStat
+	if err := overWindow().
+		Select(groupExpr + " AS id, COUNT(*) AS total_requests, " +
+			"COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens, COALESCE(SUM(u.cost), 0) AS total_cost, " +
+			"COALESCE(SUM(" + usageBillableAliasSQL + "), 0) AS total_billable_cost, " +
+			"COALESCE(SUM(u.input_tokens), 0) AS input_tokens, COALESCE(SUM(u.cache_read_tokens), 0) AS cache_read_tokens, " +
+			"COALESCE(SUM(u.cache_creation_tokens), 0) AS cache_creation_tokens, COUNT(CASE WHEN u.cache_read_tokens > 0 THEN 1 END) AS cache_requests, COALESCE(SUM(CASE WHEN u.cache_hit = FALSE THEN u.cache_discount END), 0) AS cache_discount").
+		Group(groupExpr).
+		Order("total_billable_cost DESC, " + groupExpr + " ASC").
+		Offset(offset).
+		Limit(limit).
+		Scan(&results).Error; err != nil {
+		internalErr(c, err, "attribution failed")
+		return
+	}
+
+	ids := make([]int64, 0, len(results))
+	for _, r := range results {
+		if r.ID > 0 {
+			ids = append(ids, r.ID)
+		}
+	}
+	names := usageEntityNames(h.db.WithContext(c.Request.Context()), dim.table, dim.nameExpr, ids)
+	for i := range results {
+		if n, ok := names[results[i].ID]; ok {
+			results[i].Name = n.Name
+			results[i].Deleted = n.Deleted
+		}
+	}
+
+	if !IsAdmin(c) {
+		for i := range results {
+			results[i].TotalCost = results[i].TotalBillableCost
+			results[i].CacheDiscount = 0
+		}
+	}
+	if results == nil {
+		results = []AttributionStat{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"data":     results,
+		"currency": primaryCurrency,
+		"pagination": gin.H{
+			"total":     total,
+			"page":      page,
+			"page_size": limit,
+		},
+	})
+}
+
 // --- Reconciliation Export ---
 
 // --- Key usage summary (governance) ---
@@ -1142,12 +1438,17 @@ func (h *UsageHandler) queryReconciliation(c *gin.Context) (*reconciliationQuery
 		endLabel = time.Now().Format("2006-01-02")
 	}
 
-	if !IsAdmin(c) {
-		if tid := GetTeamID(c); tid > 0 {
-			q = q.Where("u.team_id = ?", tid)
-		} else {
+	// The rule of applyTeamScope, on this query's aliased columns.
+	switch {
+	case IsAdmin(c):
+	case IsOrgAdmin(c):
+		if GetOrgID(c) <= 0 {
 			q = q.Where("1 = 0")
 		}
+	case GetTeamID(c) > 0:
+		q = q.Where("u.team_id = ?", GetTeamID(c))
+	default:
+		q = q.Where("1 = 0")
 	}
 	if orgID := GetOrgID(c); orgID != 0 {
 		q = q.Where("u.org_id = ?", orgID)

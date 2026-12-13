@@ -23,8 +23,10 @@ func TestBuildToolDailySQL(t *testing.T) {
 	end := time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC)
 	sql, args := svc.buildToolDailySQL(start, end)
 
-	// Each source's WHERE binds its own positional placeholders.
-	require.Equal(t, []any{start, end, start, end}, args)
+	// Each source's WHERE binds its own positional placeholders: the plain
+	// instant bound a day early, then the window's start and end cut to days.
+	dayEarly := start.Add(-24 * time.Hour)
+	require.Equal(t, []any{dayEarly, start, end, dayEarly, start, end}, args)
 
 	for _, want := range []string{
 		"INSERT INTO datalens_tool_daily_metrics",
@@ -44,6 +46,7 @@ func TestBuildToolDailySQL(t *testing.T) {
 	// this SQL as-is.
 	assert.NotContains(t, sql, "ON CONFLICT")
 	assert.NotContains(t, sql, "$1")
-	assert.Equal(t, 2, strings.Count(sql, "created_at >= ? AND"))
-	assert.Equal(t, 2, strings.Count(sql, "created_at < ? AND"))
+	assert.Equal(t, 2, strings.Count(sql, "created_at >= ? AND date_trunc('day', "))
+	assert.Equal(t, 2, strings.Count(sql, ") >= date_trunc('day', CAST(? AS TIMESTAMPTZ)) AND date_trunc('day', "))
+	assert.Equal(t, 2, strings.Count(sql, ") < date_trunc('day', CAST(? AS TIMESTAMPTZ)) AND "))
 }

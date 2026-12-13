@@ -81,7 +81,7 @@ func TestReportBudgetUsage_TokenlessRequestWithReservationsStillSettles(t *testi
 		PeriodKeys: map[string]string{"key": "2026-10"},
 	})
 
-	mw := ReportBudgetUsage(svc, nil, nil, nil)
+	mw := ReportBudgetUsage(svc, nil, nil, nil, nil)
 	mw(c) // runs c.Next (no handler) and the deferred settlement
 
 	if len(svc.settles) == 0 {
@@ -102,7 +102,7 @@ func TestReportBudgetUsage_TokenlessRequestWithReservationsStillSettles(t *testi
 func TestReportBudgetUsage_TokenlessNoReservationsSkips(t *testing.T) {
 	svc := &fakeBudgetSvc{}
 	c, _ := newReportTestCtx(t, true)
-	mw := ReportBudgetUsage(svc, nil, nil, nil)
+	mw := ReportBudgetUsage(svc, nil, nil, nil, nil)
 	mw(c)
 	if len(svc.settles) != 0 {
 		t.Fatalf("unexpected settles: %+v", svc.settles)
@@ -123,7 +123,7 @@ func TestReportBudgetUsage_ReserveFailedScopeSettlesCurrentPeriod(t *testing.T) 
 	c.Set("budget_reservations", &service.BudgetReservations{
 		Reserved: map[string]float64{"key": 0.5},
 	})
-	mw := ReportBudgetUsage(svc, nil, nil, nil)
+	mw := ReportBudgetUsage(svc, nil, nil, nil, nil)
 	mw(c)
 	if len(svc.settles) == 0 {
 		t.Fatal("no settle for a scope with failed reserve")
@@ -146,7 +146,7 @@ func TestReportBudgetUsage_SettlesBillableCostWithMultiplier(t *testing.T) {
 	c.Keys["api_key"] = &model.APIKey{ID: 11, MaxBudget: 100, BudgetPeriod: "monthly", PriceMultiplier: 1.5}
 	c.Set("request_id", "req-billable-1")
 	c.Set("cost", 0.4)
-	mw := ReportBudgetUsage(svc, nil, nil, nil)
+	mw := ReportBudgetUsage(svc, nil, nil, nil, nil)
 	mw(c)
 	if len(svc.settles) != 1 {
 		t.Fatalf("settles = %d, want 1", len(svc.settles))
@@ -162,7 +162,7 @@ func TestReportBudgetUsage_SettlesBillableCostWithMultiplier(t *testing.T) {
 	c2.Set("request_id", "req-billable-2")
 	c2.Set("input_tokens", 1000)
 	c2.Set("input_price", 0.01)
-	ReportBudgetUsage(svc2, nil, nil, nil)(c2)
+	ReportBudgetUsage(svc2, nil, nil, nil, nil)(c2)
 	if len(svc2.settles) != 1 {
 		t.Fatalf("settles = %d, want 1", len(svc2.settles))
 	}
@@ -176,7 +176,7 @@ func TestReportBudgetUsage_SettlesBillableCostWithMultiplier(t *testing.T) {
 	c3.Keys["api_key"] = &model.APIKey{ID: 13, MaxBudget: 100, BudgetPeriod: "monthly", PriceMultiplier: 0}
 	c3.Set("request_id", "req-billable-3")
 	c3.Set("cost", 0.4)
-	ReportBudgetUsage(svc3, nil, nil, nil)(c3)
+	ReportBudgetUsage(svc3, nil, nil, nil, nil)(c3)
 	if len(svc3.settles) != 1 || svc3.settles[0].cost != 0.4 {
 		t.Fatalf("zero multiplier settles = %+v, want single settle at 0.4", svc3.settles)
 	}
@@ -224,7 +224,7 @@ func TestReportBudgetUsage_OrgAlertUsesCumulativeSpent(t *testing.T) {
 		c.Set("request_id", "req-org-alert-1")
 		c.Set("cost", 0.5)
 
-		ReportBudgetUsage(svc, alerts, nil, orgCache)(c)
+		ReportBudgetUsage(svc, alerts, nil, orgCache, nil)(c)
 
 		select {
 		case got := <-alerts.ch:

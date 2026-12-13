@@ -15,6 +15,7 @@ type Repos struct {
 	UsageLogRepo          *UsageLogRepo
 	UserRepo              *UserRepo
 	TeamRepo              *TeamRepo
+	ProjectRepo           *ProjectRepo
 	RoleRepo              *RoleRepo
 	BudgetAlertRepo       *BudgetAlertRepo
 	OrgRepo               *OrgRepo
@@ -36,6 +37,7 @@ func ProvideRepos(db *gorm.DB) *Repos {
 		UsageLogRepo:          NewUsageLogRepo(db),
 		UserRepo:              NewUserRepo(db),
 		TeamRepo:              NewTeamRepo(db),
+		ProjectRepo:           NewProjectRepo(db),
 		RoleRepo:              NewRoleRepo(db),
 		BudgetAlertRepo:       NewBudgetAlertRepo(db),
 		OrgRepo:               NewOrgRepo(db),

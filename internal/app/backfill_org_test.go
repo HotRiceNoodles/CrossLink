@@ -1,9 +1,12 @@
 package app
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/repository"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
@@ -75,6 +78,64 @@ func TestBootBackfill_NeverStampsEventLogNulls(t *testing.T) {
 	db.Where("name = ?", "default").First(&def)
 	if def.ID == 0 || got.OrgID == nil || *got.OrgID != def.ID {
 		t.Fatalf("NULL-org entity should be backfilled to the default org: team.org=%v default=%d", got.OrgID, def.ID)
+	}
+}
+
+// A provider without an organization is a platform-level one: every
+// organization routes to it. The boot backfill used to claim it for the
+// default organization on every start, so one restart took every
+// platform-level provider away from every other organization.
+func TestBootBackfill_LeavesPlatformProvidersShared(t *testing.T) {
+	t.Parallel()
+	db := setupBackfillDB(t)
+	if err := db.AutoMigrate(&model.ProviderModel{}); err != nil {
+		t.Fatalf("migrate provider model: %v", err)
+	}
+	ensureDefaultOrganization(db) // boot 1
+
+	var def model.Organization
+	db.Where("name = ?", "default").First(&def)
+	otherOrg := model.Organization{Name: "other", DisplayName: "Other Organization", Status: 1}
+	if err := db.Create(&otherOrg).Error; err != nil {
+		t.Fatalf("seed organization: %v", err)
+	}
+	defaultOrg := def.ID
+	platform := model.Provider{Name: "platform", DisplayName: "Platform", AdapterType: "mock", APIKey: "mock", Status: 1}
+	owned := model.Provider{Name: "owned", DisplayName: "Owned", AdapterType: "mock", APIKey: "mock", Status: 1, OrgID: &defaultOrg}
+	for _, p := range []*model.Provider{&platform, &owned} {
+		if err := db.Create(p).Error; err != nil {
+			t.Fatalf("seed provider %s: %v", p.Name, err)
+		}
+		if err := db.Create(&model.ProviderModel{ProviderID: p.ID, ModelName: p.Name + "-model", ProviderModel: p.Name + "-model", Status: 1}).Error; err != nil {
+			t.Fatalf("seed model for %s: %v", p.Name, err)
+		}
+	}
+
+	ensureDefaultOrganization(db) // boot 2 (restart)
+
+	describe := func(org *int64) string {
+		if org == nil {
+			return "no organization (platform level)"
+		}
+		return fmt.Sprintf("organization %d", *org)
+	}
+	for name, want := range map[string]*int64{"platform": nil, "owned": &defaultOrg} {
+		var got model.Provider
+		if err := db.Where("name = ?", name).First(&got).Error; err != nil {
+			t.Fatalf("reload %s: %v", name, err)
+		}
+		if describe(got.OrgID) != describe(want) {
+			t.Fatalf("%s: %s after a restart, want %s", name, describe(got.OrgID), describe(want))
+		}
+	}
+	repo := repository.NewProviderModelRepo(db)
+	models, err := repo.FindByModelName(context.Background(), "platform-model", otherOrg.ID)
+	if err != nil || len(models) != 1 {
+		t.Fatalf("another organization resolves a platform-level model after a restart: models = %d, err = %v", len(models), err)
+	}
+	models, err = repo.FindByModelName(context.Background(), "owned-model", otherOrg.ID)
+	if err != nil || len(models) != 0 {
+		t.Fatalf("another organization must not resolve the default organization's model: models = %d, err = %v", len(models), err)
 	}
 }
 

@@ -68,7 +68,9 @@ var demoModels = []string{"mock-sonnet", "mock-gpt4"}
 // rather than refusing — refusing would make the demo unrunnable on any
 // non-fresh gateway, defeating its purpose.
 //
-// Idempotent: keyed on provider name + key prefix, so re-runs are a no-op.
+// Idempotent: keyed on provider name + key prefix, so re-runs are a no-op
+// except that a provider claimed for an organization is released back to the
+// platform: the demo serves every organization.
 func EnsureDemoSeed(db *gorm.DB, demoAPIKey string, cp crypto.CryptoProvider) error {
 	if demoAPIKey == "" {
 		return errors.New("demo api key is empty")
@@ -106,6 +108,14 @@ func EnsureDemoSeed(db *gorm.DB, demoAPIKey string, cp crypto.CryptoProvider) er
 			}
 		} else if err != nil {
 			return fmt.Errorf("demo seed: query provider: %w", err)
+		} else if provider.OrgID != nil {
+			// Starts before the boot backfill stopped touching providers claimed
+			// the demo provider for the default organization, which took the mock
+			// models away from every other organization. The demo is
+			// deployment-wide, so the provider goes back to the platform.
+			if err := tx.Model(&provider).Update("org_id", nil).Error; err != nil {
+				return fmt.Errorf("demo seed: release provider: %w", err)
+			}
 		}
 
 		// Models (idempotent: skip names that already exist under this provider)

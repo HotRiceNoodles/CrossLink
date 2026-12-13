@@ -59,6 +59,10 @@ type VideoSubmitParams struct {
 	// reports the final cost to each so budgets update at completion (within the
 	// poll interval) instead of waiting for the hourly calibration.
 	BudgetScopes []BudgetScope
+	// Attribution is read from the request by the submitter. The row is written
+	// at settlement, possibly hours later: taking the values at submission
+	// keeps them what they were when the task was requested.
+	Attribution Attribution
 }
 
 // VideoTaskState holds the stored task state retrieved from Redis/memory.
@@ -73,6 +77,7 @@ type VideoTaskState struct {
 	PriceMultiplier float64
 	InputPrice      float64
 	BudgetScopes    []BudgetScope
+	Attribution     Attribution
 	CreatedAt       int64
 }
 
@@ -145,6 +150,7 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 
 		key := videoTaskKeyPrefix + gwTaskID
 		budgetScopesJSON, _ := json.Marshal(params.BudgetScopes)
+		attributionJSON, _ := json.Marshal(params.Attribution)
 		fields := map[string]interface{}{
 			"upstream_task_id": params.UpstreamTaskID,
 			"provider_name":    params.ProviderName,
@@ -158,6 +164,7 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 			"created_at":       strconv.FormatInt(createdAt, 10),
 			"request_prompt":   truncateString(params.Prompt, 200),
 			"budget_scopes":    string(budgetScopesJSON),
+			"attribution":      string(attributionJSON),
 		}
 		if err := s.rdb.HSet(ctx, key, fields).Err(); err != nil {
 			return "", fmt.Errorf("redis hset: %w", err)
@@ -184,6 +191,7 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 				PriceMultiplier: params.PriceMultiplier,
 				InputPrice:      params.InputPrice,
 				BudgetScopes:    params.BudgetScopes,
+				Attribution:     params.Attribution,
 				CreatedAt:       createdAt,
 			},
 			expiresAt: time.Now().Add(videoTaskTTL),
@@ -394,6 +402,11 @@ func (s *VideoTaskService) getStoredState(ctx context.Context, gwTaskID string) 
 		if bs := m["budget_scopes"]; bs != "" {
 			_ = json.Unmarshal([]byte(bs), &budgetScopes)
 		}
+		// Absent for tasks submitted before attribution existed: zero values.
+		var attribution Attribution
+		if at := m["attribution"]; at != "" {
+			_ = json.Unmarshal([]byte(at), &attribution)
+		}
 
 		return &VideoTaskState{
 			UpstreamTaskID:  m["upstream_task_id"],
@@ -406,6 +419,7 @@ func (s *VideoTaskService) getStoredState(ctx context.Context, gwTaskID string) 
 			PriceMultiplier: priceMultiplier,
 			InputPrice:      inputPrice,
 			BudgetScopes:    budgetScopes,
+			Attribution:     attribution,
 			CreatedAt:       createdAt,
 		}, nil
 	}
@@ -470,7 +484,7 @@ func (s *VideoTaskService) ensureBilled(ctx context.Context, gwTaskID string, st
 		cost = task.Usage.Cost
 	}
 
-	s.usageSvc.Log(context.Background(), &UsageEntry{
+	s.usageSvc.Log(context.Background(), state.Attribution.ApplyTo(&UsageEntry{
 		RouteType:       "video",
 		ModelUsed:       state.Model,
 		OrgID:           state.OrgID,
@@ -479,7 +493,7 @@ func (s *VideoTaskService) ensureBilled(ctx context.Context, gwTaskID string, st
 		PriceMultiplier: state.PriceMultiplier,
 		StatusCode:      200,
 		PrecomputedCost: cost,
-	})
+	}))
 
 	// Report the customer-billable cost (upstream cost × key multiplier) to
 	// each limited scope so budgets reflect video spend at completion on the

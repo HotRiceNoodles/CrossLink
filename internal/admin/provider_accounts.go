@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/domain"
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/repository"
@@ -1119,7 +1120,7 @@ func (h *ProviderHandler) runProviderProbe(c *gin.Context, p *model.Provider, ro
 		if h.auditSvc != nil {
 			h.auditSvc.LogFromContext(c, "provider:test", targetType, targetID, targetName, service.AuditDetail(map[string]any{"provider_id": p.ID, "success": true, "model": modelName, "latency_ms": latency}))
 		}
-		h.logTestUsage(p, modelName, resp, latency, GetOrgID(c), accountIDOf(acct))
+		h.logTestUsage(p, modelName, resp, latency, GetOrgID(c), accountIDOf(acct), middleware.UsageAttribution(c))
 		out = gin.H{"success": true, "status": http.StatusOK, "latency_ms": latency, "model": resp.Model}
 	}
 	if acct != nil {

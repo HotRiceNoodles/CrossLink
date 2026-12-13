@@ -78,23 +78,26 @@ func (s *KeyService) lookupCtx(ctx context.Context) (context.Context, context.Ca
 }
 
 type CreateKeyInput struct {
-	Name            string
-	Email           string
-	AllowedModels   []string
-	AllowedRoutes   []string
-	TPMLimit        int
-	RPMLimit        int
-	MaxBudget       float64
-	BudgetPeriod    string
-	MaxCalls        int
-	CallPeriod      string
-	ExpiresAt       *time.Time
-	PriceMultiplier *float64
-	CreatedByID     int64
-	TeamID          int64
-	OrgID           int64
-	RawKey          string // non-empty = register an existing vendor key as-is (equal-value key)
-	Vendor          string // source vendor for imported keys (openai/anthropic/gemini/azure/other)
+	Name             string
+	Email            string
+	AllowedModels    []string
+	AllowedRoutes    []string
+	TPMLimit         int
+	RPMLimit         int
+	MaxBudget        float64
+	BudgetPeriod     string
+	MaxCalls         int
+	CallPeriod       string
+	ConcurrencyLimit int // in-flight requests per process; 0 = deployment default
+	ExpiresAt        *time.Time
+	PriceMultiplier  *float64
+	CreatedByID      int64
+	TeamID           int64
+	OrgID            int64
+	ProjectID        *int64 // filing under a project and application; nil = none
+	ApplicationID    *int64
+	RawKey           string // non-empty = register an existing vendor key as-is (equal-value key)
+	Vendor           string // source vendor for imported keys (openai/anthropic/gemini/azure/other)
 }
 
 type CreateKeyResult struct {
@@ -102,6 +105,9 @@ type CreateKeyResult struct {
 	KeyPrefix string
 	KeyHash   string
 	ID        int64
+	// The filing as stored, with a lone application's project filled in.
+	ProjectID     *int64
+	ApplicationID *int64
 }
 
 type RotateResult struct {
@@ -124,18 +130,19 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 	prefix := rawKey[:7]
 
 	key := &model.APIKey{
-		Name:            input.Name,
-		KeyHash:         keyHash,
-		KeyPrefix:       prefix,
-		Status:          1,
-		TPMLimit:        input.TPMLimit,
-		RPMLimit:        input.RPMLimit,
-		MaxBudget:       input.MaxBudget,
-		BudgetPeriod:    input.BudgetPeriod,
-		MaxCalls:        input.MaxCalls,
-		CallPeriod:      input.CallPeriod,
-		ExpiresAt:       input.ExpiresAt,
-		PriceMultiplier: multOrDefault(input.PriceMultiplier),
+		Name:             input.Name,
+		KeyHash:          keyHash,
+		KeyPrefix:        prefix,
+		Status:           1,
+		TPMLimit:         input.TPMLimit,
+		RPMLimit:         input.RPMLimit,
+		MaxBudget:        input.MaxBudget,
+		BudgetPeriod:     input.BudgetPeriod,
+		MaxCalls:         input.MaxCalls,
+		CallPeriod:       input.CallPeriod,
+		ConcurrencyLimit: input.ConcurrencyLimit,
+		ExpiresAt:        input.ExpiresAt,
+		PriceMultiplier:  multOrDefault(input.PriceMultiplier),
 	}
 	if input.RawKey != "" {
 		key.KeySource = model.KeySourceImported
@@ -159,6 +166,11 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 	if input.Email != "" {
 		key.Email = &input.Email
 	}
+	projectID, applicationID, err := s.resolveFiling(ctx, key.OrgID, input.ProjectID, input.ApplicationID)
+	if err != nil {
+		return nil, err
+	}
+	key.ProjectID, key.ApplicationID = projectID, applicationID
 
 	hashRecord := &model.APIKeyHash{
 		KeyHash:   keyHash,
@@ -167,7 +179,7 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 		IsPrimary: true,
 	}
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(key).Error; err != nil {
 			return fmt.Errorf("create api key: %w", err)
 		}
@@ -186,10 +198,12 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 	s.invalidateCache(ctx, keyHash)
 
 	return &CreateKeyResult{
-		APIKey:    rawKey,
-		KeyPrefix: prefix,
-		KeyHash:   keyHash,
-		ID:        key.ID,
+		APIKey:        rawKey,
+		KeyPrefix:     prefix,
+		KeyHash:       keyHash,
+		ID:            key.ID,
+		ProjectID:     key.ProjectID,
+		ApplicationID: key.ApplicationID,
 	}, nil
 }
 

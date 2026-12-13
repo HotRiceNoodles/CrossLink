@@ -26,6 +26,13 @@ type Dialect interface {
 	// SQL helpers for cross-database query construction.
 	DateTrunc(granularity string, column string) string       // "day"|"hour" → SQL expression
 	DateFormat(column string, format string) string           // "%Y-%m" style → SQL expression
+	// TimeGteExpr / TimeLtExpr compare a TEXT-stored timestamp column
+	// against a bound time argument. SQLite stores mixed text formats
+	// ('T'- vs space-separated, 'Z' vs offset), so a raw text compare of a
+	// single bound form flips at separator mismatches; the dialect wraps the
+	// column in a normalizer. Typed-timestamp databases compare directly.
+	TimeGteExpr(column string) string // column >= ?
+	TimeLtExpr(column string) string  // column < ?
 	ILike(column string, param string) string                 // case-insensitive LIKE
 	JSONMergePatch(column string, jsonExpr string) string     // JSON merge/patch
 	ConditionalCount(column string, value string) string      // COUNT(*) FILTER (WHERE col = value)
