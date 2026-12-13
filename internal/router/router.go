@@ -57,8 +57,8 @@ type Resolver struct {
 	// (least_latency / least_busy read them), so re-selecting per request
 	// costs at most one metrics burst per 2s per provider.
 	routeMetricsCache sync.Map // key providerName -> *routeMetrics
-	// resolveLookupTimeout: r78 availability bound on the resolveUncached DB
-	// round trip (nanoseconds; atomic so SetResolveTimeout needs no lock on
+	// resolveLookupTimeout: r78 availability bound on a resolve's DB round
+	// trip (nanoseconds; atomic so SetResolveTimeout needs no lock on
 	// the read path). Set via SetResolveTimeout — NewResolver keeps its
 	// positional signature (overlay capability_test.go calls it positionally).
 	resolveTimeout atomic.Int64
@@ -75,7 +75,7 @@ type Resolver struct {
 	// sweeping — unbounded (model,org) churn must not accumulate.
 	degradedMu sync.Mutex
 	degraded   map[string]time.Time // cacheKey -> suppressed-until
-	// probes: per-key single-flight for resolveUncached. Cold start or the
+	// probes: per-key single-flight for the uncached resolve. Cold start or the
 	// instant a degradation window expires would otherwise let N concurrent
 	// requests query the DB together; one probe runs, the rest share its
 	// outcome.
@@ -122,7 +122,7 @@ var resolveDegradedTTL = 3 * time.Second
 // entries is far beyond any real model/org fan-out and costs < 1MB.
 var degradedCacheCap = 8192
 
-// resolveProbe is one in-flight resolveUncached for a key; late arrivals
+// resolveProbe is one in-flight uncached resolve for a key; late arrivals
 // wait on done and reuse result/err verbatim. cancelled marks an outcome
 // produced by the OWNER's request cancellation — it carries no verdict about
 // DB health and must not be cached or treated as degradation.
@@ -284,7 +284,7 @@ func NewResolver(
 	return r
 }
 
-// SetResolveTimeout bounds the resolveUncached DB round trip (r78
+// SetResolveTimeout bounds the resolver's DB round trip (r78
 // availability fix: reach the degraded negative-cache / typed-503 path fast
 // instead of holding the single-flight probe for the driver dial timeout).
 // Wiring: gateway.resolve_lookup_timeout.
@@ -303,7 +303,13 @@ func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) (
 			return routes, err
 		}
 	}
+	return r.resolveModel(ctx, modelName, orgID)
+}
 
+// resolveModel is Resolve without the alias step: a real model name resolved
+// through the caches. The capability alias resolver calls it for its members, so
+// a member named like another alias is looked up as a plain model — no recursion.
+func (r *Resolver) resolveModel(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
 	cacheKey := fmt.Sprintf("%s:%d", modelName, orgID)
 	// Degradation negative-cache: while a recent mapping-lookup failure
 	// suppresses DB access, answer 503 from memory instead of re-dialing a
@@ -324,8 +330,8 @@ func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) (
 
 	// Single-flight the uncached probe per key: cold start and the instant a
 	// degradation window expires would otherwise stampede the DB with N
-	// concurrent identical queries. The probe owner runs resolveUncached and
-	// publishes; everyone else waits and reuses the outcome verbatim.
+	// concurrent identical queries. The probe owner runs the uncached resolve
+	// and publishes; everyone else waits and reuses the outcome verbatim.
 	//
 	// The caching/degradation policy runs INSIDE the probe, before the
 	// outcome is published (close(done)) and before the probe unregisters —
@@ -579,17 +585,6 @@ func (r *Resolver) degradedError(cacheKey, modelName string) error {
 	return fmt.Errorf("%w: query model mappings for model %s: recently failed (suppressed %s)", ErrResolveDegraded, modelName, time.Until(until).Round(time.Millisecond))
 }
 
-// resolveUncached performs the DB query, candidate filtering, strategy selection,
-// and returns the ordered routes. It does NOT touch the cache — the caller owns
-// caching (Resolve stores the plan; the alias resolver bypasses).
-func (r *Resolver) resolveUncached(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
-	plan, err := r.resolvePlan(ctx, modelName, orgID)
-	if err != nil {
-		return nil, err
-	}
-	return r.expandAccountPool(ctx, plan.selectRoutes(ctx, r))
-}
-
 // routePlan is one resolved mapping set: the route candidates (secrets
 // resolved) and the strategy that orders them. Resolve caches the plan so a
 // cache hit can run selectRoutes for its own request.
@@ -606,7 +601,8 @@ func (p *routePlan) selectRoutes(ctx context.Context, r *Resolver) []*RouteResul
 	return r.applyStrategy(ctx, p.candidates, p.strategyName)
 }
 
-// resolvePlan is resolveUncached without the selection step.
+// resolvePlan is the lookup half of a resolve — the DB query and the
+// candidate filtering — without the selection step (routePlan.selectRoutes).
 func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int64) (*routePlan, error) {
 	// r78 availability bound: an unreachable DB previously held this probe
 	// (and every request waiting on the single-flight) for the full driver
@@ -664,27 +660,12 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 	}
 
 	// Filter active models with registered providers
-	var candidates []model.ProviderModel
+	candidates, rejected := r.classifyMappings(models)
 	var openCircuits []string
-	for _, m := range models {
-		if m.Status != 1 || m.Provider.Status != 1 {
-			continue
+	for _, rj := range rejected {
+		if rj.Detail != "" {
+			openCircuits = append(openCircuits, rj.Detail)
 		}
-		if _, ok := r.registry.Get(m.Provider.Name); !ok {
-			continue
-		}
-		if !r.healthAllows(m.Provider.Name, m.ProviderModel) {
-			if d := r.health.OpenCircuitDescription(m.Provider.Name, m.ProviderModel); d != "" {
-				openCircuits = append(openCircuits, d)
-			}
-			continue
-		}
-		if meta := provider.GetAdapterMeta(m.Provider.AdapterType); meta != nil && meta.MinimumTier != "" {
-			if !tierSufficient(license.G().CurrentTier(), meta.MinimumTier) {
-				continue
-			}
-		}
-		candidates = append(candidates, m)
 	}
 	if len(candidates) == 0 {
 		if len(openCircuits) > 0 {
@@ -841,6 +822,65 @@ func (r *Resolver) healthAllows(name, model string) bool {
 		return true
 	}
 	return r.health.CircuitState(name, model) != provider.CircuitOpen
+}
+
+// CandidateRejectReason is why the resolver dropped one of a model's mappings.
+// The capability runtime view reports the values verbatim — treat them as API
+// surface.
+type CandidateRejectReason string
+
+const (
+	RejectMappingDisabled      CandidateRejectReason = "mapping_disabled"
+	RejectProviderDisabled     CandidateRejectReason = "provider_disabled"
+	RejectProviderUnregistered CandidateRejectReason = "provider_unregistered"
+	RejectCircuitOpen          CandidateRejectReason = "circuit_open"
+	RejectTierRestricted       CandidateRejectReason = "tier_restricted"
+)
+
+// RejectedMapping is one mapping classifyMappings dropped.
+type RejectedMapping struct {
+	Model  model.ProviderModel
+	Reason CandidateRejectReason
+	// Detail is the recorded cause of the open circuit (RejectCircuitOpen only).
+	Detail string
+}
+
+// classifyMappings applies the resolve filters to one model's mappings and
+// returns the routable ones next to everything dropped, with the reason. A pure
+// read: circuit state is sampled through healthAllows, the probe lease is never
+// claimed. Shared by resolvePlan, which keeps only the candidates, and by the
+// capability runtime view, which reports the rejects.
+func (r *Resolver) classifyMappings(models []model.ProviderModel) (candidates []model.ProviderModel, rejected []RejectedMapping) {
+	for _, m := range models {
+		if m.Status != 1 {
+			rejected = append(rejected, RejectedMapping{Model: m, Reason: RejectMappingDisabled})
+			continue
+		}
+		if m.Provider.Status != 1 {
+			rejected = append(rejected, RejectedMapping{Model: m, Reason: RejectProviderDisabled})
+			continue
+		}
+		if _, ok := r.registry.Get(m.Provider.Name); !ok {
+			rejected = append(rejected, RejectedMapping{Model: m, Reason: RejectProviderUnregistered})
+			continue
+		}
+		if !r.healthAllows(m.Provider.Name, m.ProviderModel) {
+			rj := RejectedMapping{Model: m, Reason: RejectCircuitOpen}
+			if d := r.health.OpenCircuitDescription(m.Provider.Name, m.ProviderModel); d != "" {
+				rj.Detail = d
+			}
+			rejected = append(rejected, rj)
+			continue
+		}
+		if meta := provider.GetAdapterMeta(m.Provider.AdapterType); meta != nil && meta.MinimumTier != "" {
+			if !tierSufficient(license.G().CurrentTier(), meta.MinimumTier) {
+				rejected = append(rejected, RejectedMapping{Model: m, Reason: RejectTierRestricted})
+				continue
+			}
+		}
+		candidates = append(candidates, m)
+	}
+	return candidates, rejected
 }
 
 // Invalidate removes cached entries. Call this when model mappings change.

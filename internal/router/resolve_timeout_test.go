@@ -1,6 +1,6 @@
 package router
 
-// r78 availability-bound regression (2026-10-22): resolveUncached's DB round
+// r78 availability-bound regression (2026-10-22): the resolver's DB round
 // trip is bounded; a hanging mapping lookup reaches the degraded
 // negative-cache path (ErrResolveDegraded) in bounded time, and the window
 // suppresses further DB access — pre-fix, the single-flight probe (and every

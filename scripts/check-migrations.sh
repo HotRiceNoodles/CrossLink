@@ -33,6 +33,7 @@ is_reserved() {
         postgres)
             [ "$2" -eq 104 ] && return 0
             [ "$2" -ge 106 ] && [ "$2" -le 110 ] && return 0
+            [ "$2" -eq 126 ] && return 0 # commercial chain (per capability_member_routing_migration_test.go)
             ;;
         mysql)
             [ "$2" -eq 27 ] && return 0
