@@ -6,6 +6,12 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+# Per-service memory caps, overridable from .env so the same file fits a
+# 1.6GB hobby box and a 16GB node (defaults below assume ~4GB+). Without a
+# cap the kernel OOM-killer picks its own victim when the box fills — usually
+# postgres. Set the sum to ~70-80% of host RAM and leave headroom for page
+# cache. mem_limit is a plain cgroup limit (docker compose, not swarm).
+
 services:
   gateway:
     # Two mutually exclusive options:
@@ -20,6 +26,7 @@ services:
     image: crosslink:local
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: "${GATEWAY_MEM_LIMIT:-1g}"
     environment:
       - CL_DATABASE_HOST=postgres
       - CL_DATABASE_PORT=5432
@@ -79,11 +86,13 @@ services:
         condition: service_healthy
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: "${FRONTEND_MEM_LIMIT:-256m}"
 
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: "${POSTGRES_MEM_LIMIT:-1g}"
     environment:
       POSTGRES_USER: ${DB_USER:-crosslink}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
@@ -100,11 +109,16 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     logging: *default-logging
+    mem_limit: "${REDIS_MEM_LIMIT:-384m}"
+    # volatile-lru (not allkeys-lru): only evict keys that carry a TTL (the
+    # response cache). allkeys-lru could also drop non-TTL state — circuit
+    # breaker flags, guard markers — whose loss silently changes routing
+    # behavior under memory pressure.
     command: >
       redis-server
       ${REDIS_PASSWORD:+--requirepass $REDIS_PASSWORD}
-      --maxmemory 256mb
-      --maxmemory-policy allkeys-lru
+      --maxmemory ${REDIS_MAXMEMORY:-256mb}
+      --maxmemory-policy volatile-lru
     healthcheck:
       test: ["CMD", "sh", "-c", "redis-cli ${REDIS_PASSWORD:+-a $REDIS_PASSWORD} ping"]
       interval: 10s

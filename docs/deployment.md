@@ -27,8 +27,11 @@ gateway refuses to boot on default credentials, so `.env` is not optional.
 Back it up: `ENCRYPTION_KEY` is unrecoverable if lost.
 
 The prod compose file is tuned for production: restart policies, log
-rotation, a dedicated gateway data volume, and fail-fast `${VAR:?}` wiring
-for every secret.
+rotation, a dedicated gateway data volume, fail-fast `${VAR:?}` wiring for
+every secret, a baked high-concurrency nginx config (`worker_connections
+16384` + deep accept backlog — the stock 1024 capped a benchmark box at
+~1000 concurrent SSE streams; see `BENCH_REPORT_2026-12-11.md`), and
+`volatile-lru` Redis eviction that never drops non-TTL routing state.
 
 Validate a generated `.env` (or an existing deployment's config) before
 booting:
@@ -36,6 +39,41 @@ booting:
 ```bash
 docker run --rm crosslink:local -preflight
 ```
+
+### Sizing a single node
+
+Every service carries a memory cap, overridable from `.env` so one compose
+file fits a 1.6GB hobby box and a 16GB node. Defaults assume ~4GB+; keep the
+sum at ~70-80% of host RAM:
+
+```bash
+# .env — example for a small (2GB) box
+GATEWAY_MEM_LIMIT=512m
+POSTGRES_MEM_LIMIT=512m
+REDIS_MEM_LIMIT=320m
+REDIS_MAXMEMORY=256mb
+FRONTEND_MEM_LIMIT=128m
+```
+
+Without caps the kernel OOM-killer chooses its own victim when the box
+fills — usually postgres. Benchmark reference (2C/1.6GB): the gateway
+peaked at 306MiB while holding 3000 concurrent streams.
+
+### Backups
+
+All state lives in two places: the `pgdata` volume (users, keys, providers,
+usage) and `.env` (the master `ENCRYPTION_KEY` — provider secrets are
+undecipherable without it). Minimum viable single-node backup:
+
+```bash
+# nightly database dump (cron), 7-day retention
+0 3 * * * docker exec deployments-postgres-1 pg_dump -U crosslink crosslink \
+    | gzip > /var/backups/crosslink-$(date +\%F).sql.gz \
+    && find /var/backups -name 'crosslink-*.sql.gz' -mtime +7 -delete
+```
+
+Test restores by loading a dump into a scratch container before you need
+one for real.
 
 ### China network
 
