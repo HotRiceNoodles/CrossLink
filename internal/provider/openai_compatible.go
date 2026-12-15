@@ -78,9 +78,13 @@ func (p *OpenAICompatibleProvider) Name() string { return p.name }
 //     under "output_config", which openai-protocol upstreams do not accept;
 //   - the raw carry (unmodeled top-level fields, open inbound list): forwarded
 //     as-is for an openai-inbound request, stripped with an audit record for
-//     an anthropic-inbound one — see bridgeRawParams.
+//     an anthropic-inbound one — see bridgeRawParams;
+//   - the route's thinking switch (envelope ThinkingDialect): the client's
+//     thinking parameter leaves the wire and dialect.enable_thinking takes its
+//     place in the upstream's own form — see thinking_switch.go.
 func marshalChatBodyWithExtensions(ctx context.Context, providerName string, req *domain.OpenAIRequest) []byte {
-	// top_k rides the internal request only; an OpenAI wire has no form for it.
+	// top_k rides the internal request only; the wire has no form for it
+	// unless the route forwards it (auditUntranslatableKnown knows).
 	auditUntranslatableKnown(ctx, req, providerName, false, true)
 	body, _ := json.Marshal(req)
 	ext := req.Extensions
@@ -91,7 +95,8 @@ func marshalChatBodyWithExtensions(ctx context.Context, providerName string, req
 	// census and audits what cannot ride an openai wire; a no-op otherwise.
 	bridgeCarry(ctx, ext, "openai", providerName, req.Model)
 	needsRaw := ext.SourceProtocol == "openai" && len(ext.RawParams) > 0
-	if len(ext.Params) == 0 && !needsRaw {
+	switchReplaced := thinkingSwitchReplaced(ext, req)
+	if len(ext.Params) == 0 && !needsRaw && !switchReplaced {
 		return body
 	}
 	var top map[string]json.RawMessage
@@ -124,17 +129,40 @@ func marshalChatBodyWithExtensions(ctx context.Context, providerName string, req
 			}
 			continue
 		}
+		if key == admission.EnvelopeTopK {
+			// The route forwards an Anthropic-inbound top_k (forward_top_k).
+			top["top_k"] = raw
+			merged = true
+			continue
+		}
+		if key == admission.EnvelopeEnableThinking && ext.ThinkingDialect == admission.ThinkingEffortDialect {
+			continue // rendered after the loop: it is the word on reasoning_effort
+		}
 		wire, ok := admission.DialectWireName(key)
 		if !ok {
 			continue
 		}
+		if wire == "enable_thinking" {
+			if parent, name, nested := admission.ThinkingSwitchTarget(ext.ThinkingDialect); nested {
+				// The route declared a chat-template kwarg as its thinking switch.
+				mergeNestedParam(top, parent, name, raw)
+				merged = true
+				continue
+			}
+		}
 		top[wire] = raw
 		merged = true
 	}
+	if effort, ok := thinkingEffortOnWire(ext); ok {
+		top["reasoning_effort"] = effort
+		merged = true
+	}
 	if needsRaw {
-		before := len(top)
-		bridgeRawParams(ext, "openai", top)
-		merged = merged || len(top) != before
+		merged = bridgeRawParams(ext, "openai", top) || merged
+	}
+	if switchReplaced {
+		replaceThinkingSwitch(ctx, req, providerName, top)
+		merged = true
 	}
 	if !merged {
 		return body

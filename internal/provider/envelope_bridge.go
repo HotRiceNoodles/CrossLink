@@ -69,7 +69,8 @@ func bridgeCarry(ctx context.Context, ext *domain.ProtocolExtensions, wire, prov
 //     params. The Anthropic translation never sets them, so their presence
 //     means an openai-inbound client.
 //   - dropsTopK: the wire has no form for top_k, which rides InboundSamplingMeta
-//     and is set only by the Anthropic translation.
+//     and is set only by the Anthropic translation — unless the route forwards
+//     it (topKForwarded).
 func auditUntranslatableKnown(ctx context.Context, req *domain.OpenAIRequest, providerName string, dropsOpenAINative, dropsTopK bool) {
 	if req == nil {
 		return
@@ -116,7 +117,7 @@ func auditUntranslatableKnown(ctx context.Context, req *domain.OpenAIRequest, pr
 			names = append(names, "response_format")
 		}
 	}
-	if dropsTopK && req.InboundSamplingMeta != nil && req.InboundSamplingMeta.TopK != nil {
+	if dropsTopK && req.InboundSamplingMeta != nil && req.InboundSamplingMeta.TopK != nil && !topKForwarded(req.Extensions) {
 		names = append(names, "top_k")
 	}
 	for _, name := range names {
@@ -152,6 +153,17 @@ func carriedOutputConfig(ext *domain.ProtocolExtensions) map[string]bool {
 func nonEmptyJSONObject(raw json.RawMessage) bool {
 	var fields map[string]json.RawMessage
 	return json.Unmarshal(raw, &fields) == nil && len(fields) > 0
+}
+
+// topKForwarded reports whether the route forwards this request's top_k to the
+// OpenAI wire (a mapping's forward_top_k): it rides the envelope then, is
+// placed on the wire by marshalChatBodyWithExtensions, and is no strip.
+func topKForwarded(ext *domain.ProtocolExtensions) bool {
+	if ext == nil {
+		return false
+	}
+	_, ok := ext.Params[admission.EnvelopeTopK]
+	return ok
 }
 
 // auditCarryStrips writes one strip record per carried field (capped, sorted)
@@ -190,39 +202,77 @@ func auditCarryStrips(ctx context.Context, ext *domain.ProtocolExtensions, provi
 // bridgeRawParams merges the raw carry into an outbound body when the
 // upstream speaks the inbound's protocol, never overriding a key the
 // serializer already produced. A nested subfield (admission.NestedParams)
-// goes back inside its parent object instead of to the top level. A
-// cross-protocol carry is never merged: bridgeCarry audited it.
-func bridgeRawParams(ext *domain.ProtocolExtensions, wire string, top map[string]json.RawMessage) {
+// goes back inside its parent object instead of to the top level. A carried
+// object beside an object the serializer already produced — the thinking
+// switch rendered into chat_template_kwargs — keeps its other subfields; one
+// already on the wire wins. A cross-protocol carry is never merged:
+// bridgeCarry audited it. The return reports whether the body changed.
+func bridgeRawParams(ext *domain.ProtocolExtensions, wire string, top map[string]json.RawMessage) (changed bool) {
 	if ext == nil || ext.SourceProtocol != wire {
-		return
+		return false
 	}
 	for k, v := range ext.RawParams {
 		if parent, sub, nested := strings.Cut(k, "."); nested && ext.NestedParams[k] {
-			mergeNestedParam(top, parent, sub, v)
+			changed = mergeNestedParam(top, parent, sub, v) || changed
 			continue
 		}
-		if _, exists := top[k]; !exists {
-			top[k] = v
+		existing, exists := top[k]
+		if exists {
+			changed = mergeObjectSubfields(top, k, existing, v) || changed
+			continue
 		}
+		top[k] = v
+		changed = true
 	}
+	return changed
 }
 
 // mergeNestedParam lands an unmodeled subfield inside its parent object,
 // creating the parent when nothing modeled put it there and never overriding
 // a subfield already present (the modeled path's). A parent that is not an
-// object is the serializer's own value and cannot take subfields.
-func mergeNestedParam(top map[string]json.RawMessage, parent, sub string, v json.RawMessage) {
+// object is the serializer's own value and cannot take subfields. The return
+// reports whether the body changed.
+func mergeNestedParam(top map[string]json.RawMessage, parent, sub string, v json.RawMessage) bool {
 	fields := map[string]json.RawMessage{}
 	if existing, ok := top[parent]; ok {
 		if json.Unmarshal(existing, &fields) != nil || fields == nil {
-			return
+			return false
 		}
 	}
 	if _, exists := fields[sub]; exists {
-		return
+		return false
 	}
 	fields[sub] = v
 	if out, err := json.Marshal(fields); err == nil {
 		top[parent] = out
+		return true
 	}
+	return false
+}
+
+// mergeObjectSubfields adds the subfields of a carried object (carried) that
+// the same-named object already on the wire (onWire) lacks. A no-op — false —
+// unless both are objects; a subfield already on the wire wins.
+func mergeObjectSubfields(top map[string]json.RawMessage, key string, onWire, carried json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(onWire, &fields) != nil || fields == nil {
+		return false
+	}
+	var extra map[string]json.RawMessage
+	if json.Unmarshal(carried, &extra) != nil || extra == nil {
+		return false
+	}
+	changed := false
+	for sub, v := range extra {
+		if _, present := fields[sub]; !present {
+			fields[sub] = v
+			changed = true
+		}
+	}
+	if changed {
+		if out, err := json.Marshal(fields); err == nil {
+			top[key] = out
+		}
+	}
+	return changed
 }

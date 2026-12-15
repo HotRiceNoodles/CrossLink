@@ -126,9 +126,13 @@ type ResponsesUsage struct {
 	CacheCreationTokens int `json:"-"`
 	// CacheCreation1hTokens carries the 1-hour TTL subset of CacheCreationTokens
 	// on the 3B translated path so cache pricing applies the 1h write premium.
-	CacheCreation1hTokens int                           `json:"-"`
-	InputTokensDetails    *ResponsesInputTokensDetails  `json:"input_tokens_details,omitempty"`
-	OutputTokensDetails   *ResponsesOutputTokensDetails `json:"output_tokens_details,omitempty"`
+	CacheCreation1hTokens int `json:"-"`
+	// EngineCacheCreatedTokens carries the engine KV prefix cache's write
+	// count (vLLM created_cache_tokens) from the upstream chat usage on the
+	// 3B translated path — observability only, never serialized (json:"-").
+	EngineCacheCreatedTokens int                           `json:"-"`
+	InputTokensDetails       *ResponsesInputTokensDetails  `json:"input_tokens_details,omitempty"`
+	OutputTokensDetails      *ResponsesOutputTokensDetails `json:"output_tokens_details,omitempty"`
 }
 
 type ResponsesInputTokensDetails struct {

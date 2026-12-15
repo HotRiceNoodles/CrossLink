@@ -112,6 +112,12 @@ type ProtocolExtensions struct {
 	// consumer — audit, census, fingerprints — treats them like any other raw
 	// param under the dotted name.
 	NestedParams map[string]bool
+	// ThinkingDialect is where this request's upstream reads the thinking
+	// on/off switch: a mapping's thinking_dialect (one of
+	// admission.ThinkingDialects), stamped onto the candidate's clone by
+	// service.ApplyRouteRequestOverrides; "" = the mapping declared none. It
+	// decides where dialect.enable_thinking is rendered on an OpenAI wire.
+	ThinkingDialect string
 }
 
 // Clone returns a deep copy for the GatewayService attempt boundary — two
@@ -121,7 +127,7 @@ func (e *ProtocolExtensions) Clone() *ProtocolExtensions {
 	if e == nil {
 		return nil
 	}
-	cp := &ProtocolExtensions{SourceProtocol: e.SourceProtocol}
+	cp := &ProtocolExtensions{SourceProtocol: e.SourceProtocol, ThinkingDialect: e.ThinkingDialect}
 	if e.Params != nil {
 		cp.Params = make(map[string]json.RawMessage, len(e.Params))
 		for k, v := range e.Params {
@@ -150,11 +156,14 @@ func (e *ProtocolExtensions) Clone() *ProtocolExtensions {
 }
 
 type OpenAIMessage struct {
-	Role             string           `json:"role"`
-	Content          any              `json:"content"`
-	ReasoningContent string           `json:"reasoning_content,omitempty"`
-	ToolCalls        []OpenAIToolCall `json:"tool_calls,omitempty"`
-	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	Role             string `json:"role"`
+	Content          any    `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	// Reasoning is the same text under its other wire name: newer vLLM builds
+	// renamed reasoning_content to reasoning. See absorbReasoning.
+	Reasoning  string           `json:"reasoning,omitempty"`
+	ToolCalls  []OpenAIToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
 	// CacheMarker carries the Anthropic prompt-cache marker of the inbound
 	// content block(s) this message was translated FROM (json:"-" keeps it
 	// off the OpenAI wire — the protocol has no such field). The reverse
@@ -306,6 +315,28 @@ type CompletionTokensDetails struct {
 type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens"`
 	AudioTokens  int `json:"audio_tokens,omitempty"`
+	// CreatedCacheTokens is vLLM's prompt_tokens_details.created_cache_tokens:
+	// the tokens the engine's KV prefix cache wrote for this request. It is
+	// recorded for observability and never priced — it is not the Anthropic
+	// cache write CacheCreationTokens stands for — and it is not re-emitted
+	// to clients (json:"-" plus the unmarshaler below), so the OpenAI-facing
+	// usage stays what the standard fields make of it.
+	CreatedCacheTokens int `json:"-"`
+}
+
+func (d *PromptTokensDetails) UnmarshalJSON(data []byte) error {
+	type alias PromptTokensDetails
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*d = PromptTokensDetails(a)
+	var vllm struct {
+		CreatedCacheTokens int `json:"created_cache_tokens"`
+	}
+	_ = json.Unmarshal(data, &vllm) // an optional extension: absent, or not a number, is 0
+	d.CreatedCacheTokens = vllm.CreatedCacheTokens
+	return nil
 }
 
 // CacheReadTokensOf normalizes the upstream prompt-cache HIT tokens: the
@@ -328,6 +359,25 @@ func (u OpenAIUsage) CacheReadTokens() int {
 // upstream OpenAI-shaped stream chunk usage block.
 func (u OpenAIChunkUsage) CacheReadTokens() int {
 	return CacheReadTokensOf(u.PromptTokensDetails, u.PromptCacheHitTokens)
+}
+
+// CreatedCacheTokens returns the engine KV prefix cache's write count
+// (PromptTokensDetails.CreatedCacheTokens); 0 when the upstream reported none.
+func (u OpenAIUsage) CreatedCacheTokens() int {
+	return createdCacheTokensOf(u.PromptTokensDetails)
+}
+
+// CreatedCacheTokens returns the engine KV prefix cache's write count of an
+// upstream OpenAI-shaped stream chunk usage block.
+func (u OpenAIChunkUsage) CreatedCacheTokens() int {
+	return createdCacheTokensOf(u.PromptTokensDetails)
+}
+
+func createdCacheTokensOf(details *PromptTokensDetails) int {
+	if details == nil {
+		return 0
+	}
+	return details.CreatedCacheTokens
 }
 
 // CacheCreation1hTokens returns the subset of cache-creation tokens written
@@ -392,8 +442,25 @@ func MergeChunkUsage(acc, inc *OpenAIChunkUsage) *OpenAIChunkUsage {
 	if inc.CompletionTokens > 0 {
 		out.CompletionTokens = inc.CompletionTokens
 	}
-	if inc.PromptTokensDetails != nil && (out.PromptTokensDetails == nil || inc.PromptTokensDetails.CachedTokens > 0) {
-		out.PromptTokensDetails = inc.PromptTokensDetails
+	if inc.PromptTokensDetails != nil {
+		// A frame that reports cache reads is the cumulative one and replaces
+		// the block — unless it leaves out the engine's cache-write count the
+		// block already held. A frame that reports only that count adds it.
+		switch {
+		case out.PromptTokensDetails == nil:
+			details := *inc.PromptTokensDetails
+			out.PromptTokensDetails = &details
+		case inc.PromptTokensDetails.CachedTokens > 0:
+			details := *inc.PromptTokensDetails
+			if details.CreatedCacheTokens == 0 {
+				details.CreatedCacheTokens = out.PromptTokensDetails.CreatedCacheTokens
+			}
+			out.PromptTokensDetails = &details
+		case inc.PromptTokensDetails.CreatedCacheTokens > 0:
+			details := *out.PromptTokensDetails
+			details.CreatedCacheTokens = inc.PromptTokensDetails.CreatedCacheTokens
+			out.PromptTokensDetails = &details
+		}
 	}
 	if inc.CompletionTokensDetails != nil && (out.CompletionTokensDetails == nil || inc.CompletionTokensDetails.ReasoningTokens > 0) {
 		out.CompletionTokensDetails = inc.CompletionTokensDetails
@@ -435,10 +502,13 @@ type OpenAIChunkChoice struct {
 }
 
 type OpenAIChunkDelta struct {
-	Role             string                `json:"role,omitempty"`
-	Content          string                `json:"content,omitempty"`
-	ReasoningContent string                `json:"reasoning_content,omitempty"`
-	ToolCalls        []OpenAIChunkToolCall `json:"tool_calls,omitempty"`
+	Role             string `json:"role,omitempty"`
+	Content          string `json:"content,omitempty"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	// Reasoning is the same text under its other wire name: newer vLLM builds
+	// renamed reasoning_content to reasoning. See absorbReasoning.
+	Reasoning string                `json:"reasoning,omitempty"`
+	ToolCalls []OpenAIChunkToolCall `json:"tool_calls,omitempty"`
 	// 类二 M-C stream carries (json:"-" — OpenAI wire has no such concepts):
 	// SignatureDelta rides an anthropic signature_delta event through the
 	// double translation so the client stream keeps the thinking signature;

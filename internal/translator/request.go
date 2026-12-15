@@ -200,7 +200,7 @@ func translateContentBlocks(role string, blocks []domain.ContentBlock) []domain.
 				Type: "function",
 				Function: domain.OpenAIFunctionCall{
 					Name:      b.Name,
-					Arguments: string(b.Input),
+					Arguments: toolCallArguments(b.Input),
 				},
 			})
 			if len(b.CacheControl) > 0 {
@@ -249,25 +249,57 @@ func translateContentBlocks(role string, blocks []domain.ContentBlock) []domain.
 
 	var msgs []domain.OpenAIMessage
 
-	// Text + tool_calls in assistant message
-	if len(textParts) > 0 || len(toolCalls) > 0 {
-		msg := domain.OpenAIMessage{
+	if len(toolCalls) > 0 {
+		// Assistant turn: text + tool_calls stay on one assistant message.
+		msgs = append(msgs, domain.OpenAIMessage{
 			Role:        role,
 			Content:     strings.Join(textParts, "\n"),
 			ToolCalls:   toolCalls,
 			CacheMarker: lastMarker(textMarker, assistantMarker),
-		}
-		msgs = append(msgs, msg)
+		})
 	}
 
-	// tool_result messages
+	// tool_result messages MUST immediately follow the preceding assistant
+	// tool_calls turn — OpenAI-compatible upstreams reject any user message
+	// inserted between assistant(tool_calls) and role:"tool".
 	msgs = append(msgs, results...)
 
-	// Images and documents cannot ride along a tool-role message in OpenAI
-	// shape; emit them as a trailing message so they are not silently dropped.
-	if len(imageParts) > 0 || len(fileParts) > 0 {
-		msgs = append(msgs, domain.OpenAIMessage{Role: role, Content: append(append([]any{}, imageParts...), fileParts...),
-			CacheMarker: imageMarker, DocumentBlocks: documents})
+	// Trailing content that cannot ride a tool-role message (user text alongside
+	// tool_results, or images/documents) is emitted after all tool messages so
+	// tool_calls → tool adjacency is preserved. An empty text block beside the
+	// results carries nothing, so it is not emitted as an empty user message —
+	// strict upstreams refuse empty content. A prompt-cache marker or a
+	// document on it is something, and keeps the message.
+	media := append(append([]any{}, imageParts...), fileParts...)
+	text := strings.Join(textParts, "\n")
+	emptyAfterResults := len(results) > 0 && text == "" && len(media) == 0 && len(documents) == 0 &&
+		len(textMarker) == 0 && len(imageMarker) == 0
+	if len(toolCalls) == 0 && len(textParts) > 0 && !emptyAfterResults {
+		if len(media) == 0 {
+			msgs = append(msgs, domain.OpenAIMessage{
+				Role:           role,
+				Content:        text,
+				CacheMarker:    textMarker,
+				DocumentBlocks: documents,
+			})
+		} else {
+			content := make([]any, 0, 1+len(media))
+			content = append(content, map[string]any{"type": "text", "text": text})
+			content = append(content, media...)
+			msgs = append(msgs, domain.OpenAIMessage{
+				Role:           role,
+				Content:        content,
+				CacheMarker:    lastMarker(textMarker, imageMarker),
+				DocumentBlocks: documents,
+			})
+		}
+	} else if len(media) > 0 {
+		msgs = append(msgs, domain.OpenAIMessage{
+			Role:           role,
+			Content:        media,
+			CacheMarker:    imageMarker,
+			DocumentBlocks: documents,
+		})
 	}
 
 	return msgs
@@ -280,6 +312,18 @@ func lastMarker(a, b json.RawMessage) json.RawMessage {
 		return b
 	}
 	return a
+}
+
+// toolCallArguments is the JSON string an OpenAI tool_call carries for an
+// Anthropic tool_use input, which has to be an object. A call that came
+// without one (input absent or null) takes the empty object: an empty string
+// is not JSON, and OpenAI-compatible upstreams refuse it.
+func toolCallArguments(input json.RawMessage) string {
+	args := strings.TrimSpace(string(input))
+	if args == "" || args == "null" {
+		return "{}"
+	}
+	return args
 }
 
 // isBlockArrayJSON reports whether raw is a JSON array (the anthropic system

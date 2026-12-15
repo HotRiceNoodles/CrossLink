@@ -132,3 +132,37 @@ func TestResponsesToOpenAI_OneTurnOfCallsIsOneAssistantMessage(t *testing.T) {
 	assert.Equal(t, "call_b", out.Messages[3].ToolCallID)
 	assert.Equal(t, "B", out.Messages[3].Content, "a parts-array output becomes its text")
 }
+
+// A reasoning item between two calls of one turn does not split the turn:
+// the item is dropped, and the calls stay one assistant message.
+func TestResponsesToOpenAI_ReasoningBetweenCallsKeepsOneAssistantMessage(t *testing.T) {
+	t.Parallel()
+
+	out, err := ResponsesToOpenAI(responsesRequest(t, `{"model":"m","input":[
+		{"type":"message","role":"user","content":"check both"},
+		{"type":"reasoning","id":"rs_1","summary":[]},
+		{"type":"function_call","call_id":"call_a","name":"lookup_a","arguments":"{}"},
+		{"type":"reasoning","id":"rs_2","summary":[]},
+		{"type":"function_call","call_id":"call_b","name":"lookup_b","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_a","output":"A"},
+		{"type":"function_call_output","call_id":"call_b","output":"B"},
+		{"type":"reasoning","id":"rs_3","summary":[]},
+		{"type":"function_call","call_id":"call_c","name":"lookup_c","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_c","output":"C"}]}`))
+	require.NoError(t, err)
+
+	// user, assistant (calls a and b), tool a, tool b, assistant (call c), tool c.
+	require.Len(t, out.Messages, 6, "%+v", out.Messages)
+	assert.Equal(t, "assistant", out.Messages[1].Role)
+	require.Len(t, out.Messages[1].ToolCalls, 2)
+	assert.Equal(t, "call_a", out.Messages[1].ToolCalls[0].ID)
+	assert.Equal(t, "call_b", out.Messages[1].ToolCalls[1].ID)
+	assert.Equal(t, "tool", out.Messages[2].Role)
+	assert.Equal(t, "tool", out.Messages[3].Role)
+	// A call after the previous turn's outputs is a turn of its own.
+	assert.Equal(t, "assistant", out.Messages[4].Role)
+	require.Len(t, out.Messages[4].ToolCalls, 1)
+	assert.Equal(t, "call_c", out.Messages[4].ToolCalls[0].ID)
+	assert.Equal(t, "tool", out.Messages[5].Role)
+	assert.Equal(t, "call_c", out.Messages[5].ToolCallID)
+}

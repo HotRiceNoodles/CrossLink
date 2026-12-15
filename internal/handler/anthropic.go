@@ -596,13 +596,14 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		CacheReadTokens: result.CacheReadTokens,
 		// 断点 A 修复(非流+流式):成本已按写入 1.25× 计(result.CachePricing，默认即 Anthropic 价目表),
 		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
-		CacheCreationTokens:   result.CacheCreationTokens,
-		CacheCreation1hTokens: result.CacheCreation1hTokens,
-		SessionID:             sessionID,
-		TemplateID:            templateID,
-		PriceMultiplier:       priceMult,
-		PrecomputedCost:       cc.Cost,
-		CacheDiscount:         &cc.Discount,
+		CacheCreationTokens:      result.CacheCreationTokens,
+		CacheCreation1hTokens:    result.CacheCreation1hTokens,
+		EngineCacheCreatedTokens: result.EngineCacheCreatedTokens,
+		SessionID:                sessionID,
+		TemplateID:               templateID,
+		PriceMultiplier:          priceMult,
+		PrecomputedCost:          cc.Cost,
+		CacheDiscount:            &cc.Discount,
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1108,13 +1109,14 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		CacheReadTokens: result.CacheReadTokens,
 		// 断点 A 修复(非流+流式):成本已按写入 1.25× 计(result.CachePricing，默认即 Anthropic 价目表),
 		// 列此前唯独不落——usage_logs.cache_creation_tokens 在 Anthropic 方向恒 0。
-		CacheCreationTokens:   result.CacheCreationTokens,
-		CacheCreation1hTokens: result.CacheCreation1hTokens,
-		SessionID:             sessionID,
-		TemplateID:            templateID,
-		PriceMultiplier:       priceMult,
-		PrecomputedCost:       cc.Cost,
-		CacheDiscount:         &cc.Discount,
+		CacheCreationTokens:      result.CacheCreationTokens,
+		CacheCreation1hTokens:    result.CacheCreation1hTokens,
+		EngineCacheCreatedTokens: result.EngineCacheCreatedTokens,
+		SessionID:                sessionID,
+		TemplateID:               templateID,
+		PriceMultiplier:          priceMult,
+		PrecomputedCost:          cc.Cost,
+		CacheDiscount:            &cc.Discount,
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1403,6 +1405,7 @@ func extractGuardrailTextFromBody(body []byte, path string) string {
 			Message struct {
 				Content          json.RawMessage `json:"content"`
 				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"` // the same text under newer vLLM builds' name
 				ToolCalls        []struct {
 					Function struct {
 						Arguments string `json:"arguments"`
@@ -1430,6 +1433,8 @@ func extractGuardrailTextFromBody(body []byte, path string) string {
 			}
 			if ch.Message.ReasoningContent != "" {
 				parts = append(parts, ch.Message.ReasoningContent)
+			} else if ch.Message.Reasoning != "" {
+				parts = append(parts, ch.Message.Reasoning)
 			}
 			for _, tc := range ch.Message.ToolCalls {
 				if tc.Function.Arguments != "" {

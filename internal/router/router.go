@@ -213,6 +213,16 @@ type RouteResult struct {
 	// AllowedExtensions: dialect params this route opts in to forwarding.
 	RequestOverrides  map[string]any
 	AllowedExtensions []string
+	// ThinkingDialect is the mapping's extra_config.thinking_dialect: the wire
+	// form in which the upstream reads the thinking on/off switch (one of
+	// admission.ThinkingDialects). "" = none declared. Applied per candidate
+	// by service.ApplyRouteRequestOverrides.
+	ThinkingDialect string
+	// ForwardTopK is the mapping's extra_config.forward_top_k: forward an
+	// Anthropic-inbound top_k to this upstream's OpenAI wire. Off by default —
+	// a strict OpenAI-compatible upstream refuses the parameter. Applied per
+	// candidate by service.ApplyRouteRequestOverrides.
+	ForwardTopK bool
 	// PlanConfig is the provider's plan-pool section (extra_config), parsed
 	// when the mapping was resolved. nil on a route built elsewhere: no pool.
 	PlanConfig *provider.PlanConfig
@@ -751,6 +761,8 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 
 			RequestOverrides:  ec.RequestOverrides,
 			AllowedExtensions: ec.AllowedExtensions,
+			ThinkingDialect:   ec.ThinkingDialect,
+			ForwardTopK:       ec.ForwardTopK,
 			PlanConfig:        provider.ParsePlanConfig(m.Provider.ExtraConfig),
 		})
 	}

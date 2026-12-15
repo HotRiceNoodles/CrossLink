@@ -384,6 +384,7 @@ func extractCachedResponseText(body []byte, path string) string {
 			Message struct {
 				Content          json.RawMessage `json:"content"`
 				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"` // the same text under newer vLLM builds' name
 				ToolCalls        []struct {
 					Function struct {
 						Arguments string `json:"arguments"`
@@ -409,6 +410,8 @@ func extractCachedResponseText(body []byte, path string) string {
 			}
 			if ch.Message.ReasoningContent != "" {
 				parts = append(parts, ch.Message.ReasoningContent)
+			} else if ch.Message.Reasoning != "" {
+				parts = append(parts, ch.Message.Reasoning)
 			}
 			for _, tc := range ch.Message.ToolCalls {
 				if tc.Function.Arguments != "" {

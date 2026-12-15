@@ -539,3 +539,84 @@ func TestAnthropicToOpenAI_ToolResultTextOnlyContent_StaysString(t *testing.T) {
 	assert.Equal(t, "line one\nline two", got.Messages[1].Content)
 	assert.Equal(t, "tool", got.Messages[1].Role)
 }
+
+func TestAnthropicToOpenAI_ToolResultWithText_ToolMessagesPrecedingUserText(t *testing.T) {
+	t.Parallel()
+
+	// Claude Code frequently appends text blocks (e.g. <system-reminder>) in
+	// the same user turn as tool_results. OpenAI-compatible upstreams require
+	// every role:"tool" message to immediately follow assistant(tool_calls) —
+	// inserting a role:"user" message between them triggers HTTP 400
+	// "insufficient tool messages following tool_calls".
+	req := &domain.AnthropicRequest{
+		Model:     "claude-sonnet-4-20250514",
+		MaxTokens: 512,
+		Messages: []domain.AnthropicMessage{
+			{Role: "user", Content: raw(`"Inspect a.txt and b.txt"`)},
+			{Role: "assistant", Content: raw(`[
+				{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"a.txt"}},
+				{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"b.txt"}}
+			]`)},
+			{Role: "user", Content: raw(`[
+				{"type":"text","text":"leading note"},
+				{"type":"tool_result","tool_use_id":"toolu_1","content":"alpha"},
+				{"type":"tool_result","tool_use_id":"toolu_2","content":"beta"},
+				{"type":"text","text":"<system-reminder>check permissions</system-reminder>"}
+			]`)},
+		},
+	}
+
+	got, err := AnthropicToOpenAI(req, "deepseek-v4.1-flash")
+	assert.NoError(t, err)
+	// user + assistant(2 tool_calls) + tool(toolu_1) + tool(toolu_2) + trailing user(text)
+	if assert.Len(t, got.Messages, 5) {
+		assert.Equal(t, "assistant", got.Messages[1].Role)
+		assert.Len(t, got.Messages[1].ToolCalls, 2)
+
+		assert.Equal(t, "tool", got.Messages[2].Role)
+		assert.Equal(t, "toolu_1", got.Messages[2].ToolCallID)
+		assert.Equal(t, "alpha", got.Messages[2].Content)
+
+		assert.Equal(t, "tool", got.Messages[3].Role)
+		assert.Equal(t, "toolu_2", got.Messages[3].ToolCallID)
+		assert.Equal(t, "beta", got.Messages[3].Content)
+
+		assert.Equal(t, "user", got.Messages[4].Role)
+		assert.Equal(t, "leading note\n<system-reminder>check permissions</system-reminder>", got.Messages[4].Content)
+	}
+}
+
+func TestAnthropicToOpenAI_ToolResultWithTextAndImage_CombinedTrailingUserMessage(t *testing.T) {
+	t.Parallel()
+
+	req := &domain.AnthropicRequest{
+		Model:     "claude-sonnet-4-20250514",
+		MaxTokens: 512,
+		Messages: []domain.AnthropicMessage{
+			{Role: "assistant", Content: raw(`[{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}]`)},
+			{Role: "user", Content: raw(`[
+				{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"},
+				{"type":"text","text":"also look at this","cache_control":{"type":"ephemeral"}},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"eHg="}}
+			]`)},
+		},
+	}
+
+	got, err := AnthropicToOpenAI(req, "deepseek-v4.1-flash")
+	assert.NoError(t, err)
+	// assistant + tool + single combined trailing user(text + image)
+	if assert.Len(t, got.Messages, 3) {
+		assert.Equal(t, "tool", got.Messages[1].Role)
+		assert.Equal(t, "toolu_1", got.Messages[1].ToolCallID)
+
+		trailing := got.Messages[2]
+		assert.Equal(t, "user", trailing.Role)
+		assert.JSONEq(t, `{"type":"ephemeral"}`, string(trailing.CacheMarker))
+		parts, ok := trailing.Content.([]any)
+		if assert.True(t, ok) && assert.Len(t, parts, 2) {
+			assert.Equal(t, map[string]any{"type": "text", "text": "also look at this"}, parts[0])
+			img, _ := parts[1].(map[string]any)
+			assert.Equal(t, "image_url", img["type"])
+		}
+	}
+}

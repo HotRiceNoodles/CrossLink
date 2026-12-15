@@ -19,17 +19,20 @@ const (
 )
 
 type StreamTranslator struct {
-	state                  streamState
-	messageID              string
-	requestedModel         string
-	inputTokens            int
-	outputTokens           int
-	outputEstimate         int
-	usageSeen              bool // upstream sent a real input usage number (not the seed estimate)
-	finalOutputUsageSeen   bool // upstream sent a terminal/usage-only completion_tokens count
-	reasoningTokens        int
-	cacheReadTokens        int
-	cacheCreationTokens    int
+	state                streamState
+	messageID            string
+	requestedModel       string
+	inputTokens          int
+	outputTokens         int
+	outputEstimate       int
+	usageSeen            bool // upstream sent a real input usage number (not the seed estimate)
+	finalOutputUsageSeen bool // upstream sent a terminal/usage-only completion_tokens count
+	reasoningTokens      int
+	cacheReadTokens      int
+	cacheCreationTokens  int
+	// createdCacheTokens is the engine KV prefix cache's write count the
+	// upstream reported (vLLM created_cache_tokens); recorded, never priced.
+	createdCacheTokens     int
 	anthropicCacheCreation *domain.AnthropicCacheCreation
 	anthropicIterations    []domain.AnthropicUsageIteration
 	anthropicTopLevelUsage *domain.AnthropicUsage
@@ -39,26 +42,32 @@ type StreamTranslator struct {
 	// Block type tracking: "text", "thinking", or "" (no active block)
 	activeBlockType string
 
-	// Tool use tracking during streaming, keyed by the OpenAI tool_calls index.
-	tools         map[int]*toolStreamState
-	toolOrder     []int // first-seen order, used to flush blocks deterministically
-	activeToolIdx int   // OpenAI index of the tool whose block is open; -1 = none
+	// Tool use tracking during streaming. tools maps an OpenAI tool_calls index
+	// to the call it currently names; toolOrder lists every call in first-seen
+	// order and nextTool is the next of them to open a block. The index alone
+	// does not identify a call — an upstream may reuse one index for several
+	// calls — so order is kept by call, and a new ID on an index starts a new
+	// call.
+	tools     map[int]*toolStreamState
+	toolOrder []*toolStreamState
+	nextTool  int
+	// activeTool is the call whose block is open; nil = none.
+	activeTool *toolStreamState
 }
 
 // toolStreamState tracks one in-flight tool call. Anthropic content blocks are
 // strictly sequential (start → deltas → stop, never reopened), while OpenAI may
 // interleave argument fragments across parallel tool calls (all headers first,
-// then fragments by index). So only the currently open tool block streams its
-// deltas inline; fragments for other tools buffer here and flush in order when
-// the earlier blocks can be closed (at finish / provider disconnect).
+// then fragments by index). So only the open tool block streams its deltas
+// inline; fragments for the others buffer here and flush when their block
+// opens (at finish / provider disconnect).
 type toolStreamState struct {
 	id   string
 	name string
+	// args holds the fragments received while the block was not open yet.
 	args strings.Builder
 
 	blockIndex int // assigned when the block is opened
-	opened     bool
-	closed     bool
 }
 
 func NewStreamTranslator(messageID, requestedModel string, inputTokens int) *StreamTranslator {
@@ -67,7 +76,6 @@ func NewStreamTranslator(messageID, requestedModel string, inputTokens int) *Str
 		messageID:      messageID,
 		requestedModel: requestedModel,
 		inputTokens:    inputTokens,
-		activeToolIdx:  -1,
 	}
 }
 
@@ -85,6 +93,10 @@ func (t *StreamTranslator) OutputTokens() int {
 func (t *StreamTranslator) ReasoningTokens() int     { return t.reasoningTokens }
 func (t *StreamTranslator) CacheReadTokens() int     { return t.cacheReadTokens }
 func (t *StreamTranslator) CacheCreationTokens() int { return t.cacheCreationTokens }
+
+// CreatedCacheTokens returns the engine KV prefix cache's write count the
+// upstream reported (vLLM created_cache_tokens).
+func (t *StreamTranslator) CreatedCacheTokens() int { return t.createdCacheTokens }
 
 // CacheCreation1hTokens is the subset of the cache-write tokens that was
 // written with Anthropic's 1-hour TTL (usage.cache_creation.
@@ -124,6 +136,9 @@ func (t *StreamTranslator) applyUsage(u *domain.OpenAIChunkUsage, isFinal bool) 
 	}
 	if u.CacheCreationTokens > 0 {
 		t.cacheCreationTokens = u.CacheCreationTokens
+	}
+	if c := u.CreatedCacheTokens(); c > 0 {
+		t.createdCacheTokens = c
 	}
 	if u.AnthropicCacheCreation != nil {
 		t.anthropicCacheCreation = u.AnthropicCacheCreation
@@ -173,8 +188,17 @@ func (t *StreamTranslator) deltaUsage() domain.AnthropicUsage {
 		CacheReadInputTokens:     t.cacheReadTokens,
 		CacheCreationInputTokens: t.cacheCreationTokens,
 		CacheCreation:            t.anthropicCacheCreation,
+		OutputTokensDetails:      outputTokensDetails(t.reasoningTokens, t.OutputTokens()),
 		Iterations:               append([]domain.AnthropicUsageIteration(nil), t.anthropicIterations...),
 	}
+}
+
+// finishStopReason is the Anthropic stop_reason of this stream's turn for an
+// OpenAI finish_reason: a stream that carried tool calls ends with tool_use
+// unless the finish_reason says otherwise (stopReasonFor). An empty
+// finishReason is a stream that ended without one.
+func (t *StreamTranslator) finishStopReason(finishReason string) string {
+	return stopReasonFor(finishReason, len(t.toolOrder) > 0)
 }
 
 func (t *StreamTranslator) finishStream(stopReason string) []domain.SSEEvent {
@@ -321,7 +345,7 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 			t.activeBlockType = ""
 		}
 
-		stopReason := finishReasonToStopReason(*delta.FinishReason)
+		stopReason := t.finishStopReason(*delta.FinishReason)
 		if chunk.Usage != nil {
 			t.applyUsage(chunk.Usage, true)
 			events = append(events, t.finishStream(stopReason)...)
@@ -342,46 +366,32 @@ func (t *StreamTranslator) translateToolCallDelta(toolCalls []domain.OpenAIChunk
 	var events []domain.SSEEvent
 
 	for _, tc := range toolCalls {
-		// New tool call starts when ID is present
-		if tc.ID != "" {
-			if prev := t.tools[tc.Index]; prev != nil && prev.id == tc.ID {
-				continue // duplicate header for an already-tracked call
-			}
-
-			// Close any active text/thinking block. An open tool_use block is
-			// NOT closed here: its argument fragments may still arrive, and
-			// Anthropic blocks cannot be reopened once stopped.
-			if t.state == stateBlockActive && t.activeBlockType != "" {
-				events = append(events, contentBlockStop(t.blockIndex))
-				t.blockIndex++
-				t.activeBlockType = ""
-				t.state = stateStarted
-			}
-
+		tool := t.tools[tc.Index]
+		// A previously unseen ID for this index starts a new call; the first
+		// delta of one carries it. Upstreams that repeat the ID on the argument
+		// deltas that follow name the same call.
+		if tc.ID != "" && (tool == nil || tool.id != tc.ID) {
 			if t.tools == nil {
 				t.tools = make(map[int]*toolStreamState)
 			}
-			t.tools[tc.Index] = &toolStreamState{id: tc.ID, name: tc.Function.Name}
-			t.toolOrder = append(t.toolOrder, tc.Index)
-			t.state = stateBlockActive
-
-			// Open the block immediately only when no other tool block is
-			// open; otherwise defer until closeActiveToolBlock flushes in order.
-			if t.activeToolIdx < 0 {
-				events = append(events, t.openToolBlock(tc.Index)...)
-			}
+			tool = &toolStreamState{id: tc.ID}
+			t.tools[tc.Index] = tool
+			t.toolOrder = append(t.toolOrder, tool)
 		}
+		if tool == nil {
+			continue // fragments before any header: nothing to attach them to
+		}
+		if tool.name == "" {
+			tool.name = tc.Function.Name
+		}
+		// Open the block as soon as it is next in order and its name is known.
+		events = append(events, t.openNextTool()...)
 
-		// Arguments delta
+		// Arguments delta: streamed while the block is open, buffered until then.
 		if tc.Function.Arguments != "" {
-			tool, ok := t.tools[tc.Index]
-			if !ok {
-				continue
-			}
-			if t.activeToolIdx == tc.Index {
+			if t.activeTool == tool {
 				events = append(events, toolUseArgumentsDelta(tool.blockIndex, tc.Function.Arguments))
-			}
-			if tool.args.Len() <= 1<<20 { // 1MB max per tool
+			} else if tool.args.Len() <= 1<<20 { // 1MB max per tool
 				tool.args.WriteString(tc.Function.Arguments)
 			}
 			t.outputEstimate += token.Estimate(tc.Function.Arguments)
@@ -391,35 +401,58 @@ func (t *StreamTranslator) translateToolCallDelta(toolCalls []domain.OpenAIChunk
 	return events
 }
 
-// openToolBlock emits content_block_start for the tool and marks it active.
-func (t *StreamTranslator) openToolBlock(idx int) []domain.SSEEvent {
-	tool := t.tools[idx]
-	tool.blockIndex = t.blockIndex
-	tool.opened = true
-	t.activeToolIdx = idx
-	return []domain.SSEEvent{toolUseBlockStart(tool.blockIndex, tool.id, tool.name)}
+// openNextTool opens the block of the next call in order when it can: no tool
+// block is open — an open tool_use block's fragments may still arrive, and
+// Anthropic blocks cannot be reopened once stopped — and the call's name has
+// arrived. The name goes on the content_block_start, so a header that came
+// without one waits for the delta that brings it, its argument fragments
+// buffering until then.
+func (t *StreamTranslator) openNextTool() []domain.SSEEvent {
+	if t.activeTool != nil || t.nextTool >= len(t.toolOrder) || t.toolOrder[t.nextTool].name == "" {
+		return nil
+	}
+	return t.openToolBlock(t.toolOrder[t.nextTool])
 }
 
-// closeActiveToolBlock closes the open tool block and flushes any deferred
-// tool blocks (with their buffered arguments) in first-seen order.
+// openToolBlock emits content_block_start for the call, marks its block open
+// and flushes the argument fragments that buffered while it was not.
+func (t *StreamTranslator) openToolBlock(tool *toolStreamState) []domain.SSEEvent {
+	var events []domain.SSEEvent
+	// Anthropic blocks never nest: a text or thinking block still open ends
+	// here.
+	if t.state == stateBlockActive && t.activeBlockType != "" {
+		events = append(events, contentBlockStop(t.blockIndex))
+		t.blockIndex++
+		t.activeBlockType = ""
+	}
+	t.nextTool++
+	tool.blockIndex = t.blockIndex
+	t.activeTool = tool
+	t.state = stateBlockActive
+	events = append(events, toolUseBlockStart(tool.blockIndex, tool.id, tool.name))
+	if args := tool.args.String(); args != "" {
+		events = append(events, toolUseArgumentsDelta(tool.blockIndex, args))
+		tool.args.Reset()
+	}
+	return events
+}
+
+// closeActiveToolBlock closes the open tool block and flushes the calls still
+// waiting — block, buffered arguments, stop — in first-seen order.
 func (t *StreamTranslator) closeActiveToolBlock() []domain.SSEEvent {
 	var events []domain.SSEEvent
-	for _, idx := range t.toolOrder {
-		tool := t.tools[idx]
-		if tool.closed {
-			continue
-		}
-		if !tool.opened {
-			events = append(events, t.openToolBlock(idx)...)
-			if args := tool.args.String(); args != "" {
-				events = append(events, toolUseArgumentsDelta(tool.blockIndex, args))
-			}
-		}
-		events = append(events, contentBlockStop(tool.blockIndex))
-		tool.closed = true
+	if t.activeTool != nil {
+		events = append(events, contentBlockStop(t.activeTool.blockIndex))
 		t.blockIndex++
+		t.activeTool = nil
 	}
-	t.activeToolIdx = -1
+	for t.nextTool < len(t.toolOrder) {
+		tool := t.toolOrder[t.nextTool]
+		events = append(events, t.openToolBlock(tool)...)
+		events = append(events, contentBlockStop(tool.blockIndex))
+		t.blockIndex++
+		t.activeTool = nil
+	}
 	if len(t.toolOrder) > 0 {
 		t.state = stateStarted
 	}
@@ -472,7 +505,7 @@ func (t *StreamTranslator) OnProviderDisconnect(cleanTerminal bool) []domain.SSE
 		}
 		fallthrough
 	case stateStarted:
-		events = append(events, t.finishStream("end_turn")...)
+		events = append(events, t.finishStream(t.finishStopReason(""))...)
 	case stateFinishing:
 		events = append(events, t.finishStream(t.pendingStopReason)...)
 	case stateInit:

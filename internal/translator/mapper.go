@@ -28,3 +28,20 @@ func finishReasonToStopReason(reason string) string {
 	}
 	return "end_turn"
 }
+
+// stopReasonFor maps an OpenAI finish_reason onto the Anthropic stop_reason of
+// a turn that carried tool calls (hasToolCalls). The two travel together on the
+// Anthropic wire: a response with tool_use content blocks has stop_reason
+// "tool_use" — clients such as Claude Code dispatch tools on that value, and a
+// tool_use block left under end_turn makes the next turn fail for lacking its
+// tool_result. Upstreams do not all name it: Gemini reports STOP for a function
+// call, and a stream can end with no finish_reason at all, so an end_turn
+// mapping becomes tool_use. max_tokens and refusal keep their meaning — a
+// truncated tool call must still surface as truncated.
+func stopReasonFor(finishReason string, hasToolCalls bool) string {
+	stop := finishReasonToStopReason(finishReason)
+	if hasToolCalls && stop == "end_turn" {
+		return "tool_use"
+	}
+	return stop
+}

@@ -321,3 +321,50 @@ func TestStreamTranslator_TextThenToolCalls(t *testing.T) {
 	// Should close text block (content_block_stop), then start tool_use block (content_block_start)
 	assert.Equal(t, []string{"content_block_stop", "content_block_start"}, eventTypes(events))
 }
+
+func TestStreamTranslator_ToolCallRepeatedIDPreservesArguments(t *testing.T) {
+	t.Parallel()
+
+	st := NewStreamTranslator("msg_test", "claude-sonnet-4-20250514", 0)
+	st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`))
+
+	// Tool 0 header + first fragment
+	events := st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Read","arguments":"{\"file"}}]},"finish_reason":null}]}`))
+	assert.Equal(t, []string{"content_block_start", "content_block_delta"}, eventTypes(events))
+
+	// Duplicate header with empty args must remain a no-op
+	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Read","arguments":""}}]},"finish_reason":null}]}`))
+	assert.Empty(t, eventTypes(events))
+
+	// Continuation chunk repeating the same tc.ID along with argument fragment
+	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"arguments":"_path\":\"a.txt\"}"}}]},"finish_reason":null}]}`))
+	if assert.Equal(t, []string{"content_block_delta"}, eventTypes(events)) {
+		var d struct {
+			Delta struct {
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		_ = json.Unmarshal(events[0].Data, &d)
+		assert.Equal(t, `_path":"a.txt"}`, d.Delta.PartialJSON)
+	}
+
+	// Deferred parallel tool 1 also repeating its ID on argument fragments
+	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"Read","arguments":"{\"file"}}]},"finish_reason":null}]}`))
+	assert.Empty(t, eventTypes(events))
+	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"arguments":"_path\":\"b.txt\"}"}}]},"finish_reason":null}]}`))
+	assert.Empty(t, eventTypes(events))
+
+	// Finish flushes tool 0 stop and tool 1 with its complete buffered arguments
+	events = st.TranslateChunk(chunk(`{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`))
+	if assert.Equal(t, []string{"content_block_stop", "content_block_start", "content_block_delta", "content_block_stop"}, eventTypes(events)) {
+		var d struct {
+			Index int `json:"index"`
+			Delta struct {
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		_ = json.Unmarshal(events[2].Data, &d)
+		assert.Equal(t, 1, d.Index)
+		assert.Equal(t, `{"file_path":"b.txt"}`, d.Delta.PartialJSON)
+	}
+}

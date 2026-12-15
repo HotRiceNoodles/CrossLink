@@ -155,7 +155,7 @@ func estimateOpenAIInputTokens(req *domain.OpenAIRequest) int {
 	n := 0
 	for _, msg := range req.Messages {
 		n += token.Estimate(domain.ContentText(msg.Content))
-		n += token.Estimate(msg.ReasoningContent)
+		n += token.Estimate(msg.ReasoningText())
 		for _, tc := range msg.ToolCalls {
 			n += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
 		}
@@ -697,18 +697,19 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		StatusCode:                 http.StatusOK,
 		LatencyMs:                  latency,
 		// M0: strips audit rides the attempts timeline even on success.
-		Attempts:              attemptsJSON(result.Attempts),
-		FallbackCount:         result.FallbackCount,
-		RetryCount:            totalRetries,
-		ReasoningTokens:       extractReasoningTokens(resp.Usage.CompletionTokensDetails),
-		CacheReadTokens:       cacheRead,
-		CacheCreationTokens:   cacheCreation,
-		CacheCreation1hTokens: cacheCreation1h,
-		CacheDiscount:         &cc.Discount,
-		PrecomputedCost:       cc.Cost,
-		SessionID:             sessionID,
-		TemplateID:            templateID,
-		PriceMultiplier:       priceMult,
+		Attempts:                 attemptsJSON(result.Attempts),
+		FallbackCount:            result.FallbackCount,
+		RetryCount:               totalRetries,
+		ReasoningTokens:          extractReasoningTokens(resp.Usage.CompletionTokensDetails),
+		CacheReadTokens:          cacheRead,
+		CacheCreationTokens:      cacheCreation,
+		CacheCreation1hTokens:    cacheCreation1h,
+		EngineCacheCreatedTokens: resp.Usage.CreatedCacheTokens(),
+		CacheDiscount:            &cc.Discount,
+		PrecomputedCost:          cc.Cost,
+		SessionID:                sessionID,
+		TemplateID:               templateID,
+		PriceMultiplier:          priceMult,
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if h.latencySvc != nil {
@@ -814,9 +815,11 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		reqCopy.Extensions = reqCopy.Extensions.Clone()
 		service.ApplyRouteRequestOverrides(&reqCopy, route)
 		reqCopy.Stream = true
-		if reqCopy.StreamOptions == nil {
-			reqCopy.StreamOptions = &domain.StreamOptions{IncludeUsage: true}
-		}
+		// The gateway always asks the upstream for usage: billing settles on
+		// it, and an estimate is the fallback, not the plan. A client that said
+		// include_usage:false gets its wish on what it is SENT (emitUsageChunk
+		// below), not on what the gateway requests.
+		reqCopy.StreamOptions = &domain.StreamOptions{IncludeUsage: true}
 		pn := route.Provider.Name()
 		// P3a: per-(provider,model) guardrail counters (count-only; P4 enforces).
 		if h.guardRDB != nil {
@@ -891,7 +894,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Status(http.StatusOK)
 
 	var inputTokens, outputTokens int
-	var reasoningTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens int
+	var reasoningTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens, engineCacheCreated int
 	var outputEstimate int
 	var modelRespBuf strings.Builder
 	var streamToolNames []string // tool names seen in streamed tool_calls deltas (toolset profiling)
@@ -918,6 +921,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			cacheReadTokens = accUsage.CacheReadTokens()
 			cacheCreationTokens = accUsage.CacheCreationTokens
 			cacheCreation1hTokens = accUsage.CacheCreation1hTokens()
+			engineCacheCreated = accUsage.CreatedCacheTokens()
 		}
 		if len(chunk.Choices) == 0 {
 			return
@@ -937,6 +941,15 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			}
 		}
 		streamToolNames = append(streamToolNames, streamToolCallNames(delta)...)
+	}
+
+	// A usage-only chunk (no choices) reaches the client only when it asked
+	// for one. A client that sent no stream_options keeps receiving it, as it
+	// always has; one that said include_usage:false does not — the gateway
+	// requested the usage for its own accounting, see the closure above.
+	emitUsageChunk := req.StreamOptions == nil || req.StreamOptions.IncludeUsage
+	usageOnly := func(chunk *domain.OpenAIChunk) bool {
+		return chunk.Usage != nil && len(chunk.Choices) == 0
 	}
 
 	// C6-closure: every exit path must publish token usage so ReportTokens can
@@ -1020,6 +1033,10 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			if chunk.Chunk == nil {
 				continue
 			}
+			if usageOnly(chunk.Chunk) && !emitUsageChunk {
+				consumeChunk(chunk.Chunk)
+				continue
+			}
 			data, err := json.Marshal(chunk.Chunk)
 			if err != nil {
 				slog.Warn("marshal stream chunk failed", "error", err)
@@ -1069,6 +1086,10 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			}
 
 			if chunk.Chunk == nil {
+				continue
+			}
+			if usageOnly(chunk.Chunk) && !emitUsageChunk {
+				consumeChunk(chunk.Chunk)
 				continue
 			}
 
@@ -1148,18 +1169,19 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		LatencyMs:                  latency,
 		FirstTokenMs:               firstTokenMsValue(start, firstTokenAt),
 		// M0: strips audit rides the attempts timeline even on success.
-		Attempts:              attemptsJSON(result.Attempts),
-		FallbackCount:         result.FallbackCount,
-		RetryCount:            totalRetries,
-		ReasoningTokens:       reasoningTokens,
-		CacheReadTokens:       cacheReadTokens,
-		CacheCreationTokens:   cacheCreationTokens,
-		CacheCreation1hTokens: cacheCreation1hTokens,
-		CacheDiscount:         &cc.Discount,
-		PrecomputedCost:       cc.Cost,
-		SessionID:             sessionID,
-		TemplateID:            templateID,
-		PriceMultiplier:       priceMult,
+		Attempts:                 attemptsJSON(result.Attempts),
+		FallbackCount:            result.FallbackCount,
+		RetryCount:               totalRetries,
+		ReasoningTokens:          reasoningTokens,
+		CacheReadTokens:          cacheReadTokens,
+		CacheCreationTokens:      cacheCreationTokens,
+		CacheCreation1hTokens:    cacheCreation1hTokens,
+		EngineCacheCreatedTokens: engineCacheCreated,
+		CacheDiscount:            &cc.Discount,
+		PrecomputedCost:          cc.Cost,
+		SessionID:                sessionID,
+		TemplateID:               templateID,
+		PriceMultiplier:          priceMult,
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if h.latencySvc != nil {

@@ -45,6 +45,7 @@ func ApplyRouteRequestOverrides(req *domain.OpenAIRequest, route *router.RouteRe
 	}
 	// Gate client-carried dialect params: strip everything the route has not
 	// opted in to (admin overrides re-add theirs above).
+	dialect := routeThinkingDialect(route)
 	if req.Extensions != nil && len(req.Extensions.Params) > 0 {
 		allowed := routeExtensionSet(route)
 		for key := range req.Extensions.Params {
@@ -55,11 +56,22 @@ func ApplyRouteRequestOverrides(req *domain.OpenAIRequest, route *router.RouteRe
 			if !isDialect {
 				continue
 			}
+			if wire == "enable_thinking" && dialect != "" {
+				// A route that declares a thinking dialect takes the switch in
+				// that form whatever name it arrived under: the declaration is
+				// the opt-in, and the client's enable_thinking needs no other.
+				continue
+			}
 			if !allowed[wire] {
 				delete(req.Extensions.Params, key)
 			}
 		}
 	}
+	// Last: the route's thinking dialect decides the switch now on the envelope
+	// and says where the adapter checkpoint renders it; forward_top_k puts an
+	// Anthropic-inbound top_k on the envelope for the same checkpoint.
+	applyThinkingDialect(req, route, dialect)
+	applyTopKCarry(req, route)
 }
 
 func routeExtensionSet(route *router.RouteResult) map[string]bool {
@@ -74,17 +86,26 @@ func routeExtensionSet(route *router.RouteResult) map[string]bool {
 }
 
 func setDialectParam(req *domain.OpenAIRequest, envelopeKey string, value any) {
-	if req.Extensions == nil {
-		req.Extensions = &domain.ProtocolExtensions{SourceProtocol: "openai"}
-	}
-	if req.Extensions.Params == nil {
-		req.Extensions.Params = make(map[string]json.RawMessage)
+	ext := ensureEnvelope(req)
+	if ext.Params == nil {
+		ext.Params = make(map[string]json.RawMessage)
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return
 	}
-	req.Extensions.Params[envelopeKey] = raw
+	ext.Params[envelopeKey] = raw
+}
+
+// ensureEnvelope returns the request's envelope, creating an empty one when
+// the inbound carried nothing. Its source protocol is unknown at this point;
+// "openai" is the label the existing paths ran with, and nothing reads it off
+// an envelope with nothing carried.
+func ensureEnvelope(req *domain.OpenAIRequest) *domain.ProtocolExtensions {
+	if req.Extensions == nil {
+		req.Extensions = &domain.ProtocolExtensions{SourceProtocol: "openai"}
+	}
+	return req.Extensions
 }
 
 // attachStripsToAttempts zips the per-closure strip batches onto the engine's

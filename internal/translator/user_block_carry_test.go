@@ -73,12 +73,14 @@ func TestUserTurn_ServerToolResultSurvivesRoundTrip(t *testing.T) {
 
 func TestUserTurn_ServerToolResultWithText(t *testing.T) {
 	t.Parallel()
-	// Text translates to a message of its own ahead of the tool results; the
-	// carried block rides that first message.
+	// Tool results stay ahead of trailing user text (preserving OpenAI
+	// assistant(tool_calls) → tool adjacency); the carried block rides the
+	// first emitted message alongside the tool_result.
 	got := roundTripMessages(t, `[{"role":"user","content":[`+serverToolResult+`,`+plainToolResult+`,{"type":"text","text":"thanks"}]}]`)
 	require.Len(t, got, 2)
-	assert.Equal(t, []string{"web_search_tool_result", "text"}, types(t, got[0]))
-	assert.Equal(t, []string{"tool_result"}, types(t, got[1]))
+	assert.Equal(t, []string{"web_search_tool_result", "tool_result"}, types(t, got[0]))
+	assert.Equal(t, []string{"(string)"}, types(t, got[1]))
+	assert.Equal(t, `"thanks"`, got[1])
 }
 
 func TestUserTurn_SearchResultCitationSurvivesRoundTrip(t *testing.T) {

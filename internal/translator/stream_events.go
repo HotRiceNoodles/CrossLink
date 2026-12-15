@@ -163,6 +163,9 @@ func messageDelta(stopReason string, u domain.AnthropicUsage, includeInput bool)
 	if len(u.Iterations) > 0 {
 		usageMap["iterations"] = u.Iterations
 	}
+	if u.OutputTokensDetails != nil {
+		usageMap["output_tokens_details"] = u.OutputTokensDetails
+	}
 	data, _ := json.Marshal(map[string]any{
 		"type": "message_delta",
 		"delta": map[string]any{

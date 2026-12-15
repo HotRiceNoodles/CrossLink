@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,17 +26,31 @@ func envelope(source string, raw map[string]json.RawMessage) *domain.ProtocolExt
 	return &domain.ProtocolExtensions{SourceProtocol: source, RawParams: raw}
 }
 
+// captureServer answers every request with okBody and returns a reader of the
+// last request body as a JSON object. Requests can overlap — a test may share
+// one server across parallel subtests — so the body is stored under a lock and
+// the reader hands back a copy; it used to decode straight into the shared
+// map and die on "concurrent map writes".
 func captureServer(t *testing.T, okBody string) (*httptest.Server, func() map[string]json.RawMessage) {
 	t.Helper()
+	var mu sync.Mutex
 	var got map[string]json.RawMessage
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &got)
+		var last map[string]json.RawMessage
+		_ = json.Unmarshal(body, &last)
+		mu.Lock()
+		got = last
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(okBody))
 	}))
 	t.Cleanup(srv.Close)
-	return srv, func() map[string]json.RawMessage { return got }
+	return srv, func() map[string]json.RawMessage {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(got)
+	}
 }
 
 const openAIChatOK = `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`

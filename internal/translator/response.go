@@ -1,6 +1,8 @@
 package translator
 
 import (
+	"strings"
+
 	"github.com/crosslink/internal/domain"
 )
 
@@ -41,7 +43,7 @@ func OpenAIToAnthropic(resp *domain.OpenAIResponse, requestedModel string) (*dom
 		Role:         "assistant",
 		Content:      contentBlocks,
 		Model:        requestedModel,
-		StopReason:   finishReasonToStopReason(finishReason),
+		StopReason:   stopReasonFor(finishReason, len(toolCalls) > 0),
 		StopSequence: nil,
 		Usage:        buildAnthropicUsage(resp.Usage),
 	}, nil
@@ -66,14 +68,34 @@ func buildAnthropicUsage(u domain.OpenAIUsage) domain.AnthropicUsage {
 	if uncachedInput < 0 {
 		uncachedInput = 0
 	}
+	var details *domain.AnthropicOutputTokensDetails
+	if d := u.CompletionTokensDetails; d != nil {
+		details = outputTokensDetails(d.ReasoningTokens, u.CompletionTokens)
+	}
 	return domain.AnthropicUsage{
 		InputTokens:              uncachedInput,
 		OutputTokens:             u.CompletionTokens,
 		CacheReadInputTokens:     cacheRead,
 		CacheCreationInputTokens: cacheCreation,
 		CacheCreation:            u.AnthropicCacheCreation,
+		OutputTokensDetails:      details,
 		Iterations:               append([]domain.AnthropicUsageIteration(nil), u.AnthropicIterations...),
 	}
+}
+
+// outputTokensDetails is the Messages API usage.output_tokens_details for an
+// output-token total: thinking is the share an OpenAI-shaped usage reports as
+// completion_tokens_details.reasoning_tokens. Nil when there is none to
+// report. The share is capped at the total — the API documents thinking_tokens
+// as always ≤ output_tokens, whatever an upstream counted.
+func outputTokensDetails(thinking, outputTokens int) *domain.AnthropicOutputTokensDetails {
+	if thinking <= 0 {
+		return nil
+	}
+	if outputTokens > 0 && thinking > outputTokens {
+		thinking = outputTokens
+	}
+	return &domain.AnthropicOutputTokensDetails{ThinkingTokens: thinking}
 }
 
 func buildContentBlocks(text, reasoningContent string, toolCalls []domain.OpenAIToolCall) []domain.ContentBlock {
@@ -108,10 +130,11 @@ func buildContentBlocks(text, reasoningContent string, toolCalls []domain.OpenAI
 	return blocks
 }
 
-// jsonString returns the JSON string as-is, defaulting empty strings to "{}".
-// This ensures tool_use arguments always have a valid JSON object.
+// jsonString returns the JSON string as-is, defaulting to "{}" when it holds
+// no object — empty, or the literal null. A tool_use input always has to be
+// a JSON object.
 func jsonString(s string) []byte {
-	if s == "" {
+	if trimmed := strings.TrimSpace(s); trimmed == "" || trimmed == "null" {
 		return []byte("{}")
 	}
 	return []byte(s)

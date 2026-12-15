@@ -143,6 +143,12 @@ type AnthropicCacheCreation struct {
 	Ephemeral1hInputTokens int `json:"ephemeral_1h_input_tokens,omitempty"`
 }
 
+// AnthropicOutputTokensDetails is the Messages API usage.output_tokens_details:
+// a read-only breakdown of output_tokens by category.
+type AnthropicOutputTokensDetails struct {
+	ThinkingTokens int `json:"thinking_tokens"`
+}
+
 // AnthropicUsageIteration represents a single sampling/compaction iteration
 // entry in Anthropic Messages API usage.iterations (compact-2026-01-12).
 type AnthropicUsageIteration struct {
@@ -161,6 +167,12 @@ type AnthropicUsage struct {
 	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
 	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
 	ServiceTier              string                  `json:"service_tier,omitempty"`
+	// OutputTokensDetails decomposes OutputTokens — the Messages API
+	// usage.output_tokens_details: output_tokens stays the inclusive total,
+	// thinking_tokens is the share spent on reasoning. The OpenAI-shaped
+	// counterpart is completion_tokens_details.reasoning_tokens. Nil (omitted)
+	// when the upstream reported no reasoning share.
+	OutputTokensDetails *AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
 	// Iterations: on-demand compaction reports per-iteration usage entries here
 	// (e.g. [{"type":"compaction",...},{"type":"message",...}]). Top-level
 	// input_tokens/output_tokens exclude compaction iterations; billing sums

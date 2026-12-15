@@ -66,6 +66,9 @@ type ChatResult struct {
 	// CacheCreation1hTokens is the subset of CacheCreationTokens written with
 	// the 1-hour TTL (it takes the 1h write premium); 0 without a TTL split.
 	CacheCreation1hTokens int
+	// EngineCacheCreatedTokens is what the self-hosted engine's KV prefix
+	// cache wrote (vLLM created_cache_tokens). Recorded, never priced.
+	EngineCacheCreatedTokens int
 	// CachePricing is the executed mapping's prompt-cache pricing: the
 	// Anthropic-inbound default with the mapping's extra_config overrides
 	// applied, so the handler bills the route that actually served.
@@ -230,6 +233,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		CacheReadTokens:            domain.CacheReadTokensOf(openaiResp.Usage.PromptTokensDetails, openaiResp.Usage.PromptCacheHitTokens),
 		CacheCreationTokens:        openaiResp.Usage.CacheCreationTokens,
 		CacheCreation1hTokens:      cacheCreation1hTokens(openaiResp.Usage.AnthropicCacheCreation),
+		EngineCacheCreatedTokens:   openaiResp.Usage.CreatedCacheTokens(),
 		CachePricing:               CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
 		ProviderAccountID:          route.AccountID,
 		PlanOverflow:               result.PlanOverflow,
@@ -431,6 +435,7 @@ loop:
 		CacheReadTokens:            st.CacheReadTokens(),
 		CacheCreationTokens:        st.CacheCreationTokens(),
 		CacheCreation1hTokens:      st.CacheCreation1hTokens(),
+		EngineCacheCreatedTokens:   st.CreatedCacheTokens(),
 		CachePricing:               CachePricingOf(DefaultCachePricing("anthropic"), route.ExtraConfig),
 		ProviderAccountID:          route.AccountID,
 		PlanOverflow:               result.PlanOverflow,
@@ -447,7 +452,7 @@ func estimateInputTokens(req *domain.OpenAIRequest) int {
 		// content): counting that content again for role=tool double-counted it.
 		n += token.Estimate(domain.ContentText(msg.Content))
 		// Replayed reasoning is input the upstream reads as well.
-		n += token.Estimate(msg.ReasoningContent)
+		n += token.Estimate(msg.ReasoningText())
 		for _, tc := range msg.ToolCalls {
 			n += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
 		}
@@ -475,6 +480,9 @@ type StreamResult struct {
 	// CacheCreation1hTokens is the subset of CacheCreationTokens written with
 	// the 1-hour TTL (it takes the 1h write premium); 0 without a TTL split.
 	CacheCreation1hTokens int
+	// EngineCacheCreatedTokens is what the self-hosted engine's KV prefix
+	// cache wrote (vLLM created_cache_tokens). Recorded, never priced.
+	EngineCacheCreatedTokens int
 	// CachePricing is the executed mapping's prompt-cache pricing: the
 	// Anthropic-inbound default with the mapping's extra_config overrides
 	// applied, so the handler bills the route that actually served.

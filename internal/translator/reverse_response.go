@@ -35,7 +35,7 @@ func AnthropicToOpenAIResponse(resp *domain.AnthropicResponse) (*domain.OpenAIRe
 				Type: "function",
 				Function: domain.OpenAIFunctionCall{
 					Name:      block.Name,
-					Arguments: string(block.Input),
+					Arguments: toolCallArguments(block.Input),
 				},
 			})
 		default:
@@ -122,15 +122,23 @@ func translateAnthropicUsageToOpenAI(u domain.AnthropicUsage) domain.OpenAIUsage
 	if cacheRead > 0 {
 		details = &domain.PromptTokensDetails{CachedTokens: cacheRead}
 	}
+	// The reasoning share of output_tokens (Messages API
+	// usage.output_tokens_details.thinking_tokens) is what an OpenAI-shaped
+	// usage reports as completion_tokens_details.reasoning_tokens.
+	var completion *domain.CompletionTokensDetails
+	if d := u.OutputTokensDetails; d != nil && d.ThinkingTokens > 0 {
+		completion = &domain.CompletionTokensDetails{ReasoningTokens: d.ThinkingTokens}
+	}
 	return domain.OpenAIUsage{
-		PromptTokens:           promptTotal,
-		CompletionTokens:       outTokens,
-		TotalTokens:            promptTotal + outTokens,
-		PromptTokensDetails:    details,
-		CacheCreationTokens:    cacheCreation,
-		AnthropicCacheCreation: cacheCreationSplit,
-		AnthropicIterations:    append([]domain.AnthropicUsageIteration(nil), u.Iterations...),
-		AnthropicTopLevelUsage: topLevel,
+		PromptTokens:            promptTotal,
+		CompletionTokens:        outTokens,
+		CompletionTokensDetails: completion,
+		TotalTokens:             promptTotal + outTokens,
+		PromptTokensDetails:     details,
+		CacheCreationTokens:     cacheCreation,
+		AnthropicCacheCreation:  cacheCreationSplit,
+		AnthropicIterations:     append([]domain.AnthropicUsageIteration(nil), u.Iterations...),
+		AnthropicTopLevelUsage:  topLevel,
 	}
 }
 

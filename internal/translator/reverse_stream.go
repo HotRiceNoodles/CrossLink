@@ -14,6 +14,9 @@ type ReverseStreamTranslator struct {
 	outputTokens        int
 	cacheReadTokens     int
 	cacheCreationTokens int
+	// outputTokensDetails is the reasoning share of output_tokens reported so
+	// far (Messages API usage.output_tokens_details); nil until one arrives.
+	outputTokensDetails *domain.AnthropicOutputTokensDetails
 	cacheCreation       *domain.AnthropicCacheCreation
 	iterations          []domain.AnthropicUsageIteration
 	serviceTier         string
@@ -64,13 +67,14 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 			ID    string `json:"id"`
 			Model string `json:"model"`
 			Usage struct {
-				InputTokens              int                              `json:"input_tokens"`
-				OutputTokens             int                              `json:"output_tokens"`
-				CacheReadInputTokens     int                              `json:"cache_read_input_tokens"`
-				CacheCreationInputTokens int                              `json:"cache_creation_input_tokens"`
-				CacheCreation            *domain.AnthropicCacheCreation   `json:"cache_creation,omitempty"`
-				ServiceTier              string                           `json:"service_tier,omitempty"`
-				Iterations               []domain.AnthropicUsageIteration `json:"iterations,omitempty"`
+				InputTokens              int                                  `json:"input_tokens"`
+				OutputTokens             int                                  `json:"output_tokens"`
+				CacheReadInputTokens     int                                  `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int                                  `json:"cache_creation_input_tokens"`
+				CacheCreation            *domain.AnthropicCacheCreation       `json:"cache_creation,omitempty"`
+				ServiceTier              string                               `json:"service_tier,omitempty"`
+				OutputTokensDetails      *domain.AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
+				Iterations               []domain.AnthropicUsageIteration     `json:"iterations,omitempty"`
 			} `json:"usage"`
 		} `json:"message"`
 	}
@@ -86,6 +90,7 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 	t.cacheCreationTokens = evt.Message.Usage.CacheCreationInputTokens
 	t.cacheCreation = evt.Message.Usage.CacheCreation
 	t.serviceTier = evt.Message.Usage.ServiceTier
+	t.outputTokensDetails = evt.Message.Usage.OutputTokensDetails
 	if len(evt.Message.Usage.Iterations) > 0 {
 		t.iterations = append([]domain.AnthropicUsageIteration(nil), evt.Message.Usage.Iterations...)
 	}
@@ -100,6 +105,7 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 		CacheCreationInputTokens: t.cacheCreationTokens,
 		CacheCreation:            t.cacheCreation,
 		ServiceTier:              t.serviceTier,
+		OutputTokensDetails:      t.outputTokensDetails,
 		Iterations:               t.iterations,
 	})
 	chunk := &domain.OpenAIChunk{
@@ -110,14 +116,15 @@ func (t *ReverseStreamTranslator) handleMessageStart(data []byte) []domain.SSECh
 			{Index: 0, Delta: domain.OpenAIChunkDelta{Role: "assistant"}},
 		},
 		Usage: &domain.OpenAIChunkUsage{
-			PromptTokens:           oaiUsage.PromptTokens,
-			CompletionTokens:       oaiUsage.CompletionTokens,
-			TotalTokens:            oaiUsage.TotalTokens,
-			PromptTokensDetails:    oaiUsage.PromptTokensDetails,
-			CacheCreationTokens:    oaiUsage.CacheCreationTokens,
-			AnthropicCacheCreation: oaiUsage.AnthropicCacheCreation,
-			AnthropicIterations:    oaiUsage.AnthropicIterations,
-			AnthropicTopLevelUsage: oaiUsage.AnthropicTopLevelUsage,
+			PromptTokens:            oaiUsage.PromptTokens,
+			CompletionTokens:        oaiUsage.CompletionTokens,
+			CompletionTokensDetails: oaiUsage.CompletionTokensDetails,
+			TotalTokens:             oaiUsage.TotalTokens,
+			PromptTokensDetails:     oaiUsage.PromptTokensDetails,
+			CacheCreationTokens:     oaiUsage.CacheCreationTokens,
+			AnthropicCacheCreation:  oaiUsage.AnthropicCacheCreation,
+			AnthropicIterations:     oaiUsage.AnthropicIterations,
+			AnthropicTopLevelUsage:  oaiUsage.AnthropicTopLevelUsage,
 		},
 	}
 	return []domain.SSEChunk{{Chunk: chunk}}
@@ -314,12 +321,13 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 			StopReason string `json:"stop_reason"`
 		} `json:"delta"`
 		Usage struct {
-			InputTokens              *int                             `json:"input_tokens,omitempty"`
-			OutputTokens             *int                             `json:"output_tokens,omitempty"`
-			CacheReadInputTokens     *int                             `json:"cache_read_input_tokens,omitempty"`
-			CacheCreationInputTokens *int                             `json:"cache_creation_input_tokens,omitempty"`
-			CacheCreation            *domain.AnthropicCacheCreation   `json:"cache_creation,omitempty"`
-			Iterations               []domain.AnthropicUsageIteration `json:"iterations,omitempty"`
+			InputTokens              *int                                 `json:"input_tokens,omitempty"`
+			OutputTokens             *int                                 `json:"output_tokens,omitempty"`
+			CacheReadInputTokens     *int                                 `json:"cache_read_input_tokens,omitempty"`
+			CacheCreationInputTokens *int                                 `json:"cache_creation_input_tokens,omitempty"`
+			CacheCreation            *domain.AnthropicCacheCreation       `json:"cache_creation,omitempty"`
+			OutputTokensDetails      *domain.AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
+			Iterations               []domain.AnthropicUsageIteration     `json:"iterations,omitempty"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &evt); err != nil {
@@ -344,6 +352,9 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 	if evt.Usage.CacheCreation != nil {
 		t.cacheCreation = evt.Usage.CacheCreation
 	}
+	if evt.Usage.OutputTokensDetails != nil {
+		t.outputTokensDetails = evt.Usage.OutputTokensDetails
+	}
 	if len(evt.Usage.Iterations) > 0 {
 		t.iterations = append([]domain.AnthropicUsageIteration(nil), evt.Usage.Iterations...)
 	}
@@ -357,6 +368,7 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 		CacheCreationInputTokens: t.cacheCreationTokens,
 		CacheCreation:            t.cacheCreation,
 		ServiceTier:              t.serviceTier,
+		OutputTokensDetails:      t.outputTokensDetails,
 		Iterations:               t.iterations,
 	})
 
@@ -368,14 +380,15 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 			{Index: 0, FinishReason: &finishReason},
 		},
 		Usage: &domain.OpenAIChunkUsage{
-			PromptTokens:           oaiUsage.PromptTokens,
-			CompletionTokens:       oaiUsage.CompletionTokens,
-			TotalTokens:            oaiUsage.TotalTokens,
-			PromptTokensDetails:    oaiUsage.PromptTokensDetails,
-			CacheCreationTokens:    oaiUsage.CacheCreationTokens,
-			AnthropicCacheCreation: oaiUsage.AnthropicCacheCreation,
-			AnthropicIterations:    oaiUsage.AnthropicIterations,
-			AnthropicTopLevelUsage: oaiUsage.AnthropicTopLevelUsage,
+			PromptTokens:            oaiUsage.PromptTokens,
+			CompletionTokens:        oaiUsage.CompletionTokens,
+			CompletionTokensDetails: oaiUsage.CompletionTokensDetails,
+			TotalTokens:             oaiUsage.TotalTokens,
+			PromptTokensDetails:     oaiUsage.PromptTokensDetails,
+			CacheCreationTokens:     oaiUsage.CacheCreationTokens,
+			AnthropicCacheCreation:  oaiUsage.AnthropicCacheCreation,
+			AnthropicIterations:     oaiUsage.AnthropicIterations,
+			AnthropicTopLevelUsage:  oaiUsage.AnthropicTopLevelUsage,
 		},
 	}
 	return []domain.SSEChunk{{Chunk: chunk}}

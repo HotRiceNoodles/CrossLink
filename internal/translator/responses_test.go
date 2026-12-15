@@ -227,3 +227,28 @@ func TestResponsesStreamBuilder_FunctionCall(t *testing.T) {
 		t.Errorf("Finish should emit function_call_arguments.done")
 	}
 }
+
+// The engine KV prefix cache's write count rides the Responses usage for
+// observability and never reaches the client.
+func TestResponsesUsageFromOpenAI_CarriesEngineCacheCreatedTokensOffTheWire(t *testing.T) {
+	t.Parallel()
+
+	usage := ResponsesUsageFromOpenAI(domain.OpenAIUsage{PromptTokens: 10, CompletionTokens: 2, TotalTokens: 12,
+		PromptTokensDetails: &domain.PromptTokensDetails{CachedTokens: 7, CreatedCacheTokens: 2304}})
+	if usage.EngineCacheCreatedTokens != 2304 {
+		t.Errorf("EngineCacheCreatedTokens = %d, want 2304", usage.EngineCacheCreatedTokens)
+	}
+	wire, err := json.Marshal(usage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onWire map[string]any
+	if err := json.Unmarshal(wire, &onWire); err != nil {
+		t.Fatal(err)
+	}
+	// The standard fields are all the wire carries: three counts, plus the
+	// cache-read details because a read count was reported.
+	if _, leaked := onWire["engine_cache_created_tokens"]; leaked || len(onWire) != 4 {
+		t.Errorf("the count must stay off the Responses wire: %s", wire)
+	}
+}

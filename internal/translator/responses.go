@@ -183,8 +183,12 @@ func responsesInputToMessages(raw json.RawMessage) ([]domain.OpenAIMessage, erro
 			})
 			lastAssistant = nil
 		case "reasoning":
-			// dropped (best-effort; OpenAI has no standard reasoning input message)
-			lastAssistant = nil
+			// Dropped (best-effort; OpenAI has no standard reasoning input
+			// message). It does not end the assistant turn: the item sits
+			// before the call it belongs to, so one between two calls of the
+			// same turn must not split them into two assistant messages — the
+			// first would then reach the upstream without a tool message
+			// answering it.
 		}
 	}
 	return msgs, nil
@@ -320,6 +324,8 @@ func ResponsesUsageFromOpenAI(u domain.OpenAIUsage) domain.ResponsesUsage {
 		// 断点 D 修复(翻译半边):cache_creation 此前无域承载、无映射。
 		CacheCreationTokens:   u.CacheCreationTokens,
 		CacheCreation1hTokens: u.CacheCreation1hTokens(),
+		// Internal observability: what the engine's KV prefix cache wrote.
+		EngineCacheCreatedTokens: u.CreatedCacheTokens(),
 	}
 	// Prompt-cache reads are a subset of input_tokens in both protocols. The
 	// normalized read count covers the standard cached_tokens AND the DeepSeek

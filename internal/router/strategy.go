@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/crosslink/internal/admission"
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
@@ -84,6 +85,10 @@ type RouteCandidate struct {
 	// M3.2/P3 model-level extension controls (see RouteResult).
 	RequestOverrides  map[string]any
 	AllowedExtensions []string
+	// ThinkingDialect is the mapping's thinking_dialect (see RouteResult).
+	ThinkingDialect string
+	// ForwardTopK is the mapping's forward_top_k (see RouteResult).
+	ForwardTopK bool
 	// PlanConfig is the provider's plan-pool section, parsed once per resolve
 	// (see RouteResult).
 	PlanConfig *provider.PlanConfig
@@ -122,6 +127,8 @@ func candidateToRouteResult(c RouteCandidate) *RouteResult {
 		Modality:          c.Modality,
 		RequestOverrides:  c.RequestOverrides,
 		AllowedExtensions: c.AllowedExtensions,
+		ThinkingDialect:   c.ThinkingDialect,
+		ForwardTopK:       c.ForwardTopK,
 		PlanConfig:        c.PlanConfig,
 	}
 }
@@ -209,7 +216,59 @@ func ValidateModelExtensionConfig(raw json.RawMessage) error {
 	if err := validateFallbackModels(raw); err != nil {
 		return err
 	}
+	if err := validateThinkingDialect(raw); err != nil {
+		return err
+	}
+	if err := validateForwardTopK(raw); err != nil {
+		return err
+	}
 	return validateRetryConfig(raw)
+}
+
+// validateForwardTopK checks a mapping's forward_top_k (read by
+// parseExtraConfig): absent or null leaves it off; anything else must be a
+// boolean. Decoded as `any` for the same reason as validateRetryConfig.
+func validateForwardTopK(raw json.RawMessage) error {
+	var cfg struct {
+		ForwardTopK any `json:"forward_top_k"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil // unreachable with `any` fields; same lane rule as the caller
+	}
+	switch v := cfg.ForwardTopK.(type) {
+	case nil, bool:
+	default:
+		return fmt.Errorf("forward_top_k: must be a boolean (got %T)", v)
+	}
+	return nil
+}
+
+// validateThinkingDialect checks a mapping's thinking_dialect (read by
+// parseExtraConfig): absent, null or "" declares none; anything else must be
+// one of admission.ThinkingDialects. Decoded as `any` on purpose — the reason
+// is validateRetryConfig's: a typo must be refused, not silently ignored.
+func validateThinkingDialect(raw json.RawMessage) error {
+	var cfg struct {
+		ThinkingDialect any `json:"thinking_dialect"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil // unreachable with `any` fields; same lane rule as the caller
+	}
+	switch v := cfg.ThinkingDialect.(type) {
+	case nil:
+	case string:
+		if v != "" && !admission.ThinkingDialects[v] {
+			allowed := make([]string, 0, len(admission.ThinkingDialects))
+			for name := range admission.ThinkingDialects {
+				allowed = append(allowed, name)
+			}
+			sort.Strings(allowed)
+			return fmt.Errorf("thinking_dialect: %q is not a known thinking switch form (allowed: %s)", v, strings.Join(allowed, ", "))
+		}
+	default:
+		return fmt.Errorf("thinking_dialect: must be a string (got %T)", v)
+	}
+	return nil
 }
 
 // validateFallbackModels checks the cross-model fallback chain of a mapping's
@@ -432,6 +491,14 @@ type extraConfig struct {
 	// bills thinking tokens as output).
 	RequestOverrides  map[string]any `json:"request_overrides"`
 	AllowedExtensions []string       `json:"allowed_extensions"`
+	// ThinkingDialect: where the mapped upstream reads the thinking on/off
+	// switch (admission.ThinkingDialects); "" = none declared, and the client's
+	// thinking parameter travels as it came.
+	ThinkingDialect string `json:"thinking_dialect"`
+	// ForwardTopK: forward an Anthropic-inbound top_k to the upstream's
+	// OpenAI wire. Off by default — a strict OpenAI-compatible upstream
+	// refuses the parameter; a self-hosted engine such as vLLM takes it.
+	ForwardTopK bool `json:"forward_top_k"`
 	// Responses billing (方案 L2, docs/design/responses-billing-observability.md):
 	// service-tier price multipliers and per-call tool prices for /v1/responses
 	// settlement. Defaults are neutral (missing multiplier = 1.0, missing tool
@@ -459,6 +526,11 @@ func parseExtraConfig(raw json.RawMessage) extraConfig {
 		MaxBackoffMs: cfg.MaxBackoffMs,
 	})
 	cfg.NumRetries, cfg.BackoffType, cfg.InitialMs, cfg.MaxBackoffMs = rc.NumRetries, rc.BackoffType, rc.InitialMs, rc.MaxBackoffMs
+	// Same rule on read as on write: a row that predates the validation, or was
+	// edited by hand, declares no dialect rather than acting on an unknown one.
+	if !admission.ThinkingDialects[cfg.ThinkingDialect] {
+		cfg.ThinkingDialect = ""
+	}
 	return cfg
 }
 
