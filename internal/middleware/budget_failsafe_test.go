@@ -53,7 +53,7 @@ func expireCacheEntry(tc *TeamCache, id int64) {
 func TestBudgetFailSafe_ColdCacheDBDown_Rejects(t *testing.T) {
 	tc, oc, gdb := newFailSafeCaches(t)
 	sqlDB, _ := gdb.DB()
-	sqlDB.Close() // DB unreachable, cache EMPTY (true cold)
+	_ = sqlDB.Close() // DB unreachable, cache EMPTY (true cold)
 	if _, mode := tc.GetSafe(context.Background(), 701); mode != CacheModeUnavailable {
 		t.Fatalf("cold+down mode = %q, want unavailable (must fail closed)", mode)
 	}
@@ -69,7 +69,7 @@ func TestBudgetFailSafe_TTLExpiredDBDown_EnforcesOnLKG(t *testing.T) {
 	}
 	expireCacheEntry(tc, 701)
 	sqlDB, _ := gdb.DB()
-	sqlDB.Close()
+	_ = sqlDB.Close()
 	team, mode := tc.GetSafe(context.Background(), 701)
 	if mode != CacheModeStaleLKG {
 		t.Fatalf("expired+down mode = %q, want stale_lkg (keep enforcing)", mode)
@@ -87,7 +87,7 @@ func TestBudgetFailSafe_BeyondWindow_Unavailable(t *testing.T) {
 	tc.items[701].expiresAt = time.Now().Add(-(tc.staleWindow + tc.ttl + time.Minute))
 	tc.mu.Unlock()
 	sqlDB, _ := gdb.DB()
-	sqlDB.Close()
+	_ = sqlDB.Close()
 	if _, mode := tc.GetSafe(context.Background(), 701); mode != CacheModeUnavailable {
 		t.Fatalf("beyond-window mode = %q, want unavailable (revocation bound passed)", mode)
 	}
@@ -104,7 +104,7 @@ func TestBudgetFailSafe_TwoInstances_SharedLiveCountersUnderLKG(t *testing.T) {
 	expireCacheEntry(tc1, 701)
 	expireCacheEntry(tc2, 701)
 	sqlDB, _ := gdb.DB()
-	sqlDB.Close() // outage; both instances must keep enforcing on LKG
+	_ = sqlDB.Close() // outage; both instances must keep enforcing on LKG
 	for _, tc := range []*TeamCache{tc1, tc2} {
 		if _, mode := tc.GetSafe(context.Background(), 701); mode != CacheModeStaleLKG {
 			t.Fatal("instance not on LKG during outage")
@@ -158,7 +158,7 @@ func TestBudgetFailSafe_BeyondWindow_Typed503ThroughChain(t *testing.T) {
 	}
 	tc.mu.Unlock()
 	sqlDB, _ := gdb.DB()
-	sqlDB.Close()
+	_ = sqlDB.Close()
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()
@@ -177,5 +177,38 @@ func TestBudgetFailSafe_BeyondWindow_Typed503ThroughChain(t *testing.T) {
 	}
 	if body.Error.Type != "budget_metadata_unavailable" {
 		t.Fatalf("error.type = %q, want budget_metadata_unavailable", body.Error.Type)
+	}
+}
+
+// A budget lowered in the console takes effect on the next request, not when
+// the entry happens to expire: a fresh entry otherwise serves the old limit
+// for the whole TTL.
+func TestBudgetFailSafe_InvalidateRereadsTheTeam(t *testing.T) {
+	tc, _, gdb := newFailSafeCaches(t)
+
+	if team, mode := tc.GetSafe(context.Background(), 701); mode != CacheModeFresh || team.BudgetLimit != 100 {
+		t.Fatalf("first lookup = (%v, %q), want the team with limit 100, fresh", team, mode)
+	}
+	if err := gdb.Model(&model.Team{}).Where("id = ?", 701).Update("budget_limit", 10).Error; err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	// Without invalidation the cached limit stands.
+	if team, _ := tc.GetSafe(context.Background(), 701); team.BudgetLimit != 100 {
+		t.Fatalf("cached limit = %v, want 100: the row was changed behind a fresh entry", team.BudgetLimit)
+	}
+
+	tc.Invalidate(701)
+	team, mode := tc.GetSafe(context.Background(), 701)
+	if mode != CacheModeFresh || team == nil || team.BudgetLimit != 10 {
+		t.Fatalf("lookup after invalidate = (%v, %q), want the team with limit 10, fresh", team, mode)
+	}
+
+	// The snapshot went with the entry: with the DB down there is nothing left
+	// to enforce against, which is the fail-closed answer, not the old limit.
+	sqlDB, _ := gdb.DB()
+	_ = sqlDB.Close()
+	tc.Invalidate(701)
+	if team, mode := tc.GetSafe(context.Background(), 701); mode != CacheModeUnavailable || team != nil {
+		t.Fatalf("invalidate + db down = (%v, %q), want (nil, unavailable)", team, mode)
 	}
 }

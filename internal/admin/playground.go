@@ -264,6 +264,8 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	chatExtra := &playgroundUsageExtra{
 		ReasoningTokens:       reasoningTokensOf(resp.Usage.CompletionTokensDetails),
 		CacheCreation1hTokens: resp.Usage.CacheCreation1hTokens(),
+		// What the engine's KV prefix cache wrote: recorded, never priced.
+		EngineCacheCreatedTokens: resp.Usage.CreatedCacheTokens(),
 	}
 
 	// Response-side guardrail check
@@ -456,7 +458,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 		defer result.CancelStream()
 	}
 
-	var inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h, reasoningTokens int
+	var inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h, reasoningTokens, engineCacheCreated int
 	var outputEstimate int
 	var modelRespBuf strings.Builder
 	var gotDone bool
@@ -474,6 +476,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			outputTokens = accUsage.CompletionTokens
 			cacheRead, cacheCreation = accUsage.CacheReadTokens(), accUsage.CacheCreationTokens
 			cacheCreation1h = accUsage.CacheCreation1hTokens()
+			engineCacheCreated = accUsage.CreatedCacheTokens()
 			if accUsage.CompletionTokensDetails != nil {
 				reasoningTokens = accUsage.CompletionTokensDetails.ReasoningTokens
 			}
@@ -531,7 +534,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
 				_, _, grTrunc := guardrailContext(c)
 				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
-					&playgroundUsageExtra{ReasoningTokens: reasoningTokens},
+					&playgroundUsageExtra{ReasoningTokens: reasoningTokens, EngineCacheCreatedTokens: engineCacheCreated},
 					result.Route, pn, time.Since(start).Milliseconds(), result.FallbackCount, totalRetries,
 					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String())
 				return
@@ -639,7 +642,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc,
-		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h},
+		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h, EngineCacheCreatedTokens: engineCacheCreated},
 		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
 }
 
@@ -721,6 +724,7 @@ func (h *PlaygroundHandler) logUsage(
 	if extra != nil {
 		entry.ReasoningTokens = extra.ReasoningTokens
 		entry.CacheCreation1hTokens = extra.CacheCreation1hTokens
+		entry.EngineCacheCreatedTokens = extra.EngineCacheCreatedTokens
 		entry.ServiceTier = extra.ServiceTier
 		entry.ToolsUsed = extra.ToolsUsed
 	}

@@ -315,13 +315,15 @@ func TestAdmit_BetaTokensCarried(t *testing.T) {
 func TestProtocolExtensionsClone(t *testing.T) {
 	t.Parallel()
 	env := &domain.ProtocolExtensions{
-		SourceProtocol: "anthropic",
-		Params:         map[string]json.RawMessage{"sampling.top_k": json.RawMessage(`40`)},
-		Headers:        map[string]string{"anthropic-beta": "x"},
-		RawParams:      map[string]json.RawMessage{"context_management": json.RawMessage(`{"edits":[]}`)},
-		NestedParams:   map[string]bool{"output_config.task_budget": true},
+		SourceProtocol:  "anthropic",
+		Params:          map[string]json.RawMessage{"sampling.top_k": json.RawMessage(`40`)},
+		Headers:         map[string]string{"anthropic-beta": "x"},
+		RawParams:       map[string]json.RawMessage{"context_management": json.RawMessage(`{"edits":[]}`)},
+		NestedParams:    map[string]bool{"output_config.task_budget": true},
+		ThinkingDialect: "chat_template_kwargs.thinking",
 	}
 	cp := env.Clone()
+	cp.ThinkingDialect = ""
 	cp.Params["sampling.top_k"] = json.RawMessage(`999`)
 	cp.Headers["anthropic-beta"] = "y"
 	cp.RawParams["context_management"] = json.RawMessage(`{}`)
@@ -330,7 +332,8 @@ func TestProtocolExtensionsClone(t *testing.T) {
 	cp.NestedParams["reasoning.summary"] = true
 	if string(env.Params["sampling.top_k"]) != "40" || env.Headers["anthropic-beta"] != "x" ||
 		string(env.RawParams["context_management"]) != `{"edits":[]}` || len(env.RawParams) != 1 ||
-		!env.NestedParams["output_config.task_budget"] || len(env.NestedParams) != 1 {
+		!env.NestedParams["output_config.task_budget"] || len(env.NestedParams) != 1 ||
+		env.ThinkingDialect != "chat_template_kwargs.thinking" {
 		t.Fatal("Clone must deep-copy maps — mutating the copy must not leak into the original")
 	}
 	var nilEnv *domain.ProtocolExtensions

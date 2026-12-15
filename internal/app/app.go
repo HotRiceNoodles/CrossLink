@@ -398,6 +398,8 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		DebugStore:     debugStore,
 		Crypto:         cryptoProvider,
 		OrgCache:       orgCache,
+		TeamCache:      teamCache,
+		ProjectCache:   projectCache,
 		DataLensStore:  dataLensStore,
 		DataLensRepo:   repos.DataLensRepo,
 		DataLensAggSvc: svcs.DataLensAggSvc,

@@ -61,6 +61,13 @@ func (p *pgReasoningProvider) StreamChat(_ context.Context, _ *domain.OpenAIRequ
 // (0.01 in / 0.03 out per 1K, cache reads at 0.5x).
 func runReasoningPlayground(t *testing.T, stream bool) (*gorm.DB, *gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
+	return runPlaygroundChatWith(t, stream, &pgReasoningProvider{pgStreamProvider{name: "fake"}})
+}
+
+// runPlaygroundChatWith is runReasoningPlayground with the provider of the
+// caller's choice, on the same mapping.
+func runPlaygroundChatWith(t *testing.T, stream bool, p provider.Provider) (*gorm.DB, *gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
@@ -71,7 +78,7 @@ func runReasoningPlayground(t *testing.T, stream bool) (*gorm.DB, *gin.Context, 
 	sqlDB.SetMaxOpenConns(1)
 
 	reg := provider.NewRegistry()
-	reg.Register("fake", &pgReasoningProvider{pgStreamProvider{name: "fake"}})
+	reg.Register("fake", p)
 	resolver := router.NewResolver(reg, &pgCacheModelRepo{extra: `{"cache_read_multiplier":0.5}`}, nil, map[router.StrategyName]router.RoutingStrategy{
 		router.StrategyWeightedRandom: &router.WeightedRandomStrategy{},
 	}, nil, nil, nil, nil)

@@ -52,7 +52,7 @@ func TestProjectCache_FreshStaleUnavailable(t *testing.T) {
 	// Expired, DB down, snapshot recent: last known good is still enforced.
 	expireProjectEntry(pc, 801)
 	sqlDB, _ := gdb.DB()
-	_ = sqlDB.Close() // test teardown
+	_ = sqlDB.Close()
 	project, mode = pc.GetSafe(context.Background(), 801)
 	if mode != CacheModeStaleLKG || project == nil || project.BudgetLimit != 100 {
 		t.Fatalf("expired + db down = (%v, %q), want the snapshot, stale_lkg", project, mode)
@@ -71,5 +71,39 @@ func TestProjectCache_MissingProjectIsAnAnswer(t *testing.T) {
 	// A key may still point at a deleted project; that is not an outage.
 	if project, mode := pc.GetSafe(context.Background(), 999); mode != CacheModeFresh || project != nil {
 		t.Fatalf("missing project = (%v, %q), want (nil, fresh)", project, mode)
+	}
+}
+
+// A quota lowered in the console takes effect on the next request, not when
+// the entry happens to expire: a fresh entry otherwise serves the old limit
+// for the whole TTL.
+func TestProjectCache_InvalidateRereadsTheRow(t *testing.T) {
+	t.Parallel()
+	pc, gdb := newProjectCacheForTest(t)
+
+	if project, mode := pc.GetSafe(context.Background(), 801); mode != CacheModeFresh || project.TokenQuotaLimit != 5000 {
+		t.Fatalf("first lookup = (%v, %q), want the row with quota 5000, fresh", project, mode)
+	}
+	if err := gdb.Model(&model.Project{}).Where("id = ?", 801).Update("token_quota_limit", 100).Error; err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	// Without invalidation the cached limit stands.
+	if project, _ := pc.GetSafe(context.Background(), 801); project.TokenQuotaLimit != 5000 {
+		t.Fatalf("cached limit = %d, want 5000: the row was changed behind a fresh entry", project.TokenQuotaLimit)
+	}
+
+	pc.Invalidate(801)
+	project, mode := pc.GetSafe(context.Background(), 801)
+	if mode != CacheModeFresh || project == nil || project.TokenQuotaLimit != 100 {
+		t.Fatalf("lookup after invalidate = (%v, %q), want the row with quota 100, fresh", project, mode)
+	}
+
+	// The snapshot went with the entry: with the DB down there is nothing left
+	// to enforce against, which is the fail-closed answer, not the old limit.
+	sqlDB, _ := gdb.DB()
+	_ = sqlDB.Close()
+	pc.Invalidate(801)
+	if project, mode := pc.GetSafe(context.Background(), 801); mode != CacheModeUnavailable || project != nil {
+		t.Fatalf("invalidate + db down = (%v, %q), want (nil, unavailable)", project, mode)
 	}
 }

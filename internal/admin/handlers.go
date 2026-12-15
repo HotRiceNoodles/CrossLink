@@ -134,7 +134,7 @@ func ProvideAdminHandlers(deps *AdminDeps) *AdminHandlers {
 		Readiness:     NewReadinessHandler(readiness),
 		Setup:         NewSetupHandler(deps.DB, deps.AuditSvc),
 		SsrfAllowlist: NewSsrfAllowlistHandler(deps.SsrfAllowlist, adminReauth, deps.Repos.UserRepo, deps.AuditSvc),
-		Perms:         GetPermissionsHandler(deps.Repos.RoleRepo, readiness),
+		Perms:         GetPermissionsHandlerWith(deps.Repos.RoleRepo, readiness, deps.Repos.TeamRepo, deps.Repos.OrgRepo),
 	}
 	// Runtime settings provider (may be nil in handler-level tests). Wired
 	// via setter to keep NewSystemHandler's signature stable for the

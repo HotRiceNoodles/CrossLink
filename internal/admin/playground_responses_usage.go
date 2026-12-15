@@ -26,7 +26,11 @@ type pgResponsesUsage struct {
 	inputTokens, outputTokens                 int
 	cacheRead, cacheCreation, cacheCreation1h int
 	reasoningTokens                           int
-	billing                                   service.ResponsesBilling
+	// engineCacheCreated is what the engine's KV prefix cache wrote (vLLM
+	// created_cache_tokens); read on the translated paths, where the upstream
+	// speaks chat completions. Recorded, never priced.
+	engineCacheCreated int
+	billing            service.ResponsesBilling
 }
 
 // playgroundUsageExtra is the Responses observability the gateway's usage row
@@ -36,6 +40,8 @@ type playgroundUsageExtra struct {
 	CacheCreation1hTokens int
 	ServiceTier           string
 	ToolsUsed             datatypes.JSON
+	// EngineCacheCreatedTokens rides the chat paths too (see logUsage).
+	EngineCacheCreatedTokens int
 }
 
 type pgResponsesUsageJSON struct {
@@ -90,11 +96,12 @@ func pgResponsesUsageFromPayload(payload []byte) (pgResponsesUsage, bool) {
 // Anthropic-protocol cache writes as free on the translated path.
 func pgResponsesUsageFromTranslated(r *domain.ResponsesResponse, body []byte) pgResponsesUsage {
 	usage := pgResponsesUsage{measured: true,
-		inputTokens:     r.Usage.InputTokens,
-		outputTokens:    r.Usage.OutputTokens,
-		cacheCreation:   r.Usage.CacheCreationTokens,
-		cacheCreation1h: r.Usage.CacheCreation1hTokens,
-		reasoningTokens: 0,
+		inputTokens:        r.Usage.InputTokens,
+		outputTokens:       r.Usage.OutputTokens,
+		cacheCreation:      r.Usage.CacheCreationTokens,
+		cacheCreation1h:    r.Usage.CacheCreation1hTokens,
+		engineCacheCreated: r.Usage.EngineCacheCreatedTokens,
+		reasoningTokens:    0,
 	}
 	if r.Usage.InputTokensDetails != nil {
 		usage.cacheRead = r.Usage.InputTokensDetails.CachedTokens
@@ -113,12 +120,13 @@ func pgResponsesUsageFromChunkUsage(u *domain.OpenAIChunkUsage) pgResponsesUsage
 		return pgResponsesUsage{}
 	}
 	usage := pgResponsesUsage{measured: true,
-		inputTokens:     u.PromptTokens,
-		outputTokens:    u.CompletionTokens,
-		cacheRead:       u.CacheReadTokens(),
-		cacheCreation:   u.CacheCreationTokens,
-		cacheCreation1h: u.CacheCreation1hTokens(),
-		reasoningTokens: 0,
+		inputTokens:        u.PromptTokens,
+		outputTokens:       u.CompletionTokens,
+		cacheRead:          u.CacheReadTokens(),
+		cacheCreation:      u.CacheCreationTokens,
+		cacheCreation1h:    u.CacheCreation1hTokens(),
+		engineCacheCreated: u.CreatedCacheTokens(),
+		reasoningTokens:    0,
 	}
 	if u.CompletionTokensDetails != nil {
 		usage.reasoningTokens = u.CompletionTokensDetails.ReasoningTokens
@@ -156,5 +164,6 @@ func priceResponsesUsage(c *gin.Context, rawBody []byte, route *router.RouteResu
 	}{ResponsesBilling: billing, Cost: &cost})
 	c.Set("cost", cost.TotalCost)
 	return &service.CacheCost{Full: cost.TokenCost*cost.TierMult + discount, Cost: cost.TotalCost, Discount: discount},
-		&playgroundUsageExtra{ReasoningTokens: u.reasoningTokens, CacheCreation1hTokens: u.cacheCreation1h, ServiceTier: billing.ServiceTier, ToolsUsed: tools}
+		&playgroundUsageExtra{ReasoningTokens: u.reasoningTokens, CacheCreation1hTokens: u.cacheCreation1h, ServiceTier: billing.ServiceTier, ToolsUsed: tools,
+			EngineCacheCreatedTokens: u.engineCacheCreated}
 }

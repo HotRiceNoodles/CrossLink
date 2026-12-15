@@ -4,6 +4,7 @@ package admin
 // clear the cookie and nothing on the server ever invalidated a token.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -340,4 +341,150 @@ func TestJWTAuth_PreVersionTokensKeepWorking(t *testing.T) {
 
 	require.NoError(t, BumpTokenVersion(context.Background(), e.db, e.user.ID))
 	assert.Equal(t, http.StatusUnauthorized, serveWith(e.router, legacy).Code)
+}
+
+// A page reload restores the session from /auth/permissions alone, so this
+// response is where the console learns which team and organization it is in.
+// team_id 0 is an answer in itself: the caller is in no team, and usage is
+// empty for that reason.
+func TestPermissions_ReportTeamAndOrganization(t *testing.T) {
+	t.Parallel()
+	e := newRevocationEnv(t)
+	require.NoError(t, e.db.AutoMigrate(&model.Team{}, &model.TeamMember{}, &model.Organization{}, &model.OrgMember{}, &model.RolePermission{}))
+
+	// The platform admin is resolved to no team and no organization by rule.
+	memberRole := model.Role{Name: model.RoleMember}
+	require.NoError(t, e.db.Create(&memberRole).Error)
+	member := &model.User{Username: "bob", PasswordHash: "x", DisplayName: "bob", RoleID: memberRole.ID, Status: 1}
+	require.NoError(t, e.db.Create(member).Error)
+	team := &model.Team{Name: "platform-team", DisplayName: "平台组", OrgID: teamOrgID(31)}
+	require.NoError(t, e.db.Create(team).Error)
+	require.NoError(t, e.db.Create(&model.TeamMember{TeamID: team.ID, UserID: member.ID, Role: "member"}).Error)
+	org := &model.Organization{Name: "acme", DisplayName: "云启智能", Status: 1}
+	require.NoError(t, e.db.Create(org).Error)
+	require.NoError(t, e.db.Create(&model.OrgMember{OrgID: org.ID, UserID: member.ID, Role: "member"}).Error)
+
+	permissionsRoute := func(teamRepo *repository.TeamRepo, orgRepo *repository.OrgRepo) {
+		e.router.GET("/admin/api/auth/permissions",
+			JWTAuthMiddlewareWithRevocation(revocationTestCfg, e.db, e.cp, e.rdb),
+			GetPermissionsHandlerWith(repository.NewRoleRepo(e.db), nil, teamRepo, orgRepo))
+	}
+	ask := func(token string) map[string]any {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/permissions", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		e.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp.Data
+	}
+
+	permissionsRoute(repository.NewTeamRepo(e.db), repository.NewOrgRepo(e.db))
+
+	memberToken, err := GenerateToken(member, model.RoleMember, team.ID, org.ID, "member", revocationTestCfg, e.cp)
+	require.NoError(t, err)
+	data := ask(memberToken)
+	assert.Equal(t, float64(team.ID), data["team_id"])
+	assert.Equal(t, "平台组", data["team_name"])
+	assert.Equal(t, float64(org.ID), data["org_id"])
+	assert.Equal(t, "云启智能", data["org_name"])
+
+	// No team and no organization: the ids say so, the names are empty.
+	data = ask(e.session)
+	assert.Zero(t, data["team_id"])
+	assert.Empty(t, data["team_name"])
+	assert.Zero(t, data["org_id"])
+	assert.Empty(t, data["org_name"])
+}
+
+// teamOrgID is for the OrgID column of a team fixture. It is not ptrInt64:
+// the commercial overlay adds a helper of that name to this package.
+func teamOrgID(v int64) *int64 { return &v }
+
+// Without the name lookups (handler-level wiring, older tests) the ids are
+// still reported: the scope is known even when the name is not.
+func TestPermissions_IdsWithoutNameLookups(t *testing.T) {
+	t.Parallel()
+	e := newRevocationEnv(t)
+	require.NoError(t, e.db.AutoMigrate(&model.Team{}, &model.TeamMember{}, &model.Organization{}, &model.OrgMember{}, &model.RolePermission{}))
+	memberRole := model.Role{Name: model.RoleMember}
+	require.NoError(t, e.db.Create(&memberRole).Error)
+	member := &model.User{Username: "carol", PasswordHash: "x", DisplayName: "carol", RoleID: memberRole.ID, Status: 1}
+	require.NoError(t, e.db.Create(member).Error)
+	team := &model.Team{Name: "solo-team", DisplayName: "独立组", OrgID: teamOrgID(32)}
+	require.NoError(t, e.db.Create(team).Error)
+	require.NoError(t, e.db.Create(&model.TeamMember{TeamID: team.ID, UserID: member.ID, Role: "member"}).Error)
+	e.router.GET("/admin/api/auth/permissions",
+		JWTAuthMiddlewareWithRevocation(revocationTestCfg, e.db, e.cp, e.rdb),
+		GetPermissionsHandler(repository.NewRoleRepo(e.db), nil))
+
+	token, err := GenerateToken(member, model.RoleMember, team.ID, 0, "", revocationTestCfg, e.cp)
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/permissions", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	e.router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var resp struct {
+		Data struct {
+			TeamID   int64  `json:"team_id"`
+			TeamName string `json:"team_name"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, team.ID, resp.Data.TeamID)
+	assert.Empty(t, resp.Data.TeamName)
+}
+
+// The login response carries the team as well, the same fields /auth/permissions
+// reports: the console reads the scope from whichever of the two created the
+// session, so both have to say.
+func TestLogin_ResponseCarriesTheTeam(t *testing.T) {
+	t.Parallel()
+	e := newRevocationEnv(t)
+	require.NoError(t, e.db.AutoMigrate(&model.Team{}, &model.TeamMember{}, &model.Organization{}, &model.OrgMember{}, &model.RolePermission{}))
+	memberRole := model.Role{Name: model.RoleMember}
+	require.NoError(t, e.db.Create(&memberRole).Error)
+	member := &model.User{Username: "dave", PasswordHash: e.user.PasswordHash, DisplayName: "dave", RoleID: memberRole.ID, Status: 1}
+	require.NoError(t, e.db.Create(member).Error)
+	team := &model.Team{Name: "login-team", DisplayName: "登录组", OrgID: teamOrgID(33)}
+	require.NoError(t, e.db.Create(team).Error)
+	require.NoError(t, e.db.Create(&model.TeamMember{TeamID: team.ID, UserID: member.ID, Role: "member"}).Error)
+	org := &model.Organization{Name: "login-org", DisplayName: "登录组织", Status: 1}
+	require.NoError(t, e.db.Create(org).Error)
+	require.NoError(t, e.db.Create(&model.OrgMember{OrgID: org.ID, UserID: member.ID, Role: "member"}).Error)
+
+	e.router.POST("/admin/api/auth/login", LoginHandler(
+		repository.NewUserRepo(e.db), repository.NewTeamRepo(e.db), repository.NewRoleRepo(e.db),
+		repository.NewOrgRepo(e.db), revocationTestCfg, nil, e.cp, nil, nil))
+
+	as := func(username string) map[string]any {
+		w := httptest.NewRecorder()
+		body, err := json.Marshal(map[string]any{"username": username, "password": "old-pass-1234"})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		e.router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var resp struct {
+			Data struct {
+				User map[string]any `json:"user"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp.Data.User
+	}
+
+	user := as("dave")
+	assert.Equal(t, float64(team.ID), user["team_id"])
+	assert.Equal(t, "登录组", user["team_name"])
+	assert.Equal(t, "登录组织", user["org_name"])
+
+	// The platform admin belongs to no team: 0 and no name, never another user's.
+	user = as("alice")
+	assert.Zero(t, user["team_id"])
+	assert.Empty(t, user["team_name"])
 }

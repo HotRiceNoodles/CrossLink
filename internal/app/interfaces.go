@@ -61,7 +61,9 @@ type AppDeps struct {
 	DebugStore     *debug.Store
 	Crypto         crypto.CryptoProvider
 	OrgCache       *middleware.OrgCache
-	AuditSvc       *service.AuditService // set by commercial ExtraPublicRoutes; nil in Community
+	TeamCache      *middleware.TeamCache    // budget / rate-limit / attribution metadata of teams
+	ProjectCache   *middleware.ProjectCache // budget and token quota of projects
+	AuditSvc       *service.AuditService    // set by commercial ExtraPublicRoutes; nil in Community
 	VideoTaskSvc   *service.VideoTaskService
 	DataLensStore  repository.MetricsStore
 	DataLensRepo   *repository.DataLensRepository

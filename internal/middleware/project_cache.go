@@ -114,6 +114,16 @@ func (pc *ProjectCache) SetTTL(d time.Duration) {
 	pc.mu.Unlock()
 }
 
+// Invalidate drops a project's entry so the next lookup re-reads the row: a
+// change to its budget or token quota then takes effect on this instance at
+// once instead of when the entry expires. See TeamCache.Invalidate for why the
+// last-known-good snapshot goes with it.
+func (pc *ProjectCache) Invalidate(projectID int64) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	delete(pc.items, projectID)
+}
+
 // GetSafe mirrors TeamCache.GetSafe. A missing project returns (nil,
 // CacheModeFresh): the lookup succeeded and there is nothing to enforce.
 func (pc *ProjectCache) GetSafe(ctx context.Context, projectID int64) (project *model.Project, mode string) {

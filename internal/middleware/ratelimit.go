@@ -206,6 +206,7 @@ func estimateTokens(c *gin.Context) int {
 		Messages []struct {
 			Content          json.RawMessage `json:"content"`
 			ReasoningContent string          `json:"reasoning_content"`
+			Reasoning        string          `json:"reasoning"` // the same text under newer vLLM builds' name
 			ToolCalls        []struct {
 				Function struct {
 					Arguments string `json:"arguments"`
@@ -226,7 +227,7 @@ func estimateTokens(c *gin.Context) int {
 	total += estimateContentTokens(probe.System)
 	for _, m := range probe.Messages {
 		total += estimateContentTokens(m.Content)
-		total += token.Estimate(m.ReasoningContent)
+		total += token.Estimate(m.ReasoningContent) + token.Estimate(m.Reasoning)
 		for _, tc := range m.ToolCalls {
 			total += token.Estimate(tc.Function.Arguments)
 		}

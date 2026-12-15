@@ -173,3 +173,15 @@ func (tc *TeamCache) SetTTL(d time.Duration) {
 	tc.ttl = d
 	tc.mu.Unlock()
 }
+
+// Invalidate drops a team's entry so the next lookup re-reads the row. Called
+// after a write that changes what the gateway enforces against — budget,
+// period, rate limits, cost center — so the change takes effect on this
+// instance at once instead of when the entry expires. Deleting the entry also
+// drops its last-known-good snapshot: right after a write the row is known to
+// be there, so nothing is lost.
+func (tc *TeamCache) Invalidate(teamID int64) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	delete(tc.items, teamID)
+}

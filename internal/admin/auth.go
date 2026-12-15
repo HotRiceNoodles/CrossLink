@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -37,6 +38,7 @@ type loginResult struct {
 	Token       string
 	RoleName    string
 	TeamID      int64
+	TeamName    string
 	OrgID       int64
 	OrgName     string
 	OrgRole     string
@@ -63,10 +65,15 @@ func resolveLoginResponse(c *gin.Context, user *model.User,
 
 	// Resolve team ID for JWT claim (skip for admin)
 	var teamID int64
+	var teamName string
 	if roleName != model.RoleAdmin {
 		teams, _ := teamRepo.ListByUserID(c.Request.Context(), user.ID)
 		if len(teams) > 0 {
 			teamID = teams[0].ID
+			teamName = teams[0].DisplayName
+			if teamName == "" {
+				teamName = teams[0].Name
+			}
 		}
 	}
 
@@ -102,6 +109,7 @@ func resolveLoginResponse(c *gin.Context, user *model.User,
 		Token:       token,
 		RoleName:    roleName,
 		TeamID:      teamID,
+		TeamName:    teamName,
 		OrgID:       orgID,
 		OrgName:     orgName,
 		OrgRole:     orgRole,
@@ -586,6 +594,8 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 					"org_id":                result.OrgID,
 					"org_name":              result.OrgName,
 					"org_role":              result.OrgRole,
+					"team_id":               result.TeamID,
+					"team_name":             result.TeamName,
 					"force_password_change": user.ForcePasswordChange,
 				},
 				"permissions":  result.Permissions,
@@ -726,7 +736,30 @@ func isAdminUser(u *model.User) bool {
 	return u.Role.ID != 0 && u.Role.Name == model.RoleAdmin
 }
 
+// teamNamer and orgNamer narrow what the names need from the repositories.
+type teamNamer interface {
+	GetByID(ctx context.Context, id int64) (*model.Team, error)
+}
+
+type orgNamer interface {
+	GetByID(ctx context.Context, id int64) (*model.Organization, error)
+}
+
+// GetPermissionsHandler answers GET /auth/permissions without the team and
+// organization names; GetPermissionsHandlerWith is the one the server wires.
 func GetPermissionsHandler(roleRepo *repository.RoleRepo, readiness *ReadinessChecker) gin.HandlerFunc {
+	return GetPermissionsHandlerWith(roleRepo, readiness, nil, nil)
+}
+
+// GetPermissionsHandlerWith answers GET /auth/permissions. Beside the actions
+// it reports the team and organization the request resolved to. A page reload
+// restores the session from this endpoint alone, so it is the one place the
+// console can learn which team it is in: team_id 0 means the caller is in no
+// team, and the console then says why the usage pages are empty. The
+// organization name lets the switcher label the current organization for a
+// member, who has no permission to list organizations. Names are left out when
+// a lookup fails: the ids still say what the scope is.
+func GetPermissionsHandlerWith(roleRepo *repository.RoleRepo, readiness *ReadinessChecker, teamRepo teamNamer, orgRepo orgNamer) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		roleID := GetRoleID(c)
 		dbActions, err := roleRepo.GetPermissions(c.Request.Context(), roleID)
@@ -735,12 +768,34 @@ func GetPermissionsHandler(roleRepo *repository.RoleRepo, readiness *ReadinessCh
 			return
 		}
 		perms := license.EffectiveActions(dbActions)
+		teamID, teamName := GetTeamID(c), ""
+		if teamID > 0 && teamRepo != nil {
+			if team, err := teamRepo.GetByID(c.Request.Context(), teamID); err == nil && team != nil {
+				teamName = team.DisplayName
+				if teamName == "" {
+					teamName = team.Name
+				}
+			}
+		}
+		orgID, orgName := GetOrgID(c), ""
+		if orgID > 0 && orgRepo != nil {
+			if org, err := orgRepo.GetByID(c.Request.Context(), orgID); err == nil && org != nil {
+				orgName = org.DisplayName
+				if orgName == "" {
+					orgName = org.Name
+				}
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"data": gin.H{
 				"permissions":           perms,
 				"tier":                  license.G().CurrentTier(),
 				"setup_needed":          readiness != nil && readiness.SetupNeeded(c.Request.Context()),
 				"force_password_change": c.GetBool("force_password_change"),
+				"team_id":               teamID,
+				"team_name":             teamName,
+				"org_id":                orgID,
+				"org_name":              orgName,
 			},
 		})
 	}
@@ -980,6 +1035,8 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 					"org_id":       result.OrgID,
 					"org_name":     result.OrgName,
 					"org_role":     result.OrgRole,
+					"team_id":      result.TeamID,
+					"team_name":    result.TeamName,
 				},
 				"permissions":           result.Permissions,
 				"tier":                  result.Tier,

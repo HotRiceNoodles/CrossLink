@@ -96,6 +96,10 @@ func TestInstallSummary_DeclaredCurrencyIsNotLocked(t *testing.T) {
 // Once the write-once row exists the summary shows the DB value and says so.
 func TestInstallSummary_LockedCurrencyComesFromDatabase(t *testing.T) {
 	h := newSummaryHandler(t)
+	// The refresh below moves the process-level currency to the row's. Put it
+	// back: the package's parallel tests read the default once they resume, and
+	// under -shuffle this is as likely as not the last write before they do.
+	t.Cleanup(func() { settings.SetPlatformCurrency(settings.CurrencyCNY) })
 	require.NoError(t, h.db.Create(&model.SystemSetting{
 		Key: "billing_currency", Value: "USD", UpdatedAt: time.Now().UTC(),
 	}).Error)
