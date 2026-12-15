@@ -137,6 +137,52 @@ func runDailyHourlySeam(t *testing.T, pg *dialecttest.PGDB, zone string) {
 	assert.Equal(t, float64(100*oldDays), got, "%s: only the range's days, from the daily table", zone)
 }
 
+// A bucket reaches the client in the statistics time zone. Buckets are cut in
+// that zone, but a driver hands a timestamptz back in the process's own zone:
+// before scanMaps moved it, a server running in UTC labelled the Shanghai day
+// 12-13 as 2026-12-12T16:00, and a console taking the UTC date showed the day
+// before. The zone here is never the process's own, so the test fails wherever
+// it runs.
+func TestQuery_TimeBucket_IsInTheStatisticsZone(t *testing.T) {
+	pg := dialecttest.PG(t)
+	_, offset := time.Now().Zone()
+	zone := "Asia/Shanghai"
+	if offset == 8*60*60 {
+		zone = "America/Los_Angeles"
+	}
+	db := openInZone(t, pg, zone)
+	loc, err := time.LoadLocation(zone)
+	require.NoError(t, err)
+	// The server pins the zone DataLens buckets are cut in: the one the
+	// session was opened in.
+	repository.SetStatsLocation(loc)
+	t.Cleanup(func() { repository.SetStatsLocation(nil) })
+
+	org := int64(78)
+	require.NoError(t, db.Exec("DELETE FROM datalens_hourly_metrics WHERE org_id = ?", org).Error)
+	require.NoError(t, db.Exec("DELETE FROM datalens_daily_metrics WHERE org_id = ?", org).Error)
+	// This hour, read from the hourly table: a day query takes today from it.
+	hour := time.Now().UTC().Truncate(time.Hour)
+	require.NoError(t, db.Create(&model.DataLensHourlyMetric{OrgID: org, AggLevel: "global", HourBucket: hour, RequestCount: 1}).Error)
+
+	until := hour.Add(time.Hour)
+	store := repository.NewPgMetricsStore(db, dialect.NewPostgresDialect(pg.Cfg))
+	res, err := store.Query(context.Background(), repository.QueryParams{
+		OrgID: org, Dimensions: []string{"time"}, Metrics: []string{"requests"},
+		TimeRange:   repository.TimeRange{Type: "absolute", Start: &hour, End: &until},
+		Granularity: "day",
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Rows, 1)
+
+	got, ok := res.Rows[0]["time_bucket"].(time.Time)
+	require.True(t, ok, "a time, not text")
+	y, m, d := hour.In(loc).Date()
+	want := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	assert.Same(t, loc, got.Location())
+	assert.Equal(t, want.Format(time.RFC3339), got.Format(time.RFC3339))
+}
+
 // On-the-fly aggregation on the real usage table: the aggregator's SELECT over
 // usage_logs, filtered, bucketed and named by the store.
 func TestQuery_OnTheFly_Postgres(t *testing.T) {

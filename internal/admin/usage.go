@@ -176,6 +176,7 @@ var usageListColumns = []string{
 	"id", "request_id", "api_key_id", "provider_id", "provider_account_id", "route_type",
 	"model_requested", "model_used",
 	"input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_creation_tokens", "cache_creation_1h_tokens",
+	"engine_cache_created_tokens",
 	"cost", "billable_cost", "currency", "cache_discount",
 	"latency_ms", "first_token_ms", "status_code", "error_type",
 	"team_id", "org_id", "session_id", "template_id",

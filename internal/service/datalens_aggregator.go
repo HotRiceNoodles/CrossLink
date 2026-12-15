@@ -309,8 +309,8 @@ func (s *DataLensAggregatorService) hourlySelect(level string, dims []string) (s
 		names = append(names, c.col)
 		selects = append(selects, c.expr+" AS "+c.col)
 	}
-	sql := fmt.Sprintf("SELECT %s\nFROM usage_logs\nWHERE %s AND %s AND org_id IS NOT NULL\nGROUP BY %s",
-		strings.Join(selects, ", "), s.d.TimeGteExpr("created_at"), s.d.TimeLtExpr("created_at"), strings.Join(groupBy, ", "))
+	sql := fmt.Sprintf("SELECT %s\nFROM usage_logs\nWHERE created_at >= ? AND created_at < ? AND org_id IS NOT NULL\nGROUP BY %s",
+		strings.Join(selects, ", "), strings.Join(groupBy, ", "))
 	if level == "" {
 		return sql, nil
 	}

@@ -90,6 +90,13 @@ type UsageLog struct {
 	// price by default); stored separately so post-hoc billing audits can
 	// distinguish 5m vs 1h writes.
 	CacheCreation1hTokens int `gorm:"column:cache_creation_1h_tokens;default:0" json:"cache_creation_1h_tokens"`
+	// EngineCacheCreatedTokens is what a self-hosted engine's KV prefix cache
+	// WROTE for the request (vLLM usage.prompt_tokens_details.created_cache_tokens).
+	// Observability only, beside the cache READ count CacheReadTokens: it is not
+	// the Anthropic prompt-cache write CacheCreationTokens stands for, it takes
+	// no price, and it is not part of InputTokens. 0 for upstreams that do not
+	// report it and for rows written before the column existed.
+	EngineCacheCreatedTokens int `gorm:"default:0" json:"engine_cache_created_tokens"`
 	// CacheDiscount is the cache price adjustment of this request on the cost
 	// basis: list-price cost − Cost. Positive = the cache saved money, negative =
 	// cache writes cost more than the reads saved. Two producers, told apart by

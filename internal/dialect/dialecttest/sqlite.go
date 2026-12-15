@@ -1,7 +1,6 @@
 package dialecttest
 
 import (
-	"time"
 	"context"
 	"fmt"
 
@@ -65,24 +64,6 @@ func (sqliteDialect) DateTrunc(granularity string, column string) string {
 }
 
 // DateFormat returns a strftime expression for SQLite.
-// TimeGteExpr / TimeLtExpr wrap the column in datetime(): SQLite stores
-// TEXT timestamps in mixed forms ('T'- vs space-separated, 'Z' vs numeric
-// offset), and the text compare of a single bound form flips at separator
-// mismatches ('T' > ' ' breaks the < bound). datetime() normalizes any
-// parseable instant to one UTC text form on both sides of the compare; the
-// argument must be bound as the same normalized form (BoundTimeText).
-func (sqliteDialect) TimeGteExpr(column string) string {
-	return "strftime('%Y-%m-%d %H:%M:%S', " + column + ") >= ?"
-}
-func (sqliteDialect) TimeLtExpr(column string) string {
-	return "strftime('%Y-%m-%d %H:%M:%S', " + column + ") < ?"
-}
-
-// BoundTimeText renders a time argument in datetime()'s output form.
-func BoundTimeText(t time.Time) string {
-	return t.UTC().Format("2006-01-02 15:04:05.999999999")
-}
-
 func (sqliteDialect) DateFormat(column string, format string) string {
 	return fmt.Sprintf("strftime('%s', %s)", format, column)
 }

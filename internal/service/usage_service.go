@@ -155,6 +155,9 @@ type UsageEntry struct {
 	CacheReadTokens       int
 	CacheCreationTokens   int
 	CacheCreation1hTokens int
+	// EngineCacheCreatedTokens: what the self-hosted engine's KV prefix cache
+	// wrote (see model.UsageLog.EngineCacheCreatedTokens). Recorded, never priced.
+	EngineCacheCreatedTokens int
 	// CacheDiscount records the cache price adjustment (see
 	// model.UsageLog.CacheDiscount); nil = not recorded.
 	CacheDiscount *float64
@@ -220,28 +223,29 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		BillableCost:   upstreamCost * mult,
 		// Single-currency: the row currency is the deployment-wide fixed
 		// billing_currency (write-once), never a per-request choice.
-		Currency:              settings.PlatformCurrency(),
-		LatencyMs:             int(entry.LatencyMs),
-		StatusCode:            entry.StatusCode,
-		ErrorType:             entry.ErrorType,
-		FallbackCount:         entry.FallbackCount,
-		RetryCount:            entry.RetryCount,
-		GuardrailTriggered:    entry.GuardrailTriggered,
-		GuardrailRule:         entry.GuardrailRule,
-		GuardrailTruncated:    entry.GuardrailTruncated,
-		CacheHit:              entry.CacheHit,
-		AgentType:             entry.AgentType,
-		SecurityEvents:        entry.SecurityEvents,
-		ReasoningTokens:       entry.ReasoningTokens,
-		CacheReadTokens:       entry.CacheReadTokens,
-		CacheCreationTokens:   entry.CacheCreationTokens,
-		CacheCreation1hTokens: entry.CacheCreation1hTokens,
-		CacheDiscount:         entry.CacheDiscount,
-		ServiceTier:           entry.ServiceTier,
-		ToolsUsed:             entry.ToolsUsed,
-		SessionID:             entry.SessionID,
-		PlanOverflow:          entry.PlanOverflow,
-		AffinityHit:           entry.AffinityHit,
+		Currency:                 settings.PlatformCurrency(),
+		LatencyMs:                int(entry.LatencyMs),
+		StatusCode:               entry.StatusCode,
+		ErrorType:                entry.ErrorType,
+		FallbackCount:            entry.FallbackCount,
+		RetryCount:               entry.RetryCount,
+		GuardrailTriggered:       entry.GuardrailTriggered,
+		GuardrailRule:            entry.GuardrailRule,
+		GuardrailTruncated:       entry.GuardrailTruncated,
+		CacheHit:                 entry.CacheHit,
+		AgentType:                entry.AgentType,
+		SecurityEvents:           entry.SecurityEvents,
+		ReasoningTokens:          entry.ReasoningTokens,
+		CacheReadTokens:          entry.CacheReadTokens,
+		CacheCreationTokens:      entry.CacheCreationTokens,
+		CacheCreation1hTokens:    entry.CacheCreation1hTokens,
+		EngineCacheCreatedTokens: entry.EngineCacheCreatedTokens,
+		CacheDiscount:            entry.CacheDiscount,
+		ServiceTier:              entry.ServiceTier,
+		ToolsUsed:                entry.ToolsUsed,
+		SessionID:                entry.SessionID,
+		PlanOverflow:             entry.PlanOverflow,
+		AffinityHit:              entry.AffinityHit,
 	}
 	if entry.FirstTokenMs > 0 {
 		ms := int(entry.FirstTokenMs)

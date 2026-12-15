@@ -1285,6 +1285,8 @@ func validateSortBy(p *QueryParams) error {
 // (REAL), the whole query failed with "converting float64 to int64". Here each
 // row carries what the driver returns for it: text as string, metric columns
 // that arrive as text (PostgreSQL NUMERIC) as float64, NULL columns absent.
+// The one exception is the time bucket, which is put in the statistics time
+// zone (bucketInStatsZone).
 func scanMaps(ctx context.Context, db *gorm.DB, query string, args []any, columns []ColumnMeta) ([]map[string]any, error) {
 	rows, err := db.WithContext(ctx).Raw(query, args...).Rows()
 	if err != nil {
@@ -1297,10 +1299,12 @@ func scanMaps(ctx context.Context, db *gorm.DB, query string, args []any, column
 		return nil, err
 	}
 	isMetric := make([]bool, len(names))
+	isBucket := make([]bool, len(names))
 	for i, name := range names {
 		for _, c := range columns {
 			if c.Key == name {
 				isMetric[i] = c.Type == "metric"
+				isBucket[i] = c.Type == "time"
 				break
 			}
 		}
@@ -1335,11 +1339,28 @@ func scanMaps(ctx context.Context, db *gorm.DB, query string, args []any, column
 					}
 				}
 			}
+			if isBucket[i] {
+				v = bucketInStatsZone(v)
+			}
 			row[name] = v
 		}
 		result = append(result, row)
 	}
 	return result, rows.Err()
+}
+
+// bucketInStatsZone puts a time bucket in the statistics time zone. Buckets
+// are cut in that zone, but a driver hands a timestamptz back in the process's
+// own zone, so the offset a client read depended on where the server ran: a
+// process in UTC labelled the Shanghai day 12-13 as 2026-12-12T16:00. With the
+// zone's own offset on it, the date part of the value is the day the rows were
+// bucketed by. A value that is not a time (SQLite's text) is returned as is.
+func bucketInStatsZone(v any) any {
+	t, ok := v.(time.Time)
+	if !ok {
+		return v
+	}
+	return t.In(statsLocation())
 }
 
 // alignDailyRange widens a [start, end) range to whole UTC days for the daily

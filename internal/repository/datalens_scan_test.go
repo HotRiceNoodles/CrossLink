@@ -114,3 +114,23 @@ func TestScanMaps_PerRowValues(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "007", rows[0]["key"])
 }
+
+// The bucket is moved to the statistics time zone only when it is a time:
+// SQLite hands it over as text, which already names the day.
+func TestScanMaps_TimeBucketInTheStatisticsZone(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+
+	SetStatsLocation(time.FixedZone("sim", 8*60*60))
+	t.Cleanup(func() { SetStatsLocation(nil) })
+
+	rows, err := scanMaps(context.Background(), db, "SELECT '2026-11-20' AS time_bucket", nil,
+		[]ColumnMeta{{Key: "time_bucket", Type: "time"}})
+	require.NoError(t, err)
+	assert.Equal(t, "2026-11-20", rows[0]["time_bucket"])
+
+	// 16:00 UTC is already the next day in the zone.
+	moved, ok := bucketInStatsZone(time.Date(2026, 12, 12, 16, 0, 0, 0, time.UTC)).(time.Time)
+	require.True(t, ok)
+	assert.Equal(t, "2026-12-13T00:00:00+08:00", moved.Format(time.RFC3339))
+}

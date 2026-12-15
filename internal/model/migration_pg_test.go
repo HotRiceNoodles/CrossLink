@@ -321,3 +321,21 @@ func TestOrgAdminDataLensPermissionsMigration(t *testing.T) {
 		WHERE r.name = 'mig-viewer' AND rp.action = 'datalens:view'`).Scan(&count).Error)
 	require.Equal(t, int64(1), count, "the actions existed before 000131: only org_admin's grants go")
 }
+
+// The 000132 migration adds the engine KV prefix cache's write count to
+// usage_logs: it must apply cleanly on the real pre-migration table, leave
+// existing rows at 0, and round-trip down.
+func TestUsageEngineCacheCreatedMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 131)
+	db := pg.DB
+
+	insertUsageLog(t, db, "r1", "", "")
+	require.NoError(t, m.Steps(1), "000132 up must apply cleanly")
+
+	var zero int64
+	require.NoError(t, db.Raw(`SELECT engine_cache_created_tokens FROM usage_logs WHERE request_id='r1'`).Scan(&zero).Error)
+	require.Zero(t, zero, "rows written before the column existed read as 0")
+
+	require.NoError(t, m.Steps(-1), "000132 down must apply cleanly")
+	require.False(t, db.Migrator().HasColumn("usage_logs", "engine_cache_created_tokens"))
+}

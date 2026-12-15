@@ -115,9 +115,9 @@ func AnalyzeOpenAIBuckets(req *domain.OpenAIRequest) ContextBuckets {
 		default:
 			b.HistoryTokens += token.EstimateZeroAlloc(txt)
 		}
-		// Replayed reasoning (OpenAI reasoning_content) is input history, the
-		// same as Anthropic thinking blocks.
-		b.HistoryTokens += token.EstimateZeroAlloc(msg.ReasoningContent)
+		// Replayed reasoning (OpenAI reasoning_content, or reasoning on newer
+		// vLLM) is input history, the same as Anthropic thinking blocks.
+		b.HistoryTokens += token.EstimateZeroAlloc(msg.ReasoningText())
 		for _, tc := range msg.ToolCalls {
 			b.HistoryTokens += token.EstimateZeroAlloc(tc.Function.Name) + token.EstimateZeroAlloc(tc.Function.Arguments)
 		}

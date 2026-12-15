@@ -182,10 +182,6 @@ func (p *PostgresDialect) DateTrunc(granularity string, column string) string {
 }
 
 // DateFormat returns a TO_CHAR expression for PostgreSQL, converting %Y/%m/%d to YYYY/MM/DD.
-// TimeGteExpr / TimeLtExpr: typed timestamps compare directly.
-func (p *PostgresDialect) TimeGteExpr(column string) string { return column + " >= ?" }
-func (p *PostgresDialect) TimeLtExpr(column string) string  { return column + " < ?" }
-
 func (p *PostgresDialect) DateFormat(column string, format string) string {
 	pgFormat := strings.ReplaceAll(format, "%Y", "YYYY")
 	pgFormat = strings.ReplaceAll(pgFormat, "%m", "MM")

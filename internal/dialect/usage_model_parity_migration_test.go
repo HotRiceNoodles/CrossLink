@@ -64,7 +64,7 @@ func fullUsageLog() *model.UsageLog {
 		FallbackCount: 1, RetryCount: 2, GuardrailTriggered: true, GuardrailRule: "keyword",
 		GuardrailTruncated: true, CacheHit: false, AgentType: "codex",
 		SecurityEvents:  datatypes.JSON(`[{"rule":"keyword"}]`),
-		ReasoningTokens: 5, CacheReadTokens: 6, CacheCreationTokens: 7, CacheCreation1hTokens: 3, SessionID: "sess-1", TemplateID: &tpl,
+		ReasoningTokens: 5, CacheReadTokens: 6, CacheCreationTokens: 7, CacheCreation1hTokens: 3, EngineCacheCreatedTokens: 2, SessionID: "sess-1", TemplateID: &tpl,
 		CacheDiscount: &disc,
 		ImageCount:    &imgCount, ImageSize: &imgSize, ImageQuality: &imgQuality,
 		SystemTokens: &sys, HistoryTokens: &hist, QuestionTokens: &q, ToolTokens: &tool,
@@ -112,6 +112,9 @@ func assertFullUsageLog(t *testing.T, got *model.UsageLog) {
 	}
 	if got.ReasoningTokens != 5 || got.CacheReadTokens != 6 || got.CacheCreationTokens != 7 || got.CacheCreation1hTokens != 3 || got.SessionID != "sess-1" {
 		t.Fatalf("token columns lost: %+v", got)
+	}
+	if got.EngineCacheCreatedTokens != 2 {
+		t.Fatalf("engine cache write count (000132) lost: %+v", got.EngineCacheCreatedTokens)
 	}
 	// decimal(16,8) rounds to 8 places; the signed value must survive the round trip
 	if got.CacheDiscount == nil || math.Abs(*got.CacheDiscount+0.01234567) > 1e-9 {

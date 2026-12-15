@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/crosslink/internal/dialect"
-	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/crosslink/internal/settings"
 )
 
@@ -330,10 +328,8 @@ func (s *PgMetricsStore) queryOnTheFly(ctx context.Context, params QueryParams, 
 		sql += fmt.Sprintf(" LIMIT %d", params.Limit)
 	}
 
-	// The source's window bounds come first: they sit inside the derived table
-	// (the TimeGte/Lt expressions wrap the column; the bound argument must be
-	// in the dialect's comparison form — BoundTimeText for the SQLite shape).
-	rows, err := scanMaps(ctx, s.db, sql, append([]any{boundTimeArg(s.d, rangeStart), boundTimeArg(s.d, rangeEnd)}, whereArgs...), columnMeta)
+	// The source's window bounds come first: they sit inside the derived table.
+	rows, err := scanMaps(ctx, s.db, sql, append([]any{rangeStart, rangeEnd}, whereArgs...), columnMeta)
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil, &QueryTimeoutError{}
 	}
@@ -404,14 +400,4 @@ func orderByClause(params QueryParams) string {
 		dir = "DESC"
 	}
 	return fmt.Sprintf(" ORDER BY %s %s", col, dir)
-}
-
-// boundTimeArg renders a window bound in the dialect's comparison form:
-// SQLite's TimeGte/Lt compare datetime()-normalized text, so the argument is
-// the same normalized text; typed-timestamp dialects take the value raw.
-func boundTimeArg(d dialect.Dialect, t time.Time) any {
-	if d.Name() == "sqlite" {
-		return dialecttest.BoundTimeText(t)
-	}
-	return t
 }

@@ -211,3 +211,29 @@ func TestUsageList_OmitsContentColumns(t *testing.T) {
 		}
 	}
 }
+
+// The engine KV prefix cache's write count rides list rows beside the other
+// cache columns; the detail row carries the same number.
+func TestUsageList_CarriesEngineCacheCreatedTokens(t *testing.T) {
+	t.Parallel()
+	db := newUsageTestDB(t)
+	seedUsageLog(t, db, func(l *model.UsageLog) { l.EngineCacheCreatedTokens = 696 })
+
+	h := NewUsageHandler(db, "", nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/usage?page=1&page_size=20", nil)
+	setAdminContext(c, 1, 1, "admin")
+	h.List(c)
+
+	var resp struct {
+		Data []map[string]any `json:"data"`
+	}
+	decodeResponse(t, w, &resp)
+	if len(resp.Data) != 1 {
+		t.Fatalf("rows = %d, want 1", len(resp.Data))
+	}
+	if got, ok := resp.Data[0]["engine_cache_created_tokens"].(float64); !ok || got != 696 {
+		t.Fatalf("engine_cache_created_tokens = %v, want 696", resp.Data[0]["engine_cache_created_tokens"])
+	}
+}

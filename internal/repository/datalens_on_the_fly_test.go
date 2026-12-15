@@ -289,8 +289,13 @@ func TestQuery_OnTheFly_DayGranularityIncludesToday(t *testing.T) {
 	f := newOnTheFlyFixture(t)
 	org := int64(1)
 	key, relaunch := int64(7), int64(21)
+	// In UTC, like the fixture's other rows: SQLite compares the stored text
+	// of created_at with the window's bounds as text, and a row written in a
+	// zone ahead of UTC fell outside the window between its local midnight
+	// and the next UTC one.
+	now := time.Now().UTC()
 	require.NoError(t, f.db.Create(&model.UsageLog{RequestID: "now", APIKeyID: &key, ProjectID: &relaunch, RouteType: "primary",
-		ModelRequested: "m1", ModelUsed: "m1", Cost: 0.01, StatusCode: 200, Currency: "CNY", OrgID: &org, CreatedAt: time.Now()}).Error)
+		ModelRequested: "m1", ModelUsed: "m1", Cost: 0.01, StatusCode: 200, Currency: "CNY", OrgID: &org, CreatedAt: now}).Error)
 
 	res, err := f.store.Query(context.Background(), repository.QueryParams{
 		OrgID: 1, Dimensions: []string{"time", "project", "user"}, Metrics: []string{"requests"},
@@ -298,7 +303,7 @@ func TestQuery_OnTheFly_DayGranularityIncludesToday(t *testing.T) {
 		Granularity: "day",
 	})
 	require.NoError(t, err)
-	today := time.Now().UTC().Format("2006-01-02")
+	today := now.Format("2006-01-02")
 	var todayRequests float64
 	for _, r := range res.Rows {
 		if fmt.Sprint(r["time_bucket"]) == today {
