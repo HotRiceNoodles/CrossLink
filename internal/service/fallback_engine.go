@@ -201,6 +201,9 @@ func (e *FallbackEngine) ExecuteNonStream(
 	routes []*router.RouteResult,
 	callFn func(ctx context.Context, route *router.RouteResult) (any, error),
 ) *FallbackResult {
+	// A rotation's previous key stands in when the upstream refuses the
+	// current one (000140); one wrapper covers every loop below.
+	callFn = e.withPreviousKey(ctx, callFn)
 	// A chain with plan-pool accounts runs the pool loop (free in-pool
 	// switches, skips that cost nothing, the overflow gate). Every other
 	// chain takes the loop below unchanged.
@@ -378,6 +381,7 @@ func (e *FallbackEngine) ExecuteStream(
 	routes []*router.RouteResult,
 	connectFn func(ctx context.Context, route *router.RouteResult) (<-chan domain.SSEChunk, error),
 ) *FallbackResult {
+	connectFn = e.withPreviousKeyStream(ctx, connectFn)
 	if chainHasPool(routes) {
 		return e.executeStreamPool(ctx, routes, connectFn)
 	}

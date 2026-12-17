@@ -47,15 +47,18 @@ func (s *GatewayService) SetClassifier(c *ErrorClassifier) { s.classifier = c }
 func (s *GatewayService) SetGuardRDB(rdb *redis.Client) { s.guardRDB = rdb }
 
 type ChatResult struct {
-	Response        *domain.AnthropicResponse
-	InputTokens     int
-	OutputTokens    int
-	LatencyMs       int64
-	ProviderName    string
-	ProviderID      int64
-	ModelUsed       string
-	InputPrice      float64
-	OutputPrice     float64
+	Response     *domain.AnthropicResponse
+	InputTokens  int
+	OutputTokens int
+	LatencyMs    int64
+	ProviderName string
+	ProviderID   int64
+	ModelUsed    string
+	InputPrice   float64
+	OutputPrice  float64
+	// PricingDetail is the ledger record behind InputPrice / OutputPrice
+	// (router.RouteResult); nil = the mapping's list prices.
+	PricingDetail   []byte
 	FallbackCount   int
 	RetryCount      int
 	ReasoningTokens int
@@ -216,6 +219,10 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 	if s.latencySvc != nil {
 		s.latencySvc.RecordLatency(ctx, providerName, latency)
 	}
+	// The context tier of a pricing rule was chosen on the estimated prompt
+	// size when the route was resolved; re-run it with the tokens the
+	// upstream reported, so the result quotes the price the upstream bills.
+	route.Reprice(inputTokens)
 	return &ChatResult{
 		Response:                   anthropicResp,
 		InputTokens:                openaiResp.Usage.PromptTokens,
@@ -226,6 +233,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		ModelUsed:                  route.ProviderModel,
 		InputPrice:                 route.InputPrice,
 		OutputPrice:                route.OutputPrice,
+		PricingDetail:              route.PricingDetail(inputTokens),
 		Attempts:                   result.Attempts,
 		FallbackCount:              result.FallbackCount,
 		RetryCount:                 totalRetries,
@@ -418,6 +426,7 @@ loop:
 		s.latencySvc.RecordLatency(ctx, providerName, latency)
 	}
 	SettlePlanAccount(ctx, route, st.InputTokens()+st.OutputTokens())
+	route.Reprice(st.InputTokens())
 	return &StreamResult{
 		InputTokens:                st.InputTokens(),
 		OutputTokens:               st.OutputTokens(),
@@ -428,6 +437,7 @@ loop:
 		ModelUsed:                  route.ProviderModel,
 		InputPrice:                 route.InputPrice,
 		OutputPrice:                route.OutputPrice,
+		PricingDetail:              route.PricingDetail(st.InputTokens()),
 		Attempts:                   result.Attempts,
 		FallbackCount:              result.FallbackCount,
 		RetryCount:                 totalRetries,
@@ -461,15 +471,18 @@ func estimateInputTokens(req *domain.OpenAIRequest) int {
 }
 
 type StreamResult struct {
-	InputTokens     int
-	OutputTokens    int
-	UsageFromUpstr  bool // InputTokens is real upstream usage, not the seed estimate
-	LatencyMs       int64
-	ProviderName    string
-	ProviderID      int64
-	ModelUsed       string
-	InputPrice      float64
-	OutputPrice     float64
+	InputTokens    int
+	OutputTokens   int
+	UsageFromUpstr bool // InputTokens is real upstream usage, not the seed estimate
+	LatencyMs      int64
+	ProviderName   string
+	ProviderID     int64
+	ModelUsed      string
+	InputPrice     float64
+	OutputPrice    float64
+	// PricingDetail is the ledger record behind InputPrice / OutputPrice
+	// (router.RouteResult); nil = the mapping's list prices.
+	PricingDetail   []byte
 	FallbackCount   int
 	RetryCount      int
 	ReasoningTokens int

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/crosslink/internal/config"
+	"github.com/crosslink/internal/loopthrottle"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/pkg/token"
 	"github.com/gin-gonic/gin"
@@ -24,6 +25,40 @@ var incrExpireScript = redis.NewScript(`
 		redis.call('EXPIRE', KEYS[1], ARGV[1])
 	end
 	return count
+`)
+
+// keyRPMThrottleScript increments the key's RPM counter and, in the same call,
+// folds in the loop throttle (package loopthrottle): when the scanner flagged
+// this key, the effective limit is the lower of the configured RPM and the
+// throttled RPM — never higher (a throttle above the configured limit does
+// not widen it).
+// KEYS[1] = RPM counter, KEYS[2] = loop throttle key.
+// ARGV[1] = counter TTL, ARGV[2] = the key's configured RPM; 0 = none of its
+// own, in which case only the throttle can bind it.
+// Returns {count, effective_limit, throttle_ttl}: effective_limit 0 means
+// nothing binds the key; throttle_ttl > 0 only when the throttle is the
+// binding cap, so a rejection knows its Retry-After without a second round
+// trip. Without the throttle key the script behaves exactly like
+// incrExpireScript.
+var keyRPMThrottleScript = redis.NewScript(`
+	local count = redis.call('INCR', KEYS[1])
+	if count == 1 then
+		redis.call('EXPIRE', KEYS[1], ARGV[1])
+	end
+	local limit = tonumber(ARGV[2])
+	local ttl = 0
+	local throttled = redis.call('GET', KEYS[2])
+	if throttled then
+		local cap = tonumber(throttled) or 0
+		if cap > 0 and (limit <= 0 or cap < limit) then
+			limit = cap
+			ttl = redis.call('TTL', KEYS[2])
+		end
+	end
+	if limit <= 0 then
+		return {count, 0, 0}
+	end
+	return {count, limit, ttl}
 `)
 
 // incrByExpireScript atomically increments by N and sets TTL only on first
@@ -126,7 +161,15 @@ func rateLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, org
 		if keyID, exists := c.Get("api_key_id"); exists {
 			if id, ok := keyID.(int64); ok && id > 0 {
 				if apiKey != nil && apiKey.RPMLimit > 0 {
-					if isRateLimitedWithHeaders(c, rdb, fmt.Sprintf("ratelimit:key:%d", id), apiKey.RPMLimit) {
+					if isKeyRateLimitedWithHeaders(c, rdb, fmt.Sprintf("ratelimit:key:%d", id), keyThrottleKey(id), apiKey.RPMLimit) {
+						return
+					}
+				} else if loopthrottle.Enabled() {
+					limitKey = fmt.Sprintf("key:%d", id)
+					// No RPM limit of its own: the throttle is the only thing
+					// that can bind this key, so it is worth a Redis call only
+					// while throttling is switched on.
+					if isKeyRateLimitedWithHeaders(c, rdb, loopthrottle.RPMKey(id), loopthrottle.Key(id), 0) {
 						return
 					}
 				} else {
@@ -619,6 +662,62 @@ func isRateLimitedWithHeaders(c *gin.Context, rdb *redis.Client, key string, rpm
 		remaining = 0
 	}
 	c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", rpm))
+	c.Header("X-RateLimit-Remaining", fmt.Sprintf("%d", remaining))
+	return false
+}
+
+// keyThrottleKey is the throttle key handed to the script for a key with an
+// RPM limit of its own: the key's own while throttling is on, a name that
+// never exists while it is off — switching throttling off takes effect at
+// once, whatever throttle keys are still to expire.
+func keyThrottleKey(keyID int64) string {
+	if !loopthrottle.Enabled() {
+		return "loopthrottle:off"
+	}
+	return loopthrottle.Key(keyID)
+}
+
+// isKeyRateLimitedWithHeaders is the key-level RPM check with the loop
+// throttle folded into the same Lua call (no extra Redis round trip): when
+// the commercial loop scanner flagged this key, the effective limit is the
+// lower of the configured RPM and the throttled RPM, and a rejection is
+// reported as loop_throttled with the throttle window's remaining seconds.
+// rpm 0 is a key with no RPM limit of its own — then only the throttle binds,
+// and without one the call is the same as no check at all.
+func isKeyRateLimitedWithHeaders(c *gin.Context, rdb *redis.Client, rpmKey, throttleKey string, rpm int) bool {
+	res, err := keyRPMThrottleScript.Run(c.Request.Context(), rdb, []string{rpmKey, throttleKey}, int(time.Minute.Seconds()), rpm).Int64Slice()
+	if err != nil || len(res) < 3 {
+		// Redis error: fail-open, no headers
+		return false
+	}
+	count, limit, throttleTTL := res[0], res[1], res[2]
+	if limit <= 0 {
+		return false
+	}
+	if count > limit {
+		retryAfter := retryAfterFromTTL(c.Request.Context(), rdb, rpmKey)
+		if throttleTTL > 0 {
+			retryAfter = int(throttleTTL) + 1
+		}
+		c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
+		c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", limit))
+		c.Header("X-RateLimit-Remaining", "0")
+		if throttleTTL > 0 {
+			// Pinned for the ledger: without it the row reads rate_limit,
+			// the same as an ordinary key RPM limit.
+			c.Set("error_type", "loop_throttled")
+			writeGatewayError(c, http.StatusTooManyRequests, "loop_throttled",
+				"this key is temporarily rate limited because of short-interval repeated requests")
+			return true
+		}
+		writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", "rate limit exceeded")
+		return true
+	}
+	remaining := limit - count
+	if remaining < 0 {
+		remaining = 0
+	}
+	c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", limit))
 	c.Header("X-RateLimit-Remaining", fmt.Sprintf("%d", remaining))
 	return false
 }

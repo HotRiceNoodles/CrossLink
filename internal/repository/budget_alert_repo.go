@@ -58,6 +58,12 @@ func (r *BudgetAlertRepo) MarkTriggered(ctx context.Context, id int64) error {
 		Update("last_triggered_at", time.Now()).Error
 }
 
+// Update saves the whole row (the update endpoint rewrites threshold and
+// channels together).
+func (r *BudgetAlertRepo) Update(ctx context.Context, alert *model.BudgetAlert) error {
+	return r.db.WithContext(ctx).Save(alert).Error
+}
+
 func (r *BudgetAlertRepo) GetByID(ctx context.Context, id int64) (*model.BudgetAlert, error) {
 	var alert model.BudgetAlert
 	if err := r.db.WithContext(ctx).First(&alert, id).Error; err != nil {

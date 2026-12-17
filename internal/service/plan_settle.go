@@ -45,7 +45,8 @@ func (t *touchThrottle) due(id int64, now time.Time) bool {
 }
 
 // SettlePlanAccount records one served request against the account that
-// served it: the local quota windows (one request, its tokens), the KV-cache
+// served it: the local quota windows (one request, its tokens), the share of
+// the directed allocation it was served under (000140), the KV-cache
 // affinity binding (so the session's next request lands on the same account),
 // and the throttled last-used stamp. A no-op for routes without an account —
 // callers hand it the winning route unconditionally.
@@ -61,13 +62,22 @@ func SettlePlanAccount(ctx context.Context, route *router.RouteResult, tokens in
 		return
 	}
 	detached := context.WithoutCancel(ctx)
-	if rt.Quota != nil {
+	alloc := route.Allocation
+	if rt.Quota != nil || (alloc != nil && rt.Allocations != nil) {
 		id, n := route.AccountID, int64(tokens)
 		go func() {
 			wctx, cancel := context.WithTimeout(detached, settleWriteTimeout)
 			defer cancel()
-			if err := rt.Quota.Record(wctx, id, 1, n); err != nil && wctx.Err() == nil {
-				slog.Warn("plan pool: quota not recorded", "account_id", id, "error", err)
+			if rt.Quota != nil {
+				if err := rt.Quota.Record(wctx, id, 1, n); err != nil && wctx.Err() == nil {
+					slog.Warn("plan pool: quota not recorded", "account_id", id, "error", err)
+				}
+			}
+			if alloc != nil && rt.Allocations != nil {
+				key := router.AllocationKey{AccountID: id, Scope: alloc.Scope, TargetID: alloc.TargetID}
+				if err := rt.Allocations.Record(wctx, key, 1, n); err != nil && wctx.Err() == nil {
+					slog.Warn("plan pool: allocation usage not recorded", "account_id", id, "error", err)
+				}
 			}
 		}()
 	}

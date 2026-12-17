@@ -305,9 +305,24 @@ type PlanPoolRuntime struct {
 	Affinity  *router.AccountAffinity
 	// Touch stamps an account's last-used time (throttled); nil skips it.
 	Touch PlanPoolToucher
+	// Allocations counts each allocated subject's monthly spend inside the
+	// account that served it (000140); nil = not counted, so no limit applies.
+	Allocations *router.AccountAllocationTracker
+	// PrevKeyStamper records that a rotation's previous key had to serve
+	// (throttled); nil skips it. It serves providers' own keys too.
+	PrevKeyStamper PrevKeyStamper
 	// touched is the throttle behind Touch: when each account was last
 	// stamped (see plan_settle.go).
 	touched touchThrottle
+	// prevKeyStamps is the throttle behind PrevKeyStamper.
+	prevKeyStamps prevKeyThrottle
+}
+
+// PrevKeyStamper records when the previous key of a rotation last had to
+// serve. accountID 0 names the provider's own key. Implemented by
+// repository.ProviderCredentialRepo.
+type PrevKeyStamper interface {
+	StampPrevKeyUsed(ctx context.Context, providerID, accountID int64, at time.Time) error
 }
 
 var planPool atomic.Pointer[PlanPoolRuntime]
