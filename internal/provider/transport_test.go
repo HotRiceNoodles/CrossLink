@@ -251,3 +251,77 @@ func TestDebugTransport_HeaderRedaction(t *testing.T) {
 	assert.Empty(t, calls[0].RespHeaders.Get("Authorization"))
 	assert.Equal(t, "visible", calls[0].RespHeaders.Get("X-Custom"))
 }
+
+func TestDebugTransport_RequestIDTapWithoutCollector(t *testing.T) {
+	// The tap is NOT a debug feature: it must capture even with no collector
+	// in the context — the exact path RoundTrip used to pass straight through.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req_no_collector")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	tap := upstream.NewRequestIDTap()
+	ctx := upstream.WithRequestIDTap(context.Background(), tap)
+
+	dt := &debugTransport{base: http.DefaultTransport}
+	req, err := http.NewRequestWithContext(ctx, "GET", server.URL+"/test", nil)
+	require.NoError(t, err)
+
+	resp, err := dt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	assert.Equal(t, "req_no_collector", tap.ID())
+}
+
+func TestDebugTransport_RequestIDTapWithCollector(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-Id", "req_with_collector")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {}\n\n"))
+	}))
+	defer server.Close()
+
+	collector := &upstream.UpstreamCollector{}
+	tap := upstream.NewRequestIDTap()
+	ctx := upstream.WithUpstreamCollector(context.Background(), collector)
+	ctx = upstream.WithRequestIDTap(ctx, tap)
+
+	dt := &debugTransport{base: http.DefaultTransport}
+	req, err := http.NewRequestWithContext(ctx, "GET", server.URL+"/stream", nil)
+	require.NoError(t, err)
+
+	resp, err := dt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	// The id is captured as soon as the response HEADERS arrive — a streaming
+	// caller that consumes the body slowly (or never to completion) still gets it.
+	assert.Equal(t, "req_with_collector", tap.ID())
+	require.Len(t, collector.Calls(), 1)
+}
+
+func TestDebugTransport_RequestIDTapErrorLeavesPrevious(t *testing.T) {
+	// A failed attempt reports nothing: the tap keeps whatever an earlier
+	// successful attempt captured (nil header path in Capture).
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	addr := server.Listener.Addr().String()
+	server.Close()
+
+	tap := upstream.NewRequestIDTap()
+	h := http.Header{}
+	h.Set("X-Request-Id", "earlier")
+	tap.Capture(h)
+
+	ctx := upstream.WithRequestIDTap(context.Background(), tap)
+	dt := &debugTransport{base: http.DefaultTransport}
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/fail", nil)
+	require.NoError(t, err)
+
+	resp, err := dt.RoundTrip(req)
+	assert.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Equal(t, "earlier", tap.ID(), "a failed attempt must not clear the tap")
+}

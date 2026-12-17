@@ -18,6 +18,7 @@ import (
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/middleware"
+	"github.com/crosslink/internal/pricing"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
@@ -217,6 +218,9 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 	// KV-cache affinity (plan pools): the key must be in the request context
 	// before the first Resolve, which is what prefers the bound account.
 	withAffinityKey(c, affinityKeyOpenAI(c, &req))
+	// A pricing rule's context tier is chosen at routing on this estimate and
+	// re-checked at settlement with the tokens the upstream reports.
+	c.Request = c.Request.WithContext(pricing.WithInputEstimate(c.Request.Context(), estimateOpenAIInputTokens(&req)))
 
 	routes, err := h.resolver.Resolve(c.Request.Context(), req.Model, orgID)
 	if err != nil {
@@ -653,6 +657,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 
 	inputTokens := resp.Usage.PromptTokens
 	outputTokens := resp.Usage.CompletionTokens
+	route.Reprice(inputTokens)
 	c.Set("input_tokens", inputTokens)
 	c.Set("output_tokens", outputTokens)
 	c.Set("input_price", route.InputPrice)
@@ -694,6 +699,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		OutputTokens:               outputTokens,
 		InputPrice:                 route.InputPrice,
 		OutputPrice:                route.OutputPrice,
+		PricingDetail:              datatypes.JSON(route.PricingDetail(inputTokens)),
 		StatusCode:                 http.StatusOK,
 		LatencyMs:                  latency,
 		// M0: strips audit rides the attempts timeline even on success.
@@ -970,6 +976,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		if it == 0 && req.Messages != nil {
 			it = estimateOpenAIInputTokens(req)
 		}
+		route.Reprice(it)
 		c.Set("input_tokens", it)
 		c.Set("output_tokens", ot)
 		c.Set("input_price", route.InputPrice)
@@ -1130,6 +1137,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		inputFromEstimate = true
 	}
 
+	route.Reprice(inputTokens)
 	c.Set("input_tokens", inputTokens)
 	c.Set("output_tokens", outputTokens)
 	c.Set("input_price", route.InputPrice)
@@ -1165,6 +1173,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		OutputTokens:               outputTokens,
 		InputPrice:                 route.InputPrice,
 		OutputPrice:                route.OutputPrice,
+		PricingDetail:              datatypes.JSON(route.PricingDetail(inputTokens)),
 		StatusCode:                 http.StatusOK,
 		LatencyMs:                  latency,
 		FirstTokenMs:               firstTokenMsValue(start, firstTokenAt),

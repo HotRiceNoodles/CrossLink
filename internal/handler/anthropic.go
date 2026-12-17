@@ -19,6 +19,7 @@ import (
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/middleware"
+	"github.com/crosslink/internal/pricing"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
@@ -254,6 +255,9 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	// KV-cache affinity (plan pools): the key rides the request context into
 	// GatewayService's Resolve, which is what prefers the bound account.
 	withAffinityKey(c, affinityKeyAnthropic(c, &req))
+	// A pricing rule's context tier is chosen at routing on this estimate and
+	// re-checked at settlement with the tokens the upstream reports.
+	c.Request = c.Request.WithContext(pricing.WithInputEstimate(c.Request.Context(), estimateAnthropicInputTokens(&req)))
 
 	// C5/M5: concurrency-safe budget reservation against the CEILING price of
 	// the expanded fallback chain (cheapest-primary failover to a pricier
@@ -586,6 +590,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		OutputTokens:               result.OutputTokens,
 		InputPrice:                 result.InputPrice,
 		OutputPrice:                result.OutputPrice,
+		PricingDetail:              datatypes.JSON(result.PricingDetail),
 		LatencyMs:                  result.LatencyMs,
 		StatusCode:                 http.StatusOK,
 		// M0: strips audit rides the attempts timeline even on success.
@@ -1098,6 +1103,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		OutputTokens:               result.OutputTokens,
 		InputPrice:                 result.InputPrice,
 		OutputPrice:                result.OutputPrice,
+		PricingDetail:              datatypes.JSON(result.PricingDetail),
 		LatencyMs:                  result.LatencyMs,
 		FirstTokenMs:               firstTokenMsValue(start, firstTokenAt),
 		StatusCode:                 http.StatusOK,

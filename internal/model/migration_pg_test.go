@@ -3,6 +3,7 @@ package model
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/golang-migrate/migrate/v4"
@@ -338,4 +339,156 @@ func TestUsageEngineCacheCreatedMigration(t *testing.T) {
 
 	require.NoError(t, m.Steps(-1), "000132 down must apply cleanly")
 	require.False(t, db.Migrator().HasColumn("usage_logs", "engine_cache_created_tokens"))
+}
+
+// Key 申领（000134）：在真实的 133 形态上迁移，建表、两个索引齐全，三个系统角色各拿到
+// 该拿的动作；回滚把表和所有角色手里的这两个动作一并清掉。不可 t.Parallel。
+func TestKeyRequestMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 133)
+	db := pg.DB
+
+	require.NoError(t, m.Steps(1), "000134 up must apply on the pre-migration shape")
+
+	require.True(t, db.Migrator().HasTable("key_requests"))
+	for _, column := range []string{
+		"org_id", "project_id", "application_id", "new_application_name", "name", "team_id",
+		"allowed_models", "max_budget", "budget_period", "expires_at", "concurrency_limit", "reason",
+		"status", "created_by", "reviewed_by", "review_comment", "reviewed_at",
+		"claim_deadline", "claimed_at", "api_key_id",
+	} {
+		require.True(t, db.Migrator().HasColumn("key_requests", column), column)
+	}
+	for _, index := range []string{"idx_key_requests_org_status", "idx_key_requests_created_by"} {
+		require.True(t, db.Migrator().HasIndex("key_requests", index), index)
+	}
+
+	// A row with only the required columns takes the defaults the model declares.
+	require.NoError(t, db.Exec(`INSERT INTO key_requests (org_id, project_id, name, created_by) VALUES (1, 1, 'kr', 1)`).Error)
+	var row struct {
+		Status, BudgetPeriod, NewAppName string
+		MaxBudget                        float64
+		Concurrency                      int
+		ApplicationID, ClaimDeadline     *int64
+	}
+	require.NoError(t, db.Raw(`SELECT status, budget_period, new_application_name, max_budget, concurrency_limit,
+		application_id, extract(epoch FROM claim_deadline)::bigint AS claim_deadline FROM key_requests`).Scan(&row).Error)
+	require.Equal(t, "pending", row.Status)
+	require.Equal(t, "monthly", row.BudgetPeriod)
+	require.Empty(t, row.NewAppName)
+	require.Zero(t, row.MaxBudget)
+	require.Zero(t, row.Concurrency)
+	require.Nil(t, row.ApplicationID)
+	require.Nil(t, row.ClaimDeadline)
+
+	rows := []struct {
+		Role  string
+		Count int64
+	}{}
+	require.NoError(t, db.Raw(`SELECT r.name AS role, COUNT(*) AS count
+		FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE rp.action IN ('key_request:create', 'key_request:review')
+		GROUP BY r.name`).Scan(&rows).Error)
+	got := map[string]int64{}
+	for _, r := range rows {
+		got[r.Role] = r.Count
+	}
+	require.Equal(t, map[string]int64{"admin": 2, "org_admin": 2, "member": 1}, got)
+
+	// A role that was given the actions by hand loses them too: they only exist for this table.
+	require.NoError(t, db.Exec(`INSERT INTO roles (name, display_name, is_system, created_at) VALUES ('mig-requester', 'mig-requester', false, NOW())`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO role_permissions (role_id, action) SELECT id, 'key_request:create' FROM roles WHERE name = 'mig-requester'`).Error)
+
+	require.NoError(t, m.Steps(-1), "000134 down must apply cleanly")
+	require.False(t, db.Migrator().HasTable("key_requests"))
+	var leftover int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions WHERE action IN ('key_request:create', 'key_request:review')`).Scan(&leftover).Error)
+	require.Zero(t, leftover)
+}
+
+// 上游凭证生命周期（000140）：在真实的 139 形态上迁移，渠道与账号各得一组生命周期字段、
+// 账号得 reserved，分配表连同唯一键与目标索引一起建好；回滚把它们全删掉，原有行不受影响。
+// 不可 t.Parallel。
+func TestUpstreamCredentialLifecycleMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 139)
+	db := pg.DB
+
+	require.NoError(t, db.Exec(`INSERT INTO providers (name, display_name, adapter_type, base_url, api_key, extra_config, status) VALUES ('pool', 'pool', 'openai_compatible', 'https://upstream/v1', 'enc://k', '{}'::jsonb, 1)`).Error)
+	var providerID int64
+	require.NoError(t, db.Raw(`SELECT id FROM providers WHERE name = 'pool'`).Scan(&providerID).Error)
+	require.NoError(t, db.Exec(`INSERT INTO provider_accounts (provider_id, name, api_key) VALUES (?, 'alice', 'enc://a')`, providerID).Error)
+	for _, table := range []string{"providers", "provider_accounts"} {
+		require.False(t, db.Migrator().HasColumn(table, "expires_at"), table)
+	}
+	require.False(t, db.Migrator().HasTable("provider_account_allocations"))
+
+	require.NoError(t, m.Steps(1), "000140 up must apply on the pre-migration shape")
+
+	lifecycle := []string{
+		"expires_at", "rotation_period_days", "rotated_at", "prev_api_key", "prev_key_until",
+		"prev_key_used_at", "expiry_reminded_at", "rotation_reminded_at", "rejected_reminded_at",
+	}
+	for _, table := range []string{"providers", "provider_accounts"} {
+		for _, column := range lifecycle {
+			require.True(t, db.Migrator().HasColumn(table, column), table+"."+column)
+		}
+	}
+	require.True(t, db.Migrator().HasColumn("provider_accounts", "reserved"))
+
+	// A row that predates the migration has no lifecycle and is not reserved.
+	var account struct {
+		PrevAPIKey string
+		Reserved   bool
+		ExpiresAt  *time.Time
+	}
+	require.NoError(t, db.Raw(`SELECT prev_api_key, reserved, expires_at FROM provider_accounts WHERE name = 'alice'`).Scan(&account).Error)
+	require.Empty(t, account.PrevAPIKey)
+	require.False(t, account.Reserved)
+	require.Nil(t, account.ExpiresAt)
+
+	require.True(t, db.Migrator().HasTable("provider_account_allocations"))
+	for _, column := range []string{"account_id", "scope", "target_id", "limit_monthly_requests", "limit_monthly_tokens", "created_by", "created_at", "updated_at"} {
+		require.True(t, db.Migrator().HasColumn("provider_account_allocations", column), column)
+	}
+	for _, index := range []string{"provider_account_allocations_unique", "idx_provider_account_allocations_target"} {
+		require.True(t, db.Migrator().HasIndex("provider_account_allocations", index), index)
+	}
+
+	// The defaults, the unique key, and the upsert the repository issues.
+	require.NoError(t, db.Exec(`INSERT INTO provider_account_allocations (account_id, scope, target_id) VALUES (1, 'team', 5)`).Error)
+	var alloc struct {
+		LimitMonthlyRequests, LimitMonthlyTokens int64
+		CreatedBy                                string
+	}
+	read := func() {
+		t.Helper()
+		require.NoError(t, db.Raw(`SELECT limit_monthly_requests, limit_monthly_tokens, created_by FROM provider_account_allocations`).Scan(&alloc).Error)
+	}
+	read()
+	require.Zero(t, alloc.LimitMonthlyRequests)
+	require.Zero(t, alloc.LimitMonthlyTokens)
+	require.Empty(t, alloc.CreatedBy)
+	require.Error(t, db.Exec(`INSERT INTO provider_account_allocations (account_id, scope, target_id) VALUES (1, 'team', 5)`).Error,
+		"a subject has at most one allocation per account")
+	require.NoError(t, db.Exec(`INSERT INTO provider_account_allocations (account_id, scope, target_id, limit_monthly_requests, created_by)
+		VALUES (1, 'team', 5, 100, 'alice')
+		ON CONFLICT (account_id, scope, target_id) DO UPDATE
+		SET limit_monthly_requests = EXCLUDED.limit_monthly_requests, created_by = EXCLUDED.created_by, updated_at = now()`).Error)
+	read()
+	require.Equal(t, int64(100), alloc.LimitMonthlyRequests)
+	require.Equal(t, "alice", alloc.CreatedBy)
+	var rows int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM provider_account_allocations`).Scan(&rows).Error)
+	require.Equal(t, int64(1), rows)
+
+	require.NoError(t, m.Steps(-1), "000140 down must apply cleanly")
+	require.False(t, db.Migrator().HasTable("provider_account_allocations"))
+	for _, table := range []string{"providers", "provider_accounts"} {
+		for _, column := range lifecycle {
+			require.False(t, db.Migrator().HasColumn(table, column), table+"."+column)
+		}
+	}
+	require.False(t, db.Migrator().HasColumn("provider_accounts", "reserved"))
+	var left int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM provider_accounts WHERE name = 'alice'`).Scan(&left).Error)
+	require.Equal(t, int64(1), left, "the rows themselves survive the rollback")
 }

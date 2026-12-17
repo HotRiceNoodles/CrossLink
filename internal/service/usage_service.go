@@ -16,6 +16,29 @@ type UsageService struct {
 	repo              *repository.UsageLogRepo
 	contentLogEnabled atomic.Bool
 	middlewareLogCfg  atomic.Value // *MiddlewareLogConfig
+	// pricing counts a written row's tokens against the pricing volume
+	// tiers (nil = no volume counting).
+	pricing atomic.Pointer[UsagePricingCounter]
+}
+
+// UsagePricingCounter is the sink the usage pipeline reports every written
+// row to; *PricingEngine implements it.
+type UsagePricingCounter interface {
+	Count(ctx context.Context, entry *UsageEntry)
+}
+
+// SetPricingCounter installs the volume-tier counter fed by the usage
+// pipeline.
+func (s *UsageService) SetPricingCounter(c UsagePricingCounter) {
+	s.pricing.Store(&c)
+}
+
+// countPricingVolume runs after a row is durably written, so a row that
+// stays in the WAL is not counted until it is replayed and committed.
+func (s *UsageService) countPricingVolume(ctx context.Context, entry *UsageEntry) {
+	if p := s.pricing.Load(); p != nil {
+		(*p).Count(ctx, entry)
+	}
 }
 
 type MiddlewareLogConfig struct {
@@ -172,6 +195,9 @@ type UsageEntry struct {
 	ImageQuality    string
 	PrecomputedCost float64
 	PriceMultiplier float64 // key's price multiplier (1.0 = no markup)
+	// PricingDetail records which pricing rules produced InputPrice /
+	// OutputPrice (see router.RouteResult.PricingDetail); nil = list price.
+	PricingDetail datatypes.JSON
 	// Context quality analysis fields — nil = unanalyzed (cache-hit or analysis failure).
 	SystemTokens         *int
 	HistoryTokens        *int
@@ -182,6 +208,13 @@ type UsageEntry struct {
 	ContextUtilizationBp *int
 	AnalysisFlags        *int
 	ContextSnapshot      datatypes.JSON
+	// UpstreamRequestID is the id the upstream response carried back (see
+	// model.UsageLog.UpstreamRequestID); empty when there was no upstream call.
+	UpstreamRequestID string
+	// PromptHash / LoopDepth come from LoopFingerprint(body); zero values mean
+	// the submitter computed none (see model.UsageLog).
+	PromptHash string
+	LoopDepth  int
 }
 
 func (e *UsageEntry) cost() float64 {
@@ -325,6 +358,12 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	log.ContextUtilizationBp = entry.ContextUtilizationBp
 	log.AnalysisFlags = entry.AnalysisFlags
 	log.ContextSnapshot = entry.ContextSnapshot
+	if len(entry.PricingDetail) > 0 {
+		log.PricingDetail = entry.PricingDetail
+	}
+	log.UpstreamRequestID = entry.UpstreamRequestID
+	log.PromptHash = entry.PromptHash
+	log.LoopDepth = entry.LoopDepth
 	return log
 }
 
@@ -332,7 +371,9 @@ func (s *UsageService) Log(ctx context.Context, entry *UsageEntry) {
 	log := buildUsageLog(entry)
 	if err := s.repo.Create(ctx, log); err != nil {
 		slog.Error("failed to write usage log", "error", err)
+		return
 	}
+	s.countPricingVolume(ctx, entry)
 }
 
 // LogChecked is Log with the DB result surfaced: nil means the row is
@@ -344,6 +385,7 @@ func (s *UsageService) LogChecked(ctx context.Context, entry *UsageEntry) error 
 		slog.Error("failed to write usage log", "error", err)
 		return err
 	}
+	s.countPricingVolume(ctx, entry)
 	return nil
 }
 
@@ -363,6 +405,9 @@ func (s *UsageService) LogBatchChecked(ctx context.Context, entries []*UsageEntr
 	if err := s.repo.CreateBatch(ctx, logs); err != nil {
 		slog.Error("failed to write usage log batch", "rows", len(logs), "error", err)
 		return err
+	}
+	for _, e := range entries {
+		s.countPricingVolume(ctx, e)
 	}
 	return nil
 }

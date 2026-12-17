@@ -265,7 +265,10 @@ func submitUsageEntryFunc(log usageEntryLogger, entry *service.UsageEntry, prepa
 // submitAttributedUsage stamps the request's attribution onto the entry and
 // submits it. Every usage row built on a request goes through here, so no
 // protocol path forgets the attribution (usage_entry_sites_test.go pins it).
+// The upstream request-id / loop signals are enriched at this single choke
+// point too (still on the request goroutine, where gin.Context is alive).
 func submitAttributedUsage(log usageEntryLogger, c *gin.Context, entry *service.UsageEntry, prepare func()) {
+	middleware.StampRequestSignals(c, entry)
 	middleware.AttributeUsage(c, entry)
 	submitUsageEntryFunc(log, entry, prepare)
 }

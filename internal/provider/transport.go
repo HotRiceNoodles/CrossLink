@@ -229,8 +229,19 @@ type debugTransport struct {
 
 func (t *debugTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	collector := upstream.UpstreamCollectorFromContext(req.Context())
+	tap := upstream.RequestIDTapFromContext(req.Context())
 	if collector == nil {
-		return t.base.RoundTrip(req)
+		if tap == nil {
+			return t.base.RoundTrip(req)
+		}
+		// No debug collection, but the request-id tap is installed (every
+		// gateway request carries one): capture without any of the debug
+		// buffering work.
+		resp, err := t.base.RoundTrip(req)
+		if err == nil {
+			tap.Capture(resp.Header)
+		}
+		return resp, err
 	}
 
 	start := time.Now()
@@ -265,6 +276,10 @@ func (t *debugTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		collector.Add(call)
 		return nil, err
 	}
+
+	// Same tap contract with the collector attached; nil tap (debug-only
+	// requests without the gateway middleware) is a no-op.
+	tap.Capture(resp.Header)
 
 	call.StatusCode = resp.StatusCode
 	call.RespHeaders = upstream.RedactHeaders(resp.Header)

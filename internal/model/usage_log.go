@@ -128,6 +128,26 @@ type UsageLog struct {
 	ContextUtilizationBp *int           `gorm:"default:null" json:"context_utilization_bp,omitempty"`
 	AnalysisFlags        *int           `gorm:"default:null" json:"analysis_flags,omitempty"`
 	ContextSnapshot      datatypes.JSON `gorm:"default:null" json:"context_snapshot,omitempty"`
+	// PricingDetail is how the mapping's pricing rules shaped this row's
+	// cost (migration 000135): the list prices, the effective prices and the
+	// rules in between. NULL for rows priced at the list price and for rows
+	// written before the column existed. No gorm default on purpose: GORM
+	// puts defaulted columns in RETURNING unconditionally, which defeats the
+	// Omit that lets a migration test seed rows on the older schema.
+	PricingDetail datatypes.JSON `json:"pricing_detail,omitempty"`
+	// UpstreamRequestID is the request id the upstream response carried back
+	// (x-request-id and the like; migration 000137) — supplier bills are
+	// matched on it line by line. Empty = the upstream sent none, the row was
+	// written before the column existed, or there was no upstream call
+	// (response-cache HIT, gateway-side rejection).
+	UpstreamRequestID string `gorm:"size:128;not null;default:''" json:"upstream_request_id,omitempty"`
+	// PromptHash / LoopDepth are the per-row loop signals (migration 000138):
+	// the request body's fingerprint (stream / stream_options / user dropped; a
+	// hash only, content is never kept) and how many identical assistant
+	// messages close the conversation (1 = none repeats, 0 = no conversation
+	// structure). See service.LoopFingerprint; the loop scanner reads both.
+	PromptHash string `gorm:"size:64;not null;default:''" json:"prompt_hash,omitempty"`
+	LoopDepth  int    `gorm:"not null;default:0" json:"loop_depth"`
 	// Attribution, recorded when the row is built and never rewritten after
 	// (a key transfer or a team changing cost center moves later rows only):
 	// the person behind the key — its holder, or the signed-in caller when
