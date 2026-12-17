@@ -166,3 +166,53 @@ func (r *DataLensRepository) ListPendingSchedules(ctx context.Context, before ti
 		Find(&schedules).Error
 	return schedules, err
 }
+
+// --- Schedule delivery history ---
+
+// ScheduleDeliveryKeep is how many delivery attempts are kept per schedule.
+const ScheduleDeliveryKeep = 50
+
+// RecordScheduleDelivery stores one delivery attempt and drops the oldest
+// ones of its schedule beyond ScheduleDeliveryKeep.
+func (r *DataLensRepository) RecordScheduleDelivery(ctx context.Context, delivery *model.DataLensScheduleDelivery) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(delivery).Error; err != nil {
+			return err
+		}
+		kept := tx.Model(&model.DataLensScheduleDelivery{}).
+			Select("id").Where("schedule_id = ?", delivery.ScheduleID).
+			Order("id DESC").Limit(ScheduleDeliveryKeep)
+		return tx.Where("schedule_id = ? AND id NOT IN (?)", delivery.ScheduleID, kept).
+			Delete(&model.DataLensScheduleDelivery{}).Error
+	})
+}
+
+// ListScheduleDeliveries returns a schedule's kept delivery attempts, newest
+// first.
+func (r *DataLensRepository) ListScheduleDeliveries(ctx context.Context, scheduleID int64, limit int) ([]model.DataLensScheduleDelivery, error) {
+	var deliveries []model.DataLensScheduleDelivery
+	err := r.db.WithContext(ctx).
+		Where("schedule_id = ?", scheduleID).
+		Order("id DESC").Limit(limit).
+		Find(&deliveries).Error
+	return deliveries, err
+}
+
+// LatestScheduleDeliveries returns the newest delivery attempt of each of the
+// schedules; a schedule that never attempted one is absent from the map.
+func (r *DataLensRepository) LatestScheduleDeliveries(ctx context.Context, scheduleIDs []int64) (map[int64]model.DataLensScheduleDelivery, error) {
+	latest := map[int64]model.DataLensScheduleDelivery{}
+	if len(scheduleIDs) == 0 {
+		return latest, nil
+	}
+	newest := r.db.Model(&model.DataLensScheduleDelivery{}).
+		Select("MAX(id)").Where("schedule_id IN ?", scheduleIDs).Group("schedule_id")
+	var deliveries []model.DataLensScheduleDelivery
+	if err := r.db.WithContext(ctx).Where("id IN (?)", newest).Find(&deliveries).Error; err != nil {
+		return nil, err
+	}
+	for _, d := range deliveries {
+		latest[d.ScheduleID] = d
+	}
+	return latest, nil
+}
