@@ -65,6 +65,13 @@ var proExtraActions = map[string]bool{
 	"key:rotate":   true,
 	"key:hashes":   true,
 	"usage:export": true,
+	// 计价规则（分时段 / 阶梯）的管理接口在商业 overlay、按 Pro 档位放行；
+	// 规则表与求值引擎在社区链，社区版没有规则可建，引擎空转。
+	"pricing:manage": true,
+	// 账务（利润看板、月度账单、供应商账单对账）同上：接口在商业 overlay，Pro 档放行。
+	"billing:profit":    true,
+	"billing:statement": true,
+	"billing:reconcile": true,
 	// Capability alias admin CRUD is Pro-gated end-to-end: the resolver, repo,
 	// and admin handler all live in the commercial overlay, which is only built
 	// into Pro/Enterprise. Runtime usage is additionally gated via the alias
@@ -183,6 +190,8 @@ var enterpriseExtraActions = map[string]bool{
 	"cost_center:create":          true,
 	"cost_center:update":          true,
 	"cost_center:delete":          true,
+	"key_request:create":          true,
+	"key_request:review":          true,
 }
 
 // TierActionSet maps each tier name to its fully enumerated set of allowed actions.

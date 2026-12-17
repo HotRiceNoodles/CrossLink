@@ -109,19 +109,22 @@ func TestAuditActionsProTier(t *testing.T) {
 	}
 }
 
-// TestGovernanceActionsEnterpriseTier：项目、应用、成本中心的 12 个动作只开在
-// Enterprise。project:list 同时是「给 Key 标注项目」的前置（KeyHandler 内联
-// 判断），低档位必须保持关闭，否则标注会绕过档位。
+// TestGovernanceActionsEnterpriseTier：项目、应用、成本中心的 12 个动作，加上 Key 申领的
+// 两个（申请、审批；申领出来的 Key 归在项目下）只开在 Enterprise。project:list 同时是
+// 「给 Key 标注项目」的前置（KeyHandler 内联判断），低档位必须保持关闭，否则标注会绕过档位。
 func TestGovernanceActionsEnterpriseTier(t *testing.T) {
+	actions := []string{"key_request:create", "key_request:review"}
 	for _, noun := range []string{"project", "application", "cost_center"} {
 		for _, verb := range []string{"list", "create", "update", "delete"} {
-			action := noun + ":" + verb
-			if !enterpriseExtraActions[action] || !TierActionSet[TierEnterprise][action] {
-				t.Errorf("Enterprise must allow %s", action)
-			}
-			if TierActionSet[TierCommunity][action] || TierActionSet[TierPro][action] {
-				t.Errorf("%s must stay closed below Enterprise", action)
-			}
+			actions = append(actions, noun+":"+verb)
+		}
+	}
+	for _, action := range actions {
+		if !enterpriseExtraActions[action] || !TierActionSet[TierEnterprise][action] {
+			t.Errorf("Enterprise must allow %s", action)
+		}
+		if TierActionSet[TierCommunity][action] || TierActionSet[TierPro][action] {
+			t.Errorf("%s must stay closed below Enterprise", action)
 		}
 	}
 }

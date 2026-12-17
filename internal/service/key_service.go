@@ -116,6 +116,14 @@ type RotateResult struct {
 }
 
 func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*CreateKeyResult, error) {
+	return s.CreateWith(ctx, input, nil)
+}
+
+// CreateWith issues a key and lets extra write beside it inside the same
+// transaction: when extra returns an error, the key row and its hash roll
+// back with it, so no key outlives the bookkeeping it belongs to. created
+// carries the stored key's id and plaintext for extra to reference.
+func (s *KeyService) CreateWith(ctx context.Context, input *CreateKeyInput, extra func(tx *gorm.DB, created *CreateKeyResult) error) (*CreateKeyResult, error) {
 	rawKey := input.RawKey
 	if rawKey == "" {
 		generated, err := generateRawKey()
@@ -179,6 +187,13 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 		IsPrimary: true,
 	}
 
+	result := &CreateKeyResult{
+		APIKey:        rawKey,
+		KeyPrefix:     prefix,
+		KeyHash:       keyHash,
+		ProjectID:     key.ProjectID,
+		ApplicationID: key.ApplicationID,
+	}
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(key).Error; err != nil {
 			return fmt.Errorf("create api key: %w", err)
@@ -186,6 +201,10 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 		hashRecord.APIKeyID = key.ID
 		if err := tx.Create(hashRecord).Error; err != nil {
 			return fmt.Errorf("create hash record: %w", err)
+		}
+		result.ID = key.ID
+		if extra != nil {
+			return extra(tx, result)
 		}
 		return nil
 	})
@@ -197,14 +216,7 @@ func (s *KeyService) Create(ctx context.Context, input *CreateKeyInput) (*Create
 	// (e.g., an imported equal-value key tried prior to registration).
 	s.invalidateCache(ctx, keyHash)
 
-	return &CreateKeyResult{
-		APIKey:        rawKey,
-		KeyPrefix:     prefix,
-		KeyHash:       keyHash,
-		ID:            key.ID,
-		ProjectID:     key.ProjectID,
-		ApplicationID: key.ApplicationID,
-	}, nil
+	return result, nil
 }
 
 func (s *KeyService) Validate(ctx context.Context, rawKey string) (*model.APIKey, error) {

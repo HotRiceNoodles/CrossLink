@@ -101,9 +101,13 @@ func (h *KeyHandler) denyFiling(c *gin.Context, action, resourceID, name string)
 }
 
 // checkKeyOwnership verifies the caller has access to the key.
-// Admin sees all; non-admin must be a member of the key's team.
+// Admin sees all; an org admin manages every key of their own organization;
+// anyone else must be a member of the key's team.
 func (h *KeyHandler) checkKeyOwnership(c *gin.Context, key *model.APIKey) bool {
 	if IsAdmin(c) {
+		return true
+	}
+	if orgID := GetOrgID(c); ReadsWholeOrg(c) && orgID > 0 && key.OrgID != nil && *key.OrgID == orgID {
 		return true
 	}
 	if key.TeamID == nil {
@@ -111,6 +115,25 @@ func (h *KeyHandler) checkKeyOwnership(c *gin.Context, key *model.APIKey) bool {
 	}
 	_, err := h.teamRepo.GetMember(c.Request.Context(), *key.TeamID, GetUserID(c))
 	return err == nil
+}
+
+// keyLimit is a request's rate limit under its field name.
+type keyLimit struct {
+	name  string
+	value *int
+}
+
+// negativeLimit names the first of the limits that is below zero, or "" when
+// none is. Zero means "no limit" for each of them, so a negative one is a
+// mistake rather than a tighter limit. A limit the request left out is not
+// looked at.
+func negativeLimit(limits ...keyLimit) string {
+	for _, l := range limits {
+		if l.value != nil && *l.value < 0 {
+			return l.name
+		}
+	}
+	return ""
 }
 
 func (h *KeyHandler) Create(c *gin.Context) {
@@ -189,6 +212,13 @@ func (h *KeyHandler) Create(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "concurrency_limit must be >= 0")
 		return
 	}
+	if name := negativeLimit(keyLimit{"tpm_limit", &input.TPMLimit}, keyLimit{"rpm_limit", &input.RPMLimit}); name != "" {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, name+" must be >= 0")
+		return
+	}
 	if input.PriceMultiplier != nil && (*input.PriceMultiplier < 0.01 || *input.PriceMultiplier > 10) {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
@@ -255,7 +285,9 @@ func (h *KeyHandler) Create(c *gin.Context) {
 func (h *KeyHandler) List(c *gin.Context) {
 	var keys []model.APIKey
 	var err error
-	if IsAdmin(c) {
+	// An org admin lists their organization's keys, team or no team, as the
+	// platform admin does (org 0 = every organization).
+	if ReadsWholeOrg(c) {
 		keys, err = h.keySvc.List(c.Request.Context(), GetOrgID(c))
 	} else {
 		keys, err = h.keySvc.ListByTeam(c.Request.Context(), GetTeamID(c))
@@ -340,6 +372,20 @@ func (h *KeyHandler) Update(c *gin.Context) {
 			h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "concurrency_limit must be >= 0")
+		return
+	}
+	if input.MaxBudget != nil && *input.MaxBudget < 0 {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "budget_negative"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrBudgetNegative, "max_budget must be >= 0")
+		return
+	}
+	if name := negativeLimit(keyLimit{"tpm_limit", input.TPMLimit}, keyLimit{"rpm_limit", input.RPMLimit}); name != "" {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, name+" must be >= 0")
 		return
 	}
 	if input.PriceMultiplier != nil && (*input.PriceMultiplier < 0.01 || *input.PriceMultiplier > 10) {
