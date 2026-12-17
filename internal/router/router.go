@@ -14,6 +14,7 @@ import (
 
 	"github.com/crosslink/internal/license"
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/pricing"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/secret"
 )
@@ -48,6 +49,10 @@ type Resolver struct {
 	latencySvc     LatencyProvider
 	activeTracker  ActiveRequestsProvider
 	secretResolver *secret.SecretResolver
+	// pricer applies the mappings' pricing rules (time windows, tiers) as
+	// routes leave the resolver. nil = list prices, the Community default.
+	// Set via SetRoutePricer — NewResolver keeps its positional signature.
+	pricer RoutePricer
 	// P4 (v5.1 D-1): health-score closure for cache-hit reordering. nil = legacy
 	// binary IsHealthyModel filter only. Set via SetHealthScoreFn (Setter, NOT
 	// NewResolver — overlay capability_test.go calls NewResolver positionally).
@@ -93,13 +98,17 @@ type Resolver struct {
 	// SetAccountPool. accountCache: provider id -> *accountPool; wildcardCache:
 	// org id -> *wildcardEntry. Both are cleared by invalidateWhere and
 	// published under the same epoch barrier as the mapping cache.
-	accountCache    sync.Map
-	wildcardCache   sync.Map
-	poolFlights     flightGroup[*accountPool]
-	accounts        AccountPoolSource
-	quota           *AccountQuotaTracker
-	cooldowns       AccountCooldownReader
-	affinity        *AccountAffinity
+	accountCache  sync.Map
+	wildcardCache sync.Map
+	poolFlights   flightGroup[*accountPool]
+	accounts      AccountPoolSource
+	quota         *AccountQuotaTracker
+	cooldowns     AccountCooldownReader
+	affinity      *AccountAffinity
+	// Directed allocations of the pool's accounts (000140), wired through
+	// SetAccountAllocations; nil = every account is shared.
+	allocations     AccountAllocationSource
+	allocUsage      *AccountAllocationTracker
 	wildcardFlights flightGroup[[]wildcardRule]
 	// exactMiss is a BOUNDED negative cache of (model, org) pairs that have no
 	// exact mapping. A model served only by a wildcard rule can never be
@@ -213,6 +222,11 @@ type RouteResult struct {
 	// AllowedExtensions: dialect params this route opts in to forwarding.
 	RequestOverrides  map[string]any
 	AllowedExtensions []string
+	// ModelID is the provider_models.id behind this route (0 for a route not
+	// built from a mapping). Pricing is the rule state that produced
+	// InputPrice / OutputPrice; nil = the mapping's list prices.
+	ModelID int64
+	Pricing *pricing.RoutePrice
 	// ThinkingDialect is the mapping's extra_config.thinking_dialect: the wire
 	// form in which the upstream reads the thinking on/off switch (one of
 	// admission.ThinkingDialects). "" = none declared. Applied per candidate
@@ -245,6 +259,25 @@ type RouteResult struct {
 	PoolMaxSwitches int
 	// UpstreamHeaders is the merged provider + account header policy.
 	UpstreamHeaders *provider.UpstreamHeaderPolicy
+	// Allocation is the directed allocation an account route serves under for
+	// this caller (migration 000140); nil = none. Its monthly share is charged
+	// when the request settles.
+	Allocation *model.ProviderAccountAllocation
+	// PrevAPIKey / PrevKeyUntil carry the key a rotation replaced (on the
+	// provider's own routes and on account routes alike): until the deadline,
+	// the fallback engine retries with it when the upstream refuses the
+	// current key.
+	PrevAPIKey   string
+	PrevKeyUntil time.Time
+}
+
+// PreviousKey returns the key a rotation replaced when it may still stand in
+// for the current one at now.
+func (r *RouteResult) PreviousKey(now time.Time) (string, bool) {
+	if r.PrevAPIKey == "" || r.PrevKeyUntil.IsZero() || !now.Before(r.PrevKeyUntil) {
+		return "", false
+	}
+	return r.PrevAPIKey, true
 }
 
 // HealthKey is the circuit name the route's attempts are recorded under: the
@@ -319,7 +352,49 @@ func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) (
 // resolveModel is Resolve without the alias step: a real model name resolved
 // through the caches. The capability alias resolver calls it for its members, so
 // a member named like another alias is looked up as a plain model — no recursion.
+// Routes leave here already priced (see priceRoutes).
 func (r *Resolver) resolveModel(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
+	routes, err := r.resolveModelUnpriced(ctx, modelName, orgID)
+	if err != nil {
+		return nil, err
+	}
+	r.priceRoutes(ctx, routes)
+	return routes, nil
+}
+
+// priceRoutes applies the mappings' pricing rules to the routes of one
+// request, in place. Every later consumer of the route — the budget
+// reservation, the handlers' settlement, the response-cache snapshot — reads
+// InputPrice / OutputPrice off this object, so they all quote the rule price
+// without knowing about rules. A rule load failure quotes the list price:
+// pricing must never fail a request.
+func (r *Resolver) priceRoutes(ctx context.Context, routes []*RouteResult) {
+	p := r.pricer
+	if p == nil || len(routes) == 0 {
+		return
+	}
+	now := time.Now()
+	// The context tier is decided on the request's estimated prompt size
+	// here and re-run with the actual tokens at settlement (Reprice).
+	estimate := pricing.InputEstimate(ctx)
+	for _, rt := range routes {
+		if rt == nil || rt.ModelID <= 0 {
+			continue
+		}
+		rp, err := p.PriceRoute(ctx, rt.ModelID, rt.InputPrice, rt.OutputPrice, now)
+		if err != nil {
+			slog.Debug("pricing rules unavailable; list price quoted", "mapping_id", rt.ModelID, "error", err)
+			continue
+		}
+		if rp == nil {
+			continue
+		}
+		in, out, _ := rp.Price(estimate)
+		rt.InputPrice, rt.OutputPrice, rt.Pricing = in, out, rp
+	}
+}
+
+func (r *Resolver) resolveModelUnpriced(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
 	cacheKey := fmt.Sprintf("%s:%d", modelName, orgID)
 	// Degradation negative-cache: while a recent mapping-lookup failure
 	// suppresses DB access, answer 503 from memory instead of re-dialing a
@@ -785,6 +860,15 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 			}
 			providerCopy := *rc.ProviderRow
 			providerCopy.APIKey = resolved
+			// The key a rotation replaced is resolved the same way and carried
+			// on the route, not on the row, so nothing but the fallback reads it.
+			if providerCopy.PrevKeyActive(time.Now()) {
+				if prev, err := r.secretResolver.Resolve(ctx, providerCopy.PrevAPIKey); err != nil {
+					slog.Warn("previous key cannot be resolved, not kept as fallback", "provider", providerCopy.Name, "error", err)
+				} else {
+					rc.PrevAPIKey, rc.PrevKeyUntil = prev, *providerCopy.PrevKeyUntil
+				}
+			}
 			rc.ProviderRow = &providerCopy
 		}
 	}
