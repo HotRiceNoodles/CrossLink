@@ -37,9 +37,20 @@ type UsageAgg struct {
 	Cost     float64
 }
 
-// UsageSummer aggregates today's usage per API key.
+// patCostSQL is the cost the PAT read routes sum: the upstream one for the
+// platform admin, the customer-billable one for everyone else — the basis of
+// /usage and of DataLens (ux-governance-plan §18).
+func patCostSQL(c *gin.Context) string {
+	if IsAdmin(c) {
+		return "cost"
+	}
+	return usageBillableSQL
+}
+
+// UsageSummer aggregates today's usage per API key. billable selects the
+// customer-billable cost over the upstream one.
 type UsageSummer interface {
-	TodayByKey(ctx context.Context, keyIDs []int64) (map[int64]UsageAgg, error)
+	TodayByKey(ctx context.Context, keyIDs []int64, costSQL string) (map[int64]UsageAgg, error)
 }
 
 // DailyAgg holds one day's usage totals.
@@ -53,14 +64,14 @@ type DailyAgg struct {
 // usageAggregator aggregates usage_logs by day (consumer-side interface).
 type usageAggregator interface {
 	// orgID scopes the aggregation to one org; 0 = unscoped (admin view).
-	DailySummary(ctx context.Context, orgID int64, since time.Time) ([]DailyAgg, error)
+	DailySummary(ctx context.Context, orgID int64, costSQL string, since time.Time) ([]DailyAgg, error)
 }
 
 // teamScopedAggregator is the team-narrowing capability of an usageAggregator
 // (the production GormUsageAggregator has it). A caller limited to a team
 // must never be served by an aggregator that cannot narrow.
 type teamScopedAggregator interface {
-	DailySummaryForTeam(ctx context.Context, orgID, teamID int64, since time.Time) ([]DailyAgg, error)
+	DailySummaryForTeam(ctx context.Context, orgID, teamID int64, costSQL string, since time.Time) ([]DailyAgg, error)
 }
 
 // GormUsageAggregator is the real usageAggregator backed by usage_logs.
@@ -69,20 +80,20 @@ type GormUsageAggregator struct {
 	DB *gorm.DB
 }
 
-func (a *GormUsageAggregator) DailySummary(ctx context.Context, orgID int64, since time.Time) ([]DailyAgg, error) {
-	return a.dailySummary(ctx, orgID, nil, since)
+func (a *GormUsageAggregator) DailySummary(ctx context.Context, orgID int64, costSQL string, since time.Time) ([]DailyAgg, error) {
+	return a.dailySummary(ctx, orgID, nil, costSQL, since)
 }
 
-func (a *GormUsageAggregator) DailySummaryForTeam(ctx context.Context, orgID, teamID int64, since time.Time) ([]DailyAgg, error) {
-	return a.dailySummary(ctx, orgID, &teamID, since)
+func (a *GormUsageAggregator) DailySummaryForTeam(ctx context.Context, orgID, teamID int64, costSQL string, since time.Time) ([]DailyAgg, error) {
+	return a.dailySummary(ctx, orgID, &teamID, costSQL, since)
 }
 
-func (a *GormUsageAggregator) dailySummary(ctx context.Context, orgID int64, teamID *int64, since time.Time) ([]DailyAgg, error) {
+func (a *GormUsageAggregator) dailySummary(ctx context.Context, orgID int64, teamID *int64, costSQL string, since time.Time) ([]DailyAgg, error) {
 	var rows []DailyAgg
 	bucketExpr := dayBucketExpr(a.DB.Dialector.Name(), "created_at")
 	q := a.DB.WithContext(ctx).
 		Table("usage_logs").
-		Select(bucketExpr+" as date, COUNT(*) as requests, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost").
+		Select(bucketExpr+" as date, COUNT(*) as requests, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM("+costSQL+"), 0) as cost").
 		Where("created_at >= ?", since)
 	if orgID > 0 {
 		q = q.Where("org_id = ?", orgID)
@@ -135,7 +146,7 @@ type GormUsageSummer struct {
 	DB *gorm.DB
 }
 
-func (s *GormUsageSummer) TodayByKey(ctx context.Context, keyIDs []int64) (map[int64]UsageAgg, error) {
+func (s *GormUsageSummer) TodayByKey(ctx context.Context, keyIDs []int64, costSQL string) (map[int64]UsageAgg, error) {
 	result := make(map[int64]UsageAgg, len(keyIDs))
 	if len(keyIDs) == 0 {
 		return result, nil
@@ -149,7 +160,7 @@ func (s *GormUsageSummer) TodayByKey(ctx context.Context, keyIDs []int64) (map[i
 	}
 	err := s.DB.WithContext(ctx).
 		Table("usage_logs").
-		Select("api_key_id, COUNT(*) as req, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM(cost), 0) as cost").
+		Select("api_key_id, COUNT(*) as req, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens, COALESCE(SUM("+costSQL+"), 0) as cost").
 		Where("api_key_id IN ? AND created_at >= ?", keyIDs, today).
 		Group("api_key_id").
 		Scan(&rows).Error
@@ -173,26 +184,29 @@ type patKeyDTO struct {
 	TodayCost     float64    `json:"today_cost"`
 }
 
-// patCallerScope is the PAT caller's tenant scope: the platform admin is
-// unscoped, anyone else is limited to their team and, through it, their org.
-// It does not follow applyTeamScope for org admins, who read the whole org on
-// the admin surface but have no team to scope a PAT to — they get nothing
-// here. The PAT middleware used to stamp org_id = 0 on every request, which
-// the repository layer reads as "no filter", so every PAT saw every tenant's
-// rows (audit #11).
-func patCallerScope(c *gin.Context) (orgID, teamID int64, admin bool) {
+// patCallerScope is the PAT caller's tenant scope: wholeOrg is true for the
+// platform admin, who is unscoped (orgID 0), and for an org admin inside their
+// organization (orgID set), anyone else is limited to their team. An org
+// admin with no organization has nothing to scope to and gets nothing here,
+// like a member of no team.
+// It does not follow applyTeamScope as it is: the PAT middleware used to stamp
+// org_id = 0 on every request, which the repository layer reads as "no
+// filter", so every PAT saw every tenant's rows (audit #11).
+func patCallerScope(c *gin.Context) (orgID, teamID int64, wholeOrg bool) {
 	if IsAdmin(c) {
 		return 0, 0, true
 	}
-	return GetOrgID(c), GetTeamID(c), false
+	orgID, teamID = GetOrgID(c), GetTeamID(c)
+	return orgID, teamID, IsOrgAdmin(c) && orgID > 0
 }
 
-// visibleKeys lists the keys the caller may see; a non-admin without a team
-// has nothing to scope to and gets nothing.
+// visibleKeys lists the keys the caller may see: the whole organization's for
+// a whole-org caller, the team's for a team member; a caller without a team
+// and without the whole organization has nothing to scope to and gets nothing.
 func (h *PATReadHandler) visibleKeys(c *gin.Context) ([]model.APIKey, error) {
-	orgID, teamID, admin := patCallerScope(c)
+	orgID, teamID, wholeOrg := patCallerScope(c)
 	switch {
-	case admin:
+	case wholeOrg:
 		return h.keyLister.List(c.Request.Context(), orgID)
 	case teamID > 0:
 		return h.keyLister.ListByTeam(c.Request.Context(), teamID)
@@ -212,7 +226,7 @@ func (h *PATReadHandler) Keys(c *gin.Context) {
 	for i, k := range keys {
 		keyIDs[i] = k.ID
 	}
-	agg, err := h.usageSummer.TodayByKey(c.Request.Context(), keyIDs)
+	agg, err := h.usageSummer.TodayByKey(c.Request.Context(), keyIDs, patCostSQL(c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to aggregate usage"})
 		return
@@ -256,21 +270,22 @@ func (h *PATReadHandler) Usage(c *gin.Context) {
 	}
 	since := localMidnight(time.Now().AddDate(0, 0, -days))
 
-	orgID, teamID, admin := patCallerScope(c)
+	orgID, teamID, wholeOrg := patCallerScope(c)
+	costSQL := patCostSQL(c)
 	var rows []DailyAgg
 	var err error
 	switch {
-	case !admin && teamID <= 0:
-		// No team to scope to: an unscoped aggregation is the whole instance.
+	case wholeOrg:
+		rows, err = h.agg.DailySummary(c.Request.Context(), orgID, costSQL, since)
 	case teamID > 0:
 		scoped, ok := h.agg.(teamScopedAggregator)
 		if !ok {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to aggregate usage"})
 			return
 		}
-		rows, err = scoped.DailySummaryForTeam(c.Request.Context(), orgID, teamID, since)
+		rows, err = scoped.DailySummaryForTeam(c.Request.Context(), orgID, teamID, costSQL, since)
 	default:
-		rows, err = h.agg.DailySummary(c.Request.Context(), orgID, since)
+		// No team to scope to: an unscoped aggregation is the whole instance.
 	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to aggregate usage"})

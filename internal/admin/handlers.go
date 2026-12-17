@@ -19,6 +19,7 @@ import (
 type AdminHandlers struct {
 	Provider      *ProviderHandler
 	Model         *ModelHandler
+	ModelCatalog  *ModelCatalogHandler
 	Key           *KeyHandler
 	Usage         *UsageHandler
 	System        *SystemHandler
@@ -88,6 +89,7 @@ func ProvideAdminHandlers(deps *AdminDeps) *AdminHandlers {
 			deps.CacheSvc,
 			deps.AuditSvc,
 		),
+		ModelCatalog: NewModelCatalogHandler(deps.Repos.ModelCatalogRepo, deps.AuditSvc),
 		Key: NewKeyHandler(
 			deps.Svcs.KeySvc,
 			deps.Repos.TeamRepo,

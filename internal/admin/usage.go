@@ -184,6 +184,7 @@ var usageListColumns = []string{
 	"fallback_count", "retry_count", "guardrail_triggered", "guardrail_rule",
 	"plan_overflow", "affinity_hit",
 	"cache_hit", "agent_type", "security_events",
+	"upstream_request_id", "prompt_hash", "loop_depth",
 	"image_count", "image_size", "image_quality",
 	"system_tokens", "history_tokens", "question_tokens", "tool_tokens", "tool_output_tokens",
 	"context_window", "context_utilization_bp", "analysis_flags", "context_snapshot",

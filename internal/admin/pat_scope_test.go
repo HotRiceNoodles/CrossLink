@@ -7,6 +7,8 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,20 +42,22 @@ func (s *patListSpy) ListByTeam(_ context.Context, teamID int64) ([]model.APIKey
 	return []model.APIKey{{ID: 2, Name: "team-only", TeamID: &teamID}}, nil
 }
 
-// patAggSpy records which aggregation the usage handler chose.
+// patAggSpy records which aggregation the usage handler chose, and the cost it
+// asked to sum.
 type patAggSpy struct {
 	unscopedOrg   int64
+	costSQL       string
 	teamUsed      bool
 	teamOrg, team int64
 }
 
-func (a *patAggSpy) DailySummary(_ context.Context, orgID int64, _ time.Time) ([]DailyAgg, error) {
-	a.unscopedOrg = orgID
+func (a *patAggSpy) DailySummary(_ context.Context, orgID int64, costSQL string, _ time.Time) ([]DailyAgg, error) {
+	a.unscopedOrg, a.costSQL = orgID, costSQL
 	return []DailyAgg{{Date: "2026-11-01", Requests: 100}}, nil
 }
 
-func (a *patAggSpy) DailySummaryForTeam(_ context.Context, orgID, teamID int64, _ time.Time) ([]DailyAgg, error) {
-	a.teamUsed, a.teamOrg, a.team = true, orgID, teamID
+func (a *patAggSpy) DailySummaryForTeam(_ context.Context, orgID, teamID int64, costSQL string, _ time.Time) ([]DailyAgg, error) {
+	a.teamUsed, a.teamOrg, a.team, a.costSQL = true, orgID, teamID, costSQL
 	return []DailyAgg{{Date: "2026-11-01", Requests: 3}}, nil
 }
 
@@ -106,6 +110,34 @@ func TestPATRead_NonAdminIsScopedToTheirTeam(t *testing.T) {
 		assert.Contains(t, w.Body.String(), `"data":[]`)
 	})
 
+	t.Run("an org admin inside their organization lists it", func(t *testing.T) {
+		t.Parallel()
+		spy := &patListSpy{}
+		w := patScopedCall(t, newKeys(spy), model.RoleOrgAdmin, 9, 0, (*PATReadHandler).Keys)
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, []int64{9}, spy.listCalls, "listed by their organization")
+		assert.Empty(t, spy.listByTeamCall)
+		assert.Contains(t, w.Body.String(), "everywhere")
+	})
+
+	t.Run("an org admin who is in a team too still lists the organization", func(t *testing.T) {
+		t.Parallel()
+		spy := &patListSpy{}
+		patScopedCall(t, newKeys(spy), model.RoleOrgAdmin, 9, 7, (*PATReadHandler).Keys)
+		assert.Equal(t, []int64{9}, spy.listCalls)
+		assert.Empty(t, spy.listByTeamCall)
+	})
+
+	t.Run("an org admin with no organization sees nothing", func(t *testing.T) {
+		t.Parallel()
+		spy := &patListSpy{}
+		w := patScopedCall(t, newKeys(spy), model.RoleOrgAdmin, 0, 0, (*PATReadHandler).Keys)
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Empty(t, spy.listCalls, "org 0 would list every organization: the whole-org listing must not be used")
+		assert.Empty(t, spy.listByTeamCall)
+		assert.Contains(t, w.Body.String(), `"data":[]`)
+	})
+
 	t.Run("budgets follow the same listing", func(t *testing.T) {
 		t.Parallel()
 		spy := &patListSpy{}
@@ -122,14 +154,17 @@ func TestPATRead_UsageFollowsTheTeamScope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	for _, tc := range []struct {
-		name  string
-		role  string
-		org   int64
-		team  int64
-		isMem bool
+		name    string
+		role    string
+		org     int64
+		team    int64
+		isMem   bool
+		costSQL string
 	}{
-		{"admin", model.RoleAdmin, 0, 0, false},
-		{"member", model.RoleMember, 9, 7, true},
+		{"admin", model.RoleAdmin, 0, 0, false, "cost"},
+		{"member", model.RoleMember, 9, 7, true, usageBillableSQL},
+		{"org admin inside their organization", model.RoleOrgAdmin, 9, 0, false, usageBillableSQL},
+		{"org admin who is in a team too", model.RoleOrgAdmin, 9, 7, false, usageBillableSQL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -143,10 +178,23 @@ func TestPATRead_UsageFollowsTheTeamScope(t *testing.T) {
 				assert.Equal(t, tc.team, agg.team)
 			} else {
 				assert.False(t, agg.teamUsed)
-				assert.Equal(t, int64(0), agg.unscopedOrg)
+				assert.Equal(t, tc.org, agg.unscopedOrg, "aggregated for the organization; 0 = unscoped")
 			}
+			assert.Equal(t, tc.costSQL, agg.costSQL, "only the platform admin reads the upstream cost")
 		})
 	}
+
+	t.Run("an org admin with no organization gets an empty summary without querying", func(t *testing.T) {
+		t.Parallel()
+		agg := &patAggSpy{}
+		h := NewPATReadHandler(PATReadDeps{UsageAgg: agg})
+		w := patScopedCall(t, h, model.RoleOrgAdmin, 0, 0, (*PATReadHandler).Usage)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.False(t, agg.teamUsed)
+		assert.Zero(t, agg.unscopedOrg)
+		assert.Empty(t, agg.costSQL)
+		assert.Contains(t, w.Body.String(), `"days":[]`)
+	})
 
 	t.Run("a member without a team gets an empty summary without querying", func(t *testing.T) {
 		t.Parallel()
@@ -170,6 +218,54 @@ func TestPATRead_UsageFollowsTheTeamScope(t *testing.T) {
 		assert.Equal(t, http.StatusInternalServerError, w.Code, "fail closed: never fall back to the org-wide aggregation")
 		assert.False(t, used)
 	})
+}
+
+// The cost a PAT reads is the customer-billable one for everyone but the
+// platform admin, who reads the upstream one — the rule of /usage and of
+// DataLens (ux-governance-plan §18). The read routes used to sum the upstream
+// cost for every caller.
+func TestPATRead_UsageSumsTheCostBasisOfTheRole(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.UsageLog{}))
+	org, team := int64(9), int64(7)
+	for i := 0; i < 2; i++ {
+		// Billed at twice the upstream cost, as a key with a multiplier of 2 is.
+		require.NoError(t, db.Create(&model.UsageLog{
+			RequestID: fmt.Sprintf("pat-basis-%d", i), OrgID: &org, TeamID: &team,
+			Cost: 3, BillableCost: 6, Currency: "CNY", RouteType: "openai", StatusCode: 200,
+			CreatedAt: time.Now().UTC().Add(-time.Minute),
+		}).Error)
+	}
+
+	for _, tc := range []struct {
+		name string
+		role string
+		org  int64
+		team int64
+		want float64
+	}{
+		{"platform admin reads the upstream cost", model.RoleAdmin, 0, 0, 6},
+		{"org admin reads the billable cost", model.RoleOrgAdmin, 9, 0, 12},
+		{"team member reads the billable cost", model.RoleMember, 9, 7, 12},
+	} {
+		// Sequential: the subtests share one in-memory SQLite database.
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewPATReadHandler(PATReadDeps{UsageAgg: &GormUsageAggregator{DB: db}})
+			w := patScopedCall(t, h, tc.role, tc.org, tc.team, (*PATReadHandler).Usage)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var resp struct {
+				Data struct {
+					Total patUsageTotalDTO `json:"total"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.InDelta(t, 2, resp.Data.Total.Requests, 0)
+			assert.InDelta(t, tc.want, resp.Data.Total.Cost, 0.0001)
+		})
+	}
 }
 
 // --- revocation ---

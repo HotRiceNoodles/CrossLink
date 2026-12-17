@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/crosslink/internal/admin"
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/crypto"
 	"github.com/crosslink/internal/debug"
@@ -53,6 +54,9 @@ type AppDeps struct {
 	UsageSvc       *service.UsageService
 	BudgetSvc      *service.BudgetService // M5 ceiling reservation; consumed by overlay handlers (G-R3)
 	BudgetAlertSvc service.BudgetAlertServiceInterface
+	// PricingEngine applies the mappings' pricing rules on the route; exposed
+	// so the overlay's rule admin API can drop its cache after a write.
+	PricingEngine  *service.PricingEngine
 	GuardrailSvc   *guardrail.GuardrailService
 	Config         *config.Config
 	Settings       *settings.Provider // runtime DB-backed operational config (P2)
@@ -69,6 +73,10 @@ type AppDeps struct {
 	DataLensRepo   *repository.DataLensRepository
 	DataLensAggSvc *service.DataLensAggregatorService // manual aggregate refresh seam (POST /datalens/refresh-aggregates); always constructed, only Run() is dialect-gated
 	AppCtx         context.Context                    // application-lifetime context for background goroutines
+	// AdminHandlers are the community admin handlers, set during FullSetup
+	// before ExtraRoutes runs. The overlay's key rotation (000140) rides on
+	// the provider handler's key storage and after-change hooks.
+	AdminHandlers *admin.AdminHandlers
 }
 
 // Extensions holds Commercial-only plugins injected at startup.

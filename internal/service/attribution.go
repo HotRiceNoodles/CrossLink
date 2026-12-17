@@ -56,3 +56,22 @@ func attributionID(v int64) *int64 {
 	}
 	return &v
 }
+
+// CallerScopeOf is the caller's organization, team and project as the plan
+// pool's allocations see them: straight off the key, the project being the one
+// the attribution filed the request under. A nil key gives the zero scope,
+// which no allocation matches.
+func CallerScopeOf(key *model.APIKey, attribution Attribution) model.CallerScope {
+	if key == nil {
+		return model.CallerScope{}
+	}
+	var scope model.CallerScope
+	if key.OrgID != nil {
+		scope.OrgID = *key.OrgID
+	}
+	if key.TeamID != nil {
+		scope.TeamID = *key.TeamID
+	}
+	scope.ProjectID = attribution.ProjectID
+	return scope
+}

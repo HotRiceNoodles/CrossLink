@@ -68,6 +68,7 @@ func BuildBundle(db *gorm.DB, encStore *secret.EncryptedDBStore) (*ExportBundle,
 			continue
 		}
 		pe.ExtraConfig = extra
+		pe.ExpiresAt, pe.RotationPeriodDays = p.ExpiresAt, p.RotationPeriodDays
 
 		// An account whose key cannot be recovered is skipped on its own: the
 		// rest of the provider (and its other accounts) still exports.
@@ -79,6 +80,7 @@ func BuildBundle(db *gorm.DB, encStore *secret.EncryptedDBStore) (*ExportBundle,
 				Status:       &a.Status,
 				PlanTier:     a.PlanTier,
 				ExtraHeaders: headersMap(a.ExtraHeaders),
+				Reserved:     a.Reserved, ExpiresAt: a.ExpiresAt, RotationPeriodDays: a.RotationPeriodDays,
 			}
 			key, err := resolveForExport(encStore, a.APIKey)
 			if err != nil {

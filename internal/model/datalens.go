@@ -3,6 +3,7 @@ package model
 import (
 	"time"
 
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -224,3 +225,33 @@ type DataLensSchedule struct {
 }
 
 func (DataLensSchedule) TableName() string { return "datalens_schedules" }
+
+// How a scheduled report's delivery attempt ended.
+const (
+	ScheduleDeliverySent    = "sent"    // every channel took it
+	ScheduleDeliveryPartial = "partial" // some channels did
+	ScheduleDeliveryFailed  = "failed"  // none did, or the report could not be built
+)
+
+// DataLensScheduleDelivery is one attempt to deliver a scheduled report: a
+// run of the scheduler, or a test sent from the console (IsTest). A failed
+// attempt is recorded like a successful one, so that a schedule which
+// delivers nothing does not look healthy. Error says why nothing could be
+// delivered; Results holds, per channel, whether it took the report.
+type DataLensScheduleDelivery struct {
+	ID         int64  `gorm:"primaryKey" json:"id"`
+	OrgID      int64  `gorm:"not null" json:"org_id"`
+	ScheduleID int64  `gorm:"not null;index:idx_dsd_schedule" json:"schedule_id"`
+	IsTest     bool   `gorm:"not null;default:false" json:"is_test"`
+	Status     string `gorm:"size:16;not null" json:"status"`
+	// Rows is how many rows the delivered report had.
+	Rows       int            `gorm:"not null;default:0" json:"rows"`
+	DurationMs int64          `gorm:"not null;default:0" json:"duration_ms"`
+	Error      string         `gorm:"type:text" json:"error"`
+	Results    datatypes.JSON `gorm:"type:jsonb;not null;default:'[]'" json:"results"`
+	// CreatedBy is who sent a test; 0 for the scheduler.
+	CreatedBy int64     `gorm:"not null;default:0" json:"created_by"`
+	CreatedAt time.Time `gorm:"not null" json:"created_at"`
+}
+
+func (DataLensScheduleDelivery) TableName() string { return "datalens_schedule_deliveries" }

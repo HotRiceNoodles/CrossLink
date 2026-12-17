@@ -30,6 +30,11 @@ type ProviderExport struct {
 	APIKey      string         `yaml:"api_key"`
 	ExtraConfig map[string]any `yaml:"extra_config,omitempty"`
 	Status      int16          `yaml:"status"`
+	// The key's expiry and rotation cadence travel with the provider (000140).
+	// The rotation record does not: rotated_at is the import's own moment, and
+	// a previous key is never exported.
+	ExpiresAt          *time.Time `yaml:"expires_at,omitempty"`
+	RotationPeriodDays *int       `yaml:"rotation_period_days,omitempty"`
 	// Accounts are the provider's plan-pool accounts (docs/design/
 	// coding-token-plan-pool.md §9.5). Nested under their provider so the
 	// association survives cross-instance import without a name map.
@@ -53,6 +58,12 @@ type ProviderAccountExport struct {
 	PlanTier     string            `yaml:"plan_tier,omitempty"`
 	QuotaConfig  map[string]any    `yaml:"quota_config,omitempty"`
 	ExtraHeaders map[string]string `yaml:"extra_headers,omitempty"`
+	// Reserved and the plan's expiry travel with the account (000140). The
+	// key's rotation record does not: rotated_at is the import's own moment
+	// and a previous key is never exported.
+	Reserved           bool       `yaml:"reserved,omitempty"`
+	ExpiresAt          *time.Time `yaml:"expires_at,omitempty"`
+	RotationPeriodDays *int       `yaml:"rotation_period_days,omitempty"`
 }
 
 // ModelExport mirrors model.ProviderModel. ProviderName replaces ProviderID so

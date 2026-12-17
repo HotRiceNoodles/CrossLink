@@ -15,7 +15,7 @@ import (
 
 type patUsageAggFunc func(ctx context.Context, orgID int64, since time.Time) ([]DailyAgg, error)
 
-func (f patUsageAggFunc) DailySummary(ctx context.Context, orgID int64, since time.Time) ([]DailyAgg, error) {
+func (f patUsageAggFunc) DailySummary(ctx context.Context, orgID int64, _ string, since time.Time) ([]DailyAgg, error) {
 	return f(ctx, orgID, since)
 }
 
@@ -31,7 +31,7 @@ func (f patKeyListerFunc) ListByTeam(ctx context.Context, teamID int64) ([]model
 
 type patUsageSummerFunc func(ctx context.Context, keyIDs []int64) (map[int64]UsageAgg, error)
 
-func (f patUsageSummerFunc) TodayByKey(ctx context.Context, keyIDs []int64) (map[int64]UsageAgg, error) {
+func (f patUsageSummerFunc) TodayByKey(ctx context.Context, keyIDs []int64, _ string) (map[int64]UsageAgg, error) {
 	return f(ctx, keyIDs)
 }
 

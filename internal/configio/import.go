@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/secret"
@@ -81,10 +82,16 @@ func ApplyBundle(db *gorm.DB, encStore *secret.EncryptedDBStore, bundle *ExportB
 			continue
 		}
 
+		// The imported key counts as rotated now; no previous key comes along
+		// with a bundle.
+		now := time.Now().UTC()
 		p := &model.Provider{
 			Name: pe.Name, DisplayName: pe.DisplayName, AdapterType: pe.AdapterType,
 			BaseURL: pe.BaseURL, APIKey: apiKey, ExtraConfig: extra,
 			Status: pe.Status,
+			CredentialLifecycle: model.CredentialLifecycle{
+				ExpiresAt: pe.ExpiresAt, RotationPeriodDays: pe.RotationPeriodDays, RotatedAt: &now,
+			},
 		}
 		if !dryRun {
 			if err := db.Create(p).Error; err != nil {

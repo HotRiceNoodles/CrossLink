@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/crosslink/internal/admission"
 	"github.com/crosslink/internal/guardrail"
@@ -92,6 +93,10 @@ type RouteCandidate struct {
 	// PlanConfig is the provider's plan-pool section, parsed once per resolve
 	// (see RouteResult).
 	PlanConfig *provider.PlanConfig
+	// PrevAPIKey / PrevKeyUntil: the key a rotation replaced and the end of
+	// its grace window, resolved with the provider's key (see RouteResult).
+	PrevAPIKey   string
+	PrevKeyUntil time.Time
 }
 
 type RoutingStrategy interface {
@@ -125,11 +130,14 @@ func candidateToRouteResult(c RouteCandidate) *RouteResult {
 		Priority:          c.Priority,
 		MaxContext:        c.MaxContext,
 		Modality:          c.Modality,
+		ModelID:           c.ModelID,
 		RequestOverrides:  c.RequestOverrides,
 		AllowedExtensions: c.AllowedExtensions,
 		ThinkingDialect:   c.ThinkingDialect,
 		ForwardTopK:       c.ForwardTopK,
 		PlanConfig:        c.PlanConfig,
+		PrevAPIKey:        c.PrevAPIKey,
+		PrevKeyUntil:      c.PrevKeyUntil,
 	}
 }
 

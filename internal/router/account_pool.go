@@ -32,6 +32,15 @@ type AccountCooldownReader interface {
 	CoolingDown(ctx context.Context, accountIDs []int64) (map[int64]time.Time, error)
 }
 
+// AccountAllocationSource lists the directed allocations of the given
+// accounts (migration 000140). Implemented by
+// repository.ProviderAccountAllocationRepo. nil = nothing is directed: no
+// account is preferred, and a reserved account — whose takers cannot be
+// known — stays out of the pool.
+type AccountAllocationSource interface {
+	ListByAccounts(ctx context.Context, accountIDs []int64) ([]model.ProviderAccountAllocation, error)
+}
+
 // poolAccount is one enabled account with its key resolved and its configs
 // parsed — everything a request needs, prepared once per cache load.
 type poolAccount struct {
@@ -42,6 +51,14 @@ type poolAccount struct {
 	quota         model.AccountQuotaConfig
 	cooldownUntil time.Time // zero = none persisted
 	headers       *provider.UpstreamHeaderPolicy
+	// reserved keeps the account out of the shared pool; allocs are the
+	// allocations that direct it to an organization, team or project.
+	reserved bool
+	allocs   []model.ProviderAccountAllocation
+	// prevKey / prevKeyUntil: the key a rotation replaced, usable until
+	// prevKeyUntil when the upstream refuses the current one.
+	prevKey      string
+	prevKeyUntil time.Time // zero = none
 }
 
 type accountPool struct {
@@ -55,6 +72,19 @@ type accountPool struct {
 // contract as SetHealthScoreFn).
 func (r *Resolver) SetAccountPool(accounts AccountPoolSource, quota *AccountQuotaTracker, cooldowns AccountCooldownReader, affinity *AccountAffinity) {
 	r.accounts, r.quota, r.cooldowns, r.affinity = accounts, quota, cooldowns, affinity
+	r.accountCache.Range(func(key, _ any) bool {
+		r.accountCache.Delete(key)
+		return true
+	})
+}
+
+// SetAccountAllocations wires the directed allocations: where they are read
+// and where each subject's monthly spend is counted. Either may be nil:
+// without a source no account is directed, without a tracker a limit cannot
+// be evaluated and every allocation reads as unspent. Clears the pool cache
+// so the next load picks the allocations up.
+func (r *Resolver) SetAccountAllocations(source AccountAllocationSource, usage *AccountAllocationTracker) {
+	r.allocations, r.allocUsage = source, usage
 	r.accountCache.Range(func(key, _ any) bool {
 		r.accountCache.Delete(key)
 		return true
@@ -135,14 +165,65 @@ func (r *Resolver) expandRoute(ctx context.Context, rt *RouteResult) ([]*RouteRe
 	// A binding only steers when it names an account that is in the pool.
 	bound := r.affinity.Lookup(ctx, rt.ProviderRow.ID, AffinityKeyFrom(ctx), pc.AffinityTTL)
 
+	// Directed allocations (migration 000140): the caller's own accounts lead,
+	// and a reserved account serves nobody else. Only a pool with an allocation
+	// pays the extra read; one without any behaves exactly as before.
+	caller := CallerScopeFrom(ctx)
+	matches := make([][]model.ProviderAccountAllocation, len(accounts))
+	usageIndex := make(map[AllocationKey]int)
+	var usageKeys []AllocationKey
+	for i, a := range accounts {
+		if len(a.allocs) == 0 {
+			continue
+		}
+		matches[i] = a.allocationsFor(caller)
+		for _, al := range matches[i] {
+			k := AllocationKey{AccountID: a.id, Scope: al.Scope, TargetID: al.TargetID}
+			if _, seen := usageIndex[k]; !seen {
+				usageIndex[k] = len(usageKeys)
+				usageKeys = append(usageKeys, k)
+			}
+		}
+	}
+	var allocUsage []model.AllocationUsage
+	if len(usageKeys) > 0 && r.allocUsage != nil {
+		allocUsage, _ = r.allocUsage.UsageMany(ctx, usageKeys)
+	}
+
 	type ranked struct {
 		idx      int
 		class    AccountAvailability
 		score    float64
 		affinity bool
+		// allocated: the route serves under one of the caller's allocations,
+		// and that allocation has a share left.
+		allocated bool
+		alloc     *model.ProviderAccountAllocation
 	}
-	ranks := make([]ranked, len(accounts))
+	ranks := make([]ranked, 0, len(accounts))
 	for i, a := range accounts {
+		// The caller's most specific allocation with a share left applies. A
+		// caller whose allocations on this account are all spent does not get
+		// it — the limit is what the allocation is for — and neither does a
+		// caller with no allocation on a reserved account. The request then
+		// goes to the pool's other accounts, not back to the client.
+		var alloc *model.ProviderAccountAllocation
+		if len(matches[i]) > 0 {
+			for j := range matches[i] {
+				al := &matches[i][j]
+				k := AllocationKey{AccountID: a.id, Scope: al.Scope, TargetID: al.TargetID}
+				if idx, ok := usageIndex[k]; ok && idx < len(allocUsage) && al.Exhausted(allocUsage[idx]) {
+					continue
+				}
+				alloc = al
+				break
+			}
+			if alloc == nil {
+				continue
+			}
+		} else if a.reserved {
+			continue
+		}
 		var usage AccountUsage
 		if i < len(usages) {
 			usage = usages[i]
@@ -156,17 +237,23 @@ func (r *Resolver) expandRoute(ctx context.Context, rt *RouteResult) ([]*RouteRe
 		// Among equally available accounts, the one with the most relative
 		// headroom on its tightest window takes the next session.
 		minRemaining, _, _ := accountLimits(usage, a.quota)
-		rk := ranked{idx: i, class: class, score: float64(a.weight) * minRemaining}
+		rk := ranked{idx: i, class: class, score: float64(a.weight) * minRemaining, alloc: alloc}
 		// The bound account leads while it can still serve, so a running
 		// conversation keeps its warm cache; a soft-limited one still counts —
-		// it is allowed to spend what is left of its window.
+		// it is allowed to spend what is left of its window. The caller's own
+		// account leads the same way, ahead of the binding: a directed pack is
+		// policy, the binding is only cache warmth.
 		if a.id == bound && (class == AccountHealthy || class == AccountSoftLimited) {
 			rk.affinity = true
 		}
-		ranks[i] = rk
+		rk.allocated = alloc != nil && (class == AccountHealthy || class == AccountSoftLimited)
+		ranks = append(ranks, rk)
 	}
 	sort.SliceStable(ranks, func(i, j int) bool {
 		a, b := ranks[i], ranks[j]
+		if a.allocated != b.allocated {
+			return a.allocated
+		}
 		if a.affinity != b.affinity {
 			return a.affinity
 		}
@@ -178,7 +265,7 @@ func (r *Resolver) expandRoute(ctx context.Context, rt *RouteResult) ([]*RouteRe
 
 	maxSwitches := pc.PoolMaxSwitches
 	if maxSwitches <= 0 {
-		maxSwitches = len(accounts)
+		maxSwitches = len(ranks)
 		if maxSwitches > provider.DefaultPoolMaxSwitches {
 			maxSwitches = provider.DefaultPoolMaxSwitches
 		}
@@ -201,9 +288,27 @@ func (r *Resolver) expandRoute(ctx context.Context, rt *RouteResult) ([]*RouteRe
 		nr.AffinityHit = rk.affinity
 		nr.PoolMaxSwitches = maxSwitches
 		nr.UpstreamHeaders = a.headers
+		nr.Allocation = rk.alloc
+		nr.PrevAPIKey, nr.PrevKeyUntil = a.prevKey, a.prevKeyUntil
 		out[i] = &nr
 	}
 	return out, nil
+}
+
+// allocationsFor returns the account's allocations that cover the caller, the
+// most specific first: a project allocation outranks a team one, which
+// outranks an organization-wide one.
+func (a poolAccount) allocationsFor(caller model.CallerScope) []model.ProviderAccountAllocation {
+	var out []model.ProviderAccountAllocation
+	for _, al := range a.allocs {
+		if al.Matches(caller) > 0 {
+			out = append(out, al)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Matches(caller) > out[j].Matches(caller)
+	})
+	return out
 }
 
 // accountPool returns the provider's enabled accounts, cached for one resolver
@@ -228,9 +333,26 @@ func (r *Resolver) accountPool(ctx context.Context, row *model.Provider) (*accou
 			return nil, err
 		}
 		p := &accountPool{expire: time.Now().Add(r.ttl)}
+		ids := make([]int64, 0, len(active))
 		for i := range active {
 			if a, ok := r.prepareAccount(lctx, row, &active[i]); ok {
 				p.accounts = append(p.accounts, a)
+				ids = append(ids, a.id)
+			}
+		}
+		if r.allocations != nil && len(ids) > 0 {
+			// A failed read fails the load rather than serving blind: without
+			// the allocations a reserved account would pass for a shared one.
+			allocs, err := r.allocations.ListByAccounts(lctx, ids)
+			if err != nil {
+				return nil, err
+			}
+			byID := make(map[int64][]model.ProviderAccountAllocation, len(allocs))
+			for _, al := range allocs {
+				byID[al.AccountID] = append(byID[al.AccountID], al)
+			}
+			for i := range p.accounts {
+				p.accounts[i].allocs = byID[p.accounts[i].id]
 			}
 		}
 		r.invalidationMu.Lock()
@@ -275,10 +397,24 @@ func (r *Resolver) prepareAccount(ctx context.Context, row *model.Provider, acct
 	}
 	a := poolAccount{
 		id: acct.ID, name: acct.Name, apiKey: key, weight: acct.Weight,
-		quota: quota, headers: headers,
+		quota: quota, headers: headers, reserved: acct.Reserved,
 	}
 	if acct.CooldownUntil != nil {
 		a.cooldownUntil = *acct.CooldownUntil
+	}
+	// The key a rotation replaced rides along for the grace window (000140).
+	// One that cannot be resolved is simply not there: the current key then
+	// stands alone, exactly as before rotation.
+	if acct.PrevKeyActive(time.Now()) {
+		prev, perr := acct.PrevAPIKey, error(nil)
+		if r.secretResolver != nil {
+			prev, perr = r.secretResolver.Resolve(ctx, acct.PrevAPIKey)
+		}
+		if perr != nil {
+			slog.Warn("plan pool: cannot resolve previous account key, not kept as fallback", "provider", row.Name, "account", acct.Name, "error", perr)
+		} else {
+			a.prevKey, a.prevKeyUntil = prev, *acct.PrevKeyUntil
+		}
 	}
 	return a, true
 }

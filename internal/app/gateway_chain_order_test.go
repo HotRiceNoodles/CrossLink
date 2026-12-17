@@ -51,6 +51,7 @@ func TestGatewayChain_MiddlewareOrder(t *testing.T) {
 		"gwGroup.Use(middleware.TenantConcurrencyLimit(",
 		"gwGroup.Use(middleware.ReadBodyWithBudget(",
 		"gwGroup.Use(middleware.ContextAssembler(",
+		"gwGroup.Use(middleware.UpstreamRequestIDTap())",
 		"gwGroup.Use(debug.Middleware(",
 		"gwGroup.Use(middleware.RequireModel())",
 		"gwGroup.Use(middleware.OrgResolve())",
@@ -87,6 +88,7 @@ func TestGatewayChain_MiddlewareOrder(t *testing.T) {
 		"gwGroup.Use(middleware.TenantConcurrencyLimit(",
 		"gwGroup.Use(middleware.ReadBodyWithBudget(",
 		"gwGroup.Use(middleware.ContextAssembler(",
+		"gwGroup.Use(middleware.UpstreamRequestIDTap())",
 		"gwGroup.Use(debug.Middleware(",
 	} {
 		if i := strings.Index(chain, call); i >= 0 && i < auth {

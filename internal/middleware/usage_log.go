@@ -87,6 +87,10 @@ func UsageLog(usageSvc *service.UsageService) gin.HandlerFunc {
 			OrgID:          orgID,
 		}
 		AttributeUsage(c, entry)
+		// Same goroutine as the context reads above: the failure row
+		// carries the upstream request id / loop signals too (empty when
+		// no upstream call happened — cache hits, gateway rejections).
+		StampRequestSignals(c, entry)
 		// Guardrail context keys (set for every fired rule, blocks included):
 		// the client-facing body is deliberately generic ("blocked by
 		// guardrail"), so rule/reason detail travels in the usage row only.

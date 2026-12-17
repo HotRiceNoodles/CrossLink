@@ -17,9 +17,11 @@ type Provider struct {
 	ExtraConfig datatypes.JSON `json:"extra_config"`
 	Status      int16          `gorm:"not null;default:1" json:"status"`
 	OrgID       *int64         `gorm:"index" json:"org_id"`
-	CreatedAt   time.Time      `gorm:"not null" json:"created_at"`
-	UpdatedAt   time.Time      `gorm:"not null" json:"updated_at"`
-	DeletedAt   gorm.DeletedAt `json:"-" gorm:"index"`
+	// CredentialLifecycle: the key's expiry and rotation record (000140).
+	CredentialLifecycle `gorm:"embedded"`
+	CreatedAt           time.Time      `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time      `gorm:"not null" json:"updated_at"`
+	DeletedAt           gorm.DeletedAt `json:"-" gorm:"index"`
 }
 
 func (Provider) TableName() string { return "providers" }

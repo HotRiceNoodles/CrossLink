@@ -731,6 +731,16 @@ func SeesWholeOrg(c *gin.Context) bool {
 	return IsAdmin(c) || IsOrgAdmin(c)
 }
 
+// ReadsWholeOrg reports whether the caller reads across a whole organization
+// on a surface that scopes by GetOrgID itself, without applyTeamScope: the
+// platform admin everywhere, an org admin inside their own organization. An
+// org admin with no organization has no rows to scope to, so they read none
+// here — the caller must then take its own empty branch, never an unscoped
+// query.
+func ReadsWholeOrg(c *gin.Context) bool {
+	return IsAdmin(c) || (IsOrgAdmin(c) && GetOrgID(c) > 0)
+}
+
 // isAdminUser checks if a user has the admin role by preloaded Role relation.
 func isAdminUser(u *model.User) bool {
 	return u.Role.ID != 0 && u.Role.Name == model.RoleAdmin

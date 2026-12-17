@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -64,6 +65,25 @@ func TestAttributionResolve(t *testing.T) {
 
 		require.Equal(t, service.Attribution{UserID: 7, ProjectID: 3}, UsageAttribution(c))
 		require.Equal(t, http.StatusOK, rec.Code)
+	})
+
+	t.Run("hands the caller's scope to the resolver on the request context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		orgID := int64(21)
+		scopedKey := &model.APIKey{ID: 12, CreatedByID: &holder, ProjectID: &project, TeamID: &teamID, OrgID: &orgID}
+		cache := NewTeamCache(attributionTeamRepo{team: &model.Team{CostCenterID: &costCenter}}, ctx)
+
+		c, _ := attributionContext(t, scopedKey, 0)
+		AttributionResolve(cache)(c)
+		require.Equal(t, model.CallerScope{OrgID: 21, TeamID: 5, ProjectID: 3}, router.CallerScopeFrom(c.Request.Context()),
+			"the plan pool's allocations read who is asking off the request context")
+
+		// A playground call carries no key, so no allocation covers it.
+		c, _ = attributionContext(t, nil, 42)
+		AttributionResolve(cache)(c)
+		require.Equal(t, model.CallerScope{}, router.CallerScopeFrom(c.Request.Context()))
 	})
 
 	t.Run("AttributeUsage copies the stamp onto the entry", func(t *testing.T) {

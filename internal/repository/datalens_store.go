@@ -459,6 +459,49 @@ func isToolQuery(p *QueryParams) bool {
 	return false
 }
 
+// buildToolFilterCondition is buildFilterCondition for the tool rollup, whose
+// one extra filter is the team.
+func buildToolFilterCondition(f Filter) (string, []any, error) {
+	if f.Dimension != "team" {
+		return buildFilterCondition(dimensionColumnMap[f.Dimension], f)
+	}
+	return toolTeamCondition(f)
+}
+
+// toolTeamOperators are the operators a team filter accepts with tool metrics.
+var toolTeamOperators = map[string]bool{"eq": true, "neq": true, "in": true, "not_in": true}
+
+// validateToolTeamFilter refuses an operator toolTeamCondition cannot read.
+func validateToolTeamFilter(f Filter) error {
+	if !toolTeamOperators[f.Operator] {
+		return fmt.Errorf("operator %s is not available for the team filter with tool metrics (eq, neq, in, not_in)", f.Operator)
+	}
+	return nil
+}
+
+// toolTeamCondition reads a team filter on the tool rollup, which has no team
+// column: a tool call is the team's when the key that made it is, by the
+// key's current team — a key that changed teams takes its tool history along.
+// The scope's "no team" value (-1) matches nothing, as no key carries it.
+func toolTeamCondition(f Filter) (string, []any, error) {
+	if err := validateToolTeamFilter(f); err != nil {
+		return "", nil, err
+	}
+	teams, exclude := []any{f.Value}, f.Operator == "neq"
+	if f.Operator == "in" || f.Operator == "not_in" {
+		teams, exclude = f.Values, f.Operator == "not_in"
+		if len(teams) == 0 {
+			return "", nil, nil
+		}
+	}
+	operator := "IN"
+	if exclude {
+		operator = "NOT IN"
+	}
+	return fmt.Sprintf("api_key_id %s (SELECT id FROM api_keys WHERE team_id IN (%s))",
+		operator, strings.TrimSuffix(strings.Repeat("?,", len(teams)), ",")), teams, nil
+}
+
 // queryToolMetrics executes a query against datalens_tool_daily_metrics.
 // Dimensions are limited to time/tool/key and granularity is daily or
 // coarser — validateQueryParams enforces both before the query gets here.
@@ -518,7 +561,7 @@ func (s *PgMetricsStore) queryToolMetrics(ctx context.Context, params QueryParam
 	whereArgs = append(whereArgs, rangeEnd)
 
 	for _, f := range params.Filters {
-		cond, args, err := buildFilterCondition(dimensionColumnMap[f.Dimension], f)
+		cond, args, err := buildToolFilterCondition(f)
 		if err != nil {
 			return nil, invalidf("filter %s: %s", f.Dimension, err)
 		}
@@ -601,7 +644,7 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 	defer cancel()
 
 	start := time.Now()
-	slog.Info("datalens store.Query entered", "orgID", params.OrgID, "dimensions", params.Dimensions, "metrics", params.Metrics)
+	slog.Debug("datalens store.Query entered", "orgID", params.OrgID, "dimensions", params.Dimensions, "metrics", params.Metrics)
 
 	// 1. Validate inputs.
 	if err := validateQueryParams(&params); err != nil {
@@ -635,7 +678,7 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 	} else {
 		rangeStart, rangeEnd = alignDailyRange(rangeStart, rangeEnd)
 	}
-	slog.Info("datalens query: resolved agg level", "aggLevel", aggLevel, "table", table,
+	slog.Debug("datalens query: resolved agg level", "aggLevel", aggLevel, "table", table,
 		"dimensions", params.Dimensions, "timeMs", time.Since(start).Milliseconds())
 
 	// 4. Currency resolution removed (single-currency design): every row is
@@ -678,7 +721,7 @@ func (s *PgMetricsStore) Query(ctx context.Context, params QueryParams) (*QueryR
 	}
 
 	// 8. Execute.
-	slog.Info("datalens query: executing main SQL", "table", table, "aggLevel", aggLevel, "timeMs", time.Since(start).Milliseconds())
+	slog.Debug("datalens query: executing main SQL", "table", table, "aggLevel", aggLevel, "timeMs", time.Since(start).Milliseconds())
 	slog.Debug("datalens query: SQL detail", "sql", sql, "args", srcArgs)
 	var rows []map[string]any
 	if rows, err = scanMaps(queryCtx, s.db, sql, append(srcArgs, whereArgs...), columnMeta); err != nil {
@@ -1197,8 +1240,13 @@ func validateQueryParams(p *QueryParams) error {
 	// Validate filter dimensions and operators.
 	for _, f := range p.Filters {
 		if tool {
-			if f.Dimension != "tool" && f.Dimension != "key" {
-				return invalidf("filter dimension %q cannot be combined with tool metrics (allowed: tool, key)", f.Dimension)
+			if f.Dimension == "team" {
+				// Read through the team's keys: toolTeamCondition.
+				if err := validateToolTeamFilter(f); err != nil {
+					return invalidf("filter team: %s", err)
+				}
+			} else if f.Dimension != "tool" && f.Dimension != "key" {
+				return invalidf("filter dimension %q cannot be combined with tool metrics (allowed: tool, key, team)", f.Dimension)
 			}
 		} else if _, ok := dimensionColumnMap[f.Dimension]; !ok {
 			return invalidf("unknown filter dimension: %s", f.Dimension)

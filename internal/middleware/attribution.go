@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -14,13 +15,20 @@ const attributionKey = "usage_attribution"
 // middlewares share. When that lookup fails the cost center is left out and
 // the request proceeds: an unattributed row undercounts one dimension, a
 // refused request loses the call.
+//
+// The same pass puts the caller's scope — the key's organization, team and
+// project — on the request context, where the plan pool reads it to prefer the
+// accounts allocated to that caller (router.CallerScopeFrom).
 func AttributionResolve(teamCache *TeamCache) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		key := GetAPIKeyFromContext(c)
 		var team *model.Team
-		if key := GetAPIKeyFromContext(c); key != nil && teamCache != nil && key.TeamID != nil && *key.TeamID > 0 {
+		if key != nil && teamCache != nil && key.TeamID != nil && *key.TeamID > 0 {
 			team, _ = teamCache.GetSafe(c.Request.Context(), *key.TeamID)
 		}
-		c.Set(attributionKey, service.AttributionOf(GetAPIKeyFromContext(c), team, c.GetInt64("user_id")))
+		attribution := service.AttributionOf(key, team, c.GetInt64("user_id"))
+		c.Set(attributionKey, attribution)
+		c.Request = c.Request.WithContext(router.ContextWithCallerScope(c.Request.Context(), service.CallerScopeOf(key, attribution)))
 		c.Next()
 	}
 }

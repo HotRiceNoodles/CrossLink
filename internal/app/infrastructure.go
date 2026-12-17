@@ -91,6 +91,9 @@ func ProvideInfrastructure(deps *InfraDeps) *Infrastructure {
 	if d, err := time.ParseDuration(deps.Config.Gateway.ResolveLookupTimeout); err == nil && d > 0 {
 		resolver.SetResolveTimeout(d)
 	}
+	// Pricing rules (time windows, tiers) are applied as routes leave the
+	// resolver, so every consumer downstream quotes the same unit price.
+	resolver.SetRoutePricer(deps.Svcs.PricingEngine)
 
 	gatewaySvc := service.NewGatewayService(
 		resolver, registry, deps.Svcs.LatencySvc, deps.Svcs.ActiveTracker, retryBudget,
@@ -126,9 +129,14 @@ func ProvideInfrastructure(deps *InfraDeps) *Infrastructure {
 	accountAffinity := router.NewAccountAffinity(deps.RDB)
 	accountCooldowns := router.NewAccountCooldownStore(deps.RDB, deps.Repos.ProviderAccountRepo)
 	resolver.SetAccountPool(deps.Repos.ProviderAccountRepo, accountQuota, accountCooldowns, accountAffinity)
+	// Directed allocations (000140) ride on the same stores: read with the
+	// pool, counted where the account's own windows are.
+	allocUsage := router.NewAccountAllocationTracker(deps.RDB)
+	resolver.SetAccountAllocations(deps.Repos.ProviderAccountAllocRepo, allocUsage)
 	service.SetPlanPoolRuntime(&service.PlanPoolRuntime{
 		Cooldowns: accountCooldowns, Quota: accountQuota, Affinity: accountAffinity,
-		Touch: deps.Repos.ProviderAccountRepo,
+		Touch:       deps.Repos.ProviderAccountRepo,
+		Allocations: allocUsage, PrevKeyStamper: deps.Repos.ProviderCredentialRepo,
 	})
 	// Cooldowns that outlived a restart are replayed into the tracker. On a
 	// database that has not run migration 000123 there is no accounts table

@@ -43,6 +43,13 @@ func (h *ProviderHandler) SetPlanPool(accounts *repository.ProviderAccountRepo, 
 	h.accountCooldowns = cooldowns
 }
 
+// SetAccountAllocations injects the allocation repository the account views
+// count with. The allocations themselves are administered by the commercial
+// overlay; here they are only reported.
+func (h *ProviderHandler) SetAccountAllocations(allocs *repository.ProviderAccountAllocationRepo) {
+	h.allocRepo = allocs
+}
+
 // ── views ──
 
 type accountQuotaWindow struct {
@@ -83,6 +90,19 @@ type AccountView struct {
 	Cooldown     *accountCooldownView     `json:"cooldown"`
 	LastUsedAt   *time.Time               `json:"last_used_at"`
 	CreatedAt    time.Time                `json:"created_at"`
+	// Lifecycle (000140): reserved keeps the account for the subjects it is
+	// allocated to; expires_at is the plan's expiry and the rotation fields
+	// belong to its key. prev_key_active: the key a rotation replaced is
+	// still standing by; prev_key_used_at: it had to serve.
+	Reserved           bool       `json:"reserved"`
+	AllocationCount    int        `json:"allocation_count"`
+	ExpiresAt          *time.Time `json:"expires_at"`
+	RotationPeriodDays *int       `json:"rotation_period_days"`
+	RotatedAt          *time.Time `json:"rotated_at"`
+	NextRotationAt     *time.Time `json:"next_rotation_at"`
+	PrevKeyActive      bool       `json:"prev_key_active"`
+	PrevKeyUntil       *time.Time `json:"prev_key_until"`
+	PrevKeyUsedAt      *time.Time `json:"prev_key_used_at"`
 }
 
 type accountSummary struct {
@@ -205,6 +225,17 @@ func (h *ProviderHandler) accountViewsWithStatus(ctx context.Context, p *model.P
 		}
 	}
 
+	// How many subjects each account is allocated to (best effort: without the
+	// store, or on a read error, the count reads as zero).
+	allocCounts := map[int64]int{}
+	if h.allocRepo != nil && len(ids) > 0 {
+		if allocs, err := h.allocRepo.ListByAccounts(ctx, ids); err == nil {
+			for _, al := range allocs {
+				allocCounts[al.AccountID]++
+			}
+		}
+	}
+
 	views := make([]AccountView, len(accounts))
 	var summary accountSummary
 	for i := range accounts {
@@ -230,6 +261,11 @@ func (h *ProviderHandler) accountViewsWithStatus(ctx context.Context, p *model.P
 			Availability: availability,
 			LastUsedAt:   a.LastUsedAt,
 			CreatedAt:    a.CreatedAt,
+
+			Reserved: a.Reserved, AllocationCount: allocCounts[a.ID],
+			ExpiresAt: a.ExpiresAt, RotationPeriodDays: a.RotationPeriodDays, RotatedAt: a.RotatedAt,
+			NextRotationAt: a.NextRotationAt(),
+			PrevKeyActive:  a.PrevKeyActive(now), PrevKeyUntil: a.PrevKeyUntil, PrevKeyUsedAt: a.PrevKeyUsedAt,
 		}
 		if h.accountQuota != nil {
 			views[i].Quota = quotaViewOf(usage, cfg)
@@ -359,11 +395,16 @@ type accountInput struct {
 	PlanTier     string            `json:"plan_tier"`
 	QuotaConfig  json.RawMessage   `json:"quota_config"`
 	ExtraHeaders map[string]string `json:"extra_headers"`
+	// Reserved keeps the account out of the shared pool (000140); absent
+	// keeps the stored setting. The lifecycle fields are embedded so they
+	// read "absent keeps, null clears" (lifecyclePatch).
+	Reserved *bool `json:"reserved"`
+	lifecyclePatch
 }
 
 // buildAccount validates the input and turns it into a row. stored is the
-// row being updated (nil on create): its credential, cooldown and timestamps
-// carry over, and an empty api_key keeps the stored key. The caller has
+// row being updated (nil on create): its credential, cooldown, lifecycle and
+// timestamps carry over, and an empty api_key keeps the stored key. The caller has
 // already established that the provider's pool is on.
 func (h *ProviderHandler) buildAccount(ctx context.Context, p *model.Provider, in accountInput, stored *model.ProviderAccount) (*model.ProviderAccount, error) {
 	name := strings.TrimSpace(in.Name)
@@ -419,6 +460,19 @@ func (h *ProviderHandler) buildAccount(ctx context.Context, p *model.Provider, i
 		a.KeyPrefix, a.KeyFingerprint, a.APIKey = stored.KeyPrefix, stored.KeyFingerprint, stored.APIKey
 		a.CooldownUntil, a.CooldownReason, a.CooldownDetail = stored.CooldownUntil, stored.CooldownReason, stored.CooldownDetail
 		a.LastUsedAt, a.CreatedAt = stored.LastUsedAt, stored.CreatedAt
+		// The row is written back whole: the lifecycle and the reserved flag
+		// carry over, then whatever the input changes is applied on top.
+		a.CredentialLifecycle, a.Reserved = stored.CredentialLifecycle, stored.Reserved
+	}
+	if err := in.applyLifecycleTo(&a.CredentialLifecycle); err != nil {
+		return nil, &accountWriteError{http.StatusBadRequest, ErrInvalidRequest, err.Error()}
+	}
+	if in.Reserved != nil {
+		a.Reserved = *in.Reserved
+	}
+	if stored == nil {
+		// A new key counts as rotated the moment it is put in.
+		a.Rotate(time.Now().UTC(), 0)
 	}
 
 	plain := strings.TrimSpace(in.APIKey)
@@ -429,6 +483,11 @@ func (h *ProviderHandler) buildAccount(ctx context.Context, p *model.Provider, i
 			return nil, err
 		}
 		a.APIKey, a.KeyPrefix, a.KeyFingerprint = encrypted, secret.MaskKey(plain), secret.FingerprintKey(plain)
+		if stored != nil {
+			// A direct replacement is not a rotation: the new key stands
+			// alone at once and any grace window of an earlier rotation ends.
+			a.Rotate(time.Now().UTC(), 0)
+		}
 	case stored == nil:
 		return nil, &accountWriteError{http.StatusBadRequest, ErrInvalidRequest, "api_key is required"}
 	}
@@ -502,7 +561,13 @@ func (h *ProviderHandler) afterPoolChange(p *model.Provider) {
 }
 
 func auditAccount(a *model.ProviderAccount) map[string]any {
-	return map[string]any{"id": a.ID, "name": a.Name, "weight": a.Weight, "priority": a.Priority, "status": a.Status, "plan_tier": a.PlanTier}
+	// expires_at / rotation_period_days are in; the rotation record's previous
+	// key is a credential and appears in no audit detail.
+	return map[string]any{
+		"id": a.ID, "name": a.Name, "weight": a.Weight, "priority": a.Priority, "status": a.Status, "plan_tier": a.PlanTier,
+		"reserved": a.Reserved, "expires_at": a.ExpiresAt, "rotation_period_days": a.RotationPeriodDays,
+		"prev_key_active": a.PrevKeyActive(time.Now()),
+	}
 }
 
 // CreateAccount POST /admin/api/providers/:id/accounts.
@@ -818,6 +883,7 @@ func (h *ProviderHandler) DeleteAccount(c *gin.Context) {
 		internalErr(c, err, "delete account failed")
 		return
 	}
+	h.deleteAccountAllocations(c.Request.Context(), a.ID)
 	h.afterPoolChange(p)
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "provider:account:delete", "provider_account", fmt.Sprintf("%d", a.ID), a.Name,
@@ -852,9 +918,22 @@ func (h *ProviderHandler) deletePoolAccounts(ctx context.Context, p *model.Provi
 			slog.Warn("provider delete: account delete failed", "account_id", a.ID, "error", err)
 			continue
 		}
+		h.deleteAccountAllocations(ctx, a.ID)
 		deleted++
 	}
 	return deleted
+}
+
+// deleteAccountAllocations drops the directed allocations of an account that
+// was just deleted. Best effort: a row left behind belongs to an account no
+// pool will ever load again.
+func (h *ProviderHandler) deleteAccountAllocations(ctx context.Context, accountID int64) {
+	if h.allocRepo == nil {
+		return
+	}
+	if err := h.allocRepo.DeleteByAccount(ctx, accountID); err != nil {
+		slog.Warn("account delete: allocations not removed", "account_id", accountID, "error", err)
+	}
 }
 
 // clearAccountState drops an account's circuits and its shared cooldown.
@@ -992,19 +1071,27 @@ func (h *ProviderHandler) resolvePoolCredential(ctx context.Context, p *model.Pr
 		}
 	}
 	now := time.Now()
-	for i := range accounts {
-		a := &accounts[i]
-		_, shared := live[a.ID]
-		rowCooling := a.CooldownUntil != nil && a.CooldownUntil.After(now)
-		open := h.health != nil && h.health.CircuitState(provider.AccountHealthKey(p.Name, a.ID), "") != provider.CircuitClosed
-		if shared || rowCooling || open {
-			continue
+	// An admin probe is nobody's allocated caller, so it takes a shared
+	// account first and falls back to a reserved one only when the pool has
+	// nothing else to offer (000140).
+	for pass := 0; pass < 2; pass++ {
+		for i := range accounts {
+			a := &accounts[i]
+			if a.Reserved == (pass == 0) {
+				continue
+			}
+			_, shared := live[a.ID]
+			rowCooling := a.CooldownUntil != nil && a.CooldownUntil.After(now)
+			open := h.health != nil && h.health.CircuitState(provider.AccountHealthKey(p.Name, a.ID), "") != provider.CircuitClosed
+			if shared || rowCooling || open {
+				continue
+			}
+			key, kerr := h.resolveAccountKey(ctx, a)
+			if kerr != nil {
+				return "", a, "secret_resolve_failed", nil
+			}
+			return key, a, "", nil
 		}
-		key, kerr := h.resolveAccountKey(ctx, a)
-		if kerr != nil {
-			return "", a, "secret_resolve_failed", nil
-		}
-		return key, a, "", nil
 	}
 	return "", nil, "all_accounts_cooling_down", nil
 }

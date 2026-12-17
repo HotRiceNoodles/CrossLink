@@ -31,6 +31,9 @@ type RoleRepository interface {
 // BudgetAlertRepository defines the repository methods needed by BudgetHandler.
 type BudgetAlertRepository interface {
 	Create(ctx context.Context, alert *model.BudgetAlert) error
+	// Update saves the whole row; the update endpoint rewrites threshold
+	// and channels together.
+	Update(ctx context.Context, alert *model.BudgetAlert) error
 	List(ctx context.Context) ([]model.BudgetAlert, error)
 	GetByID(ctx context.Context, id int64) (*model.BudgetAlert, error)
 	Delete(ctx context.Context, id int64) error

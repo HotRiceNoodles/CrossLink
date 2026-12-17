@@ -43,9 +43,13 @@ type ProviderAccount struct {
 	CooldownReason string         `gorm:"size:64;not null;default:''" json:"cooldown_reason,omitempty"`
 	CooldownDetail string         `gorm:"type:text;not null;default:''" json:"cooldown_detail,omitempty"`
 	LastUsedAt     *time.Time     `json:"last_used_at,omitempty"`
-	CreatedAt      time.Time      `gorm:"not null" json:"created_at"`
-	UpdatedAt      time.Time      `gorm:"not null" json:"updated_at"`
-	DeletedAt      gorm.DeletedAt `gorm:"index" json:"-"`
+	// Reserved keeps the account out of the shared pool: only the subjects it
+	// is allocated to may use it (000140).
+	Reserved            bool `gorm:"not null;default:false" json:"reserved"`
+	CredentialLifecycle `gorm:"embedded"`
+	CreatedAt           time.Time      `gorm:"not null" json:"created_at"`
+	UpdatedAt           time.Time      `gorm:"not null" json:"updated_at"`
+	DeletedAt           gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
 func (ProviderAccount) TableName() string { return "provider_accounts" }

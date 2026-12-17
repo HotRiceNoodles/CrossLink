@@ -3,6 +3,7 @@ package repository_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -279,4 +280,86 @@ func TestQuery_OnTheFly_Postgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Rows, 1)
 	assert.InDelta(t, 4.0, num(t, res.Rows[0]["requests"]), 1e-9, "r1, r2, r4, r5")
+}
+
+// A tool query's team filter on PostgreSQL: the scope sends the team id as
+// text, which is compared with the keys' bigint team_id.
+func TestQueryToolMetrics_TeamFilter_Postgres(t *testing.T) {
+	pg := dialecttest.PG(t)
+	db := pg.DB
+	org := int64(77)
+	tool := "tool-team-pg"
+	// The owner and the teams reference their organization; other tests share the row.
+	require.NoError(t, db.Exec("INSERT INTO organizations (id, name, display_name, status, created_at, updated_at) VALUES (77, 'test-org', 'test-org', 1, now(), now()) ON CONFLICT (id) DO NOTHING").Error)
+	role := model.Role{Name: "tt-role", DisplayName: "tt"}
+	require.NoError(t, db.Create(&role).Error)
+	owner := model.User{Username: "tt-owner", DisplayName: "tt", PasswordHash: "x", RoleID: role.ID, OrgID: &org}
+	require.NoError(t, db.Create(&owner).Error)
+	newTeam := func(name string) model.Team {
+		team := model.Team{Name: "tt-" + name, DisplayName: name, OrgID: &org, CreatedByID: owner.ID}
+		require.NoError(t, db.Create(&team).Error)
+		return team
+	}
+	teamA, teamB := newTeam("a"), newTeam("b")
+	newKey := func(name string, team *int64) model.APIKey {
+		k := model.APIKey{Name: "tt-" + name, KeyPrefix: "cl-tt", KeyHash: "tt-" + name, Status: 1, OrgID: &org, TeamID: team}
+		require.NoError(t, db.Create(&k).Error)
+		return k
+	}
+	a1, a2, b1 := newKey("a1", &teamA.ID), newKey("a2", &teamA.ID), newKey("b1", &teamB.ID)
+	t.Cleanup(func() {
+		_ = db.Exec("DELETE FROM datalens_tool_daily_metrics WHERE org_id = ? AND tool_name = ?", org, tool).Error
+		_ = db.Exec("DELETE FROM api_keys WHERE key_prefix = ?", "cl-tt").Error
+		_ = db.Exec("DELETE FROM teams WHERE name LIKE 'tt-%'").Error
+		_ = db.Exec("DELETE FROM users WHERE username = ?", "tt-owner").Error
+		_ = db.Exec("DELETE FROM roles WHERE name = ?", "tt-role").Error
+	})
+	day := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	next := day.AddDate(0, 0, 1)
+	for _, k := range []model.APIKey{a1, a2, b1} {
+		keyID := k.ID
+		require.NoError(t, db.Create(&model.DataLensToolDailyMetric{OrgID: org, DayBucket: day, APIKeyID: &keyID, ToolName: tool, McpCalls: 3}).Error)
+	}
+
+	store := repository.NewPgMetricsStore(db, pg.Dia)
+	sum := func(t *testing.T, value any) float64 {
+		t.Helper()
+		res, err := store.Query(context.Background(), repository.QueryParams{
+			OrgID: org, Dimensions: []string{"tool"}, Metrics: []string{"mcp_calls"},
+			Filters:     []repository.Filter{{Dimension: "team", Operator: "eq", Value: value}},
+			TimeRange:   repository.TimeRange{Type: "absolute", Start: &day, End: &next},
+			Granularity: "day",
+		})
+		require.NoError(t, err)
+		var total float64
+		for _, r := range res.Rows {
+			total += pgNumber(r["mcp_calls"])
+		}
+		return total
+	}
+
+	t.Run("the team's keys, the id spelled as text and as a number", func(t *testing.T) {
+		assert.EqualValues(t, 6, sum(t, fmt.Sprintf("%d", teamA.ID)))
+		assert.EqualValues(t, 3, sum(t, int64(teamB.ID)))
+	})
+	t.Run("no team is nothing", func(t *testing.T) {
+		assert.EqualValues(t, 0, sum(t, "-1"))
+	})
+}
+
+// pgNumber reads a summed column the way the driver returns it.
+func pgNumber(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int64:
+		return float64(n)
+	case []byte:
+		f, _ := strconv.ParseFloat(string(n), 64)
+		return f
+	case string:
+		f, _ := strconv.ParseFloat(n, 64)
+		return f
+	}
+	return 0
 }

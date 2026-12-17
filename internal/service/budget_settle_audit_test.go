@@ -128,6 +128,40 @@ func TestSettleAudit_T11_Tier2TaskRepersistedBeforeFirstAttempt(t *testing.T) {
 	}
 }
 
+// isolatedSettleQueue hands the caller a retry queue no background consumer
+// is reading, and puts the package queue back when the test ends.
+//
+// The consumer is armed once per process and bound to whichever service first
+// reached Tier 2. Parked on the package queue it is served BEFORE the buffer
+// (a waiting receiver takes the value directly), so it swallows every task a
+// later test defers and settles it against its own service's Redis — long
+// gone in a test binary. The task then sits in that consumer's backoff and
+// the test that deferred it never sees a terminal state.
+func isolatedSettleQueue(t *testing.T) chan settleRetryTask {
+	t.Helper()
+	// If no earlier test has armed the background consumer yet, mark the Once
+	// spent so enqueueSettleRetry does not spawn a consumer ranging over q
+	// (and bound to sDead).
+	settleRetryOnce.Do(func() {})
+	oldQ := settleRetryQ
+	q := make(chan settleRetryTask, settleRetryQueueCap)
+	settleRetryQ = q
+	t.Cleanup(func() {
+		for {
+			select {
+			case <-q:
+				settleChannelDepthN.Add(-1)
+				continue
+			default:
+			}
+			break
+		}
+		settleChannelDepth.Set(float64(settleChannelDepthN.Load()))
+		settleRetryQ = oldQ
+	})
+	return q
+}
+
 // T12: the r47 accounting invariant — every deferred task reaches exactly
 // one terminal state. Deferred during an outage (Tier1 down → Tier2), then
 // recovered: settledmark present for every task, ledger empty, channel
@@ -138,90 +172,46 @@ func TestSettleAudit_T12_EveryDeferredTaskReachesTerminalState(t *testing.T) {
 	mr.Close() // simulate the outage: dial fails, Tier1 ZAdd errors
 
 	rdbDead := redis.NewClient(&redis.Options{Addr: deadAddr})
+	t.Cleanup(func() { _ = rdbDead.Close() })
 	sDead := &BudgetService{rdb: rdbDead, markerTTL: defaultMarkerTTL}
+
+	// This test owns its queue, so nothing but the drain below takes a task
+	// from it; the depth gauge is still the package's, so the test leaves it
+	// as found and asserts on the queue instead.
+	q := isolatedSettleQueue(t)
 
 	const n = 8
 	dl := time.Now().Add(10 * time.Minute)
-	// The depth gauge is shared by the package: an earlier test may have left
-	// entries behind, so the bound below is on what THIS test deferred.
-	depthBefore := settleChannelDepthN.Load()
 	for i := 0; i < n; i++ {
 		ok := sDead.enqueueSettleRetry(auditTask("org", auditID(i), dl))
 		if !ok {
 			t.Fatalf("enqueue %d failed — Tier2 must absorb during the outage", i)
 		}
 	}
-	// The Once-armed background consumer may already be draining (it shares
-	// sDead, so it converges after the rdb swap below) — only sanity-bound
-	// the depth here; the terminal asserts after the drain are the contract.
-	if got := settleChannelDepthN.Load() - depthBefore; got < 1 || got > n {
-		t.Fatalf("channel depth = %d after enqueue, want 1..%d", got, n)
+	if got := len(q); got != n {
+		t.Fatalf("queue holds %d tasks after enqueue, want %d — a background consumer took some", got, n)
 	}
 
-	// Recovery: Redis is back (a live server on a fresh instance); drain the
-	// channel through the REAL consume path. A background consumer may also
-	// have been armed by the enqueue above — both paths are idempotent, so
-	// drain opportunistically until the depth hits 0.
+	// Recovery: Redis is back (a live server on a fresh instance); the queue
+	// is drained through the REAL consume path by a service on that server,
+	// as a restarted process would.
 	mr2 := miniredis.RunT(t)
 	rdbLive := redis.NewClient(&redis.Options{Addr: mr2.Addr()})
 	t.Cleanup(func() { rdbLive.Close() })
-	sDead.rdb = rdbLive
-
-	drainDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(drainDeadline) {
-		for {
-			var t2 settleRetryTask
-			var ok bool
-			select {
-			case t2 = <-settleRetryQ:
-				ok = true
-			default:
-			}
-			if !ok {
-				break
-			}
-			settleChannelDepthN.Add(-1)
-			settleChannelDepth.Set(float64(settleChannelDepthN.Load()))
-			sDead.consumeSettleTask(t2)
-		}
-		if settleChannelDepthN.Load() == 0 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	sLive := &BudgetService{rdb: rdbLive, markerTTL: defaultMarkerTTL}
+	for i := 0; i < n; i++ {
+		settleChannelDepthN.Add(-1)
+		settleChannelDepth.Set(float64(settleChannelDepthN.Load()))
+		sLive.consumeSettleTask(<-q)
 	}
-	if got := settleChannelDepthN.Load(); got != 0 {
-		t.Fatalf("channel depth after drain = %d, want 0", got)
+	ctx := context.Background()
+	for i := 0; i < n; i++ {
+		if rdbLive.Exists(ctx, settledMarkKey("org", "902", auditID(i))).Val() != 1 {
+			t.Fatalf("task %s has no settledmark — terminal state not reached (r47 vanish class)", auditID(i))
+		}
 	}
-	// Terminal states strip their ledger upserts; a background consumer may
-	// still be mid-task (backoff sleeps before its first live attempt), so
-	// poll briefly for BOTH the empty ledger and every settledmark.
-	settled := func() bool {
-		if rdbLive.ZCard(context.Background(), settleLedgerZSet).Val() != 0 {
-			return false
-		}
-		for i := 0; i < n; i++ {
-			if rdbLive.Exists(context.Background(), settledMarkKey("org", "902", auditID(i))).Val() != 1 {
-				return false
-			}
-		}
-		return true
-	}
-	ok := false
-	for i := 0; i < 200 && !ok; i++ {
-		if settled() {
-			ok = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !ok {
-		for i := 0; i < n; i++ {
-			if rdbLive.Exists(context.Background(), settledMarkKey("org", "902", auditID(i))).Val() != 1 {
-				t.Fatalf("task %s has no settledmark — terminal state not reached (r47 vanish class)", auditID(i))
-			}
-		}
-		t.Fatalf("ledger non-empty after all terminals = %d, want 0",
-			rdbLive.ZCard(context.Background(), settleLedgerZSet).Val())
+	if got := rdbLive.ZCard(ctx, settleLedgerZSet).Val(); got != 0 {
+		t.Fatalf("ledger non-empty after all terminals = %d, want 0", got)
 	}
 }
 

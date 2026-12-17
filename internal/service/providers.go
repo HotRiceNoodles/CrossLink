@@ -23,6 +23,7 @@ type Services struct {
 	ActiveTracker  *ActiveRequestTracker
 	IdemCache      *IdempotencyCache
 	DataLensAggSvc *DataLensAggregatorService
+	PricingEngine  *PricingEngine
 }
 
 // ProvideServices constructs all service instances from repos + infra dependencies.
@@ -38,10 +39,10 @@ func ProvideServices(repos *repository.Repos, rdb *redis.Client, cacheRdb *redis
 	if err != nil || ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	return &Services{
+	svcs := &Services{
 		UsageSvc:       NewUsageService(repos.UsageLogRepo),
 		BudgetSvc:      NewBudgetServiceWithTTLs(rdb, ttl, parseReapInterval(reapInterval)),
-		BudgetAlertSvc: NewBudgetAlertService(repos.BudgetAlertRepo),
+		BudgetAlertSvc: NewBudgetAlertService(repos.BudgetAlertRepo, repository.NewBudgetAlertEventRepo(db)),
 		BudgetCalSvc:   NewBudgetCalibrationService(db, rdb),
 		LatencySvc:     NewLatencyService(rdb),
 		CacheSvc:       NewCacheService(cacheRdb, db, *cacheCfg),
@@ -49,7 +50,12 @@ func ProvideServices(repos *repository.Repos, rdb *redis.Client, cacheRdb *redis
 		ActiveTracker:  NewActiveRequestTracker(rdb),
 		IdemCache:      NewIdempotencyCache(rdb),
 		DataLensAggSvc: NewDataLensAggregatorService(db, d, dlCfg),
+		PricingEngine:  NewPricingEngine(repos.PricingRuleRepo, rdb),
 	}
+	// Volume tiers count the tokens of written rows; the counter is fed from
+	// the same pipeline that writes them.
+	svcs.UsageSvc.SetPricingCounter(svcs.PricingEngine)
+	return svcs
 }
 
 // parseReapInterval parses gateway.budget_reap_interval; unparsable or

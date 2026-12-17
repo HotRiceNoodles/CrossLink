@@ -204,6 +204,8 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	}
 	// A lost project token-quota counter is rebuilt from the usage ledger.
 	svcs.BudgetSvc.SetTokenUsageSource(repos.UsageLogRepo.SumProjectTokens)
+	// Same for the pricing volume-tier counters.
+	svcs.PricingEngine.SetVolumeUsageSource(repos.PricingRuleRepo.SumMappingTokens)
 	// r78e follow-up: the two remaining UNBOUNDED request-path DB lookups —
 	// auth cold-key hash lookup (+ last_used_at write) in KeyService, and the
 	// semantic-cache middleware's provider_models config lookup, which runs
@@ -386,6 +388,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		UsageSvc:       svcs.UsageSvc,
 		BudgetSvc:      svcs.BudgetSvc,
 		BudgetAlertSvc: svcs.BudgetAlertSvc,
+		PricingEngine:  svcs.PricingEngine,
 		Resolver:       infra.Resolver,
 		Health:         infra.Health,
 		RetryBudget:    infra.RetryBudget,
@@ -638,6 +641,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Plan-pool admin: account rows plus the quota windows and shared
 	// cooldowns the account views read and the reset action clears.
 	handlers.Provider.SetPlanPool(repos.ProviderAccountRepo, infra.AccountQuota, infra.AccountCooldowns)
+	// Directed allocations are counted in the account views (000140).
+	handlers.Provider.SetAccountAllocations(repos.ProviderAccountAllocRepo)
+	// Hand the wired handlers to the overlay's ExtraRoutes: its key rotation
+	// needs the provider handler's key storage and after-change hooks.
+	ext.Deps.AdminHandlers = handlers
 	// VCR recording/playback: construct fixture repo, enable on providers + mock.
 	fixtureRepo := repository.NewFixtureRepo(db)
 	handlers.Provider.SetFixtureStore(fixtureRepo)
@@ -762,6 +770,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.POST("/models", middleware.RequireAction(permCache, "model:create"), handlers.Model.Create)
 		adminGroup.PUT("/models/:id", middleware.RequireAction(permCache, "model:update"), handlers.Model.Update)
 		adminGroup.DELETE("/models/:id", middleware.RequireAction(permCache, "model:delete"), handlers.Model.Delete)
+		// Model catalog: one descriptive record per client-facing model name
+		// (version, description, lifecycle) across the channels serving it.
+		adminGroup.GET("/model-catalog", middleware.RequireAction(permCache, "model:list"), handlers.ModelCatalog.List)
+		adminGroup.PUT("/model-catalog/:name", middleware.RequireAction(permCache, "model:update"), handlers.ModelCatalog.Update)
+		adminGroup.DELETE("/model-catalog/:name", middleware.RequireAction(permCache, "model:update"), handlers.ModelCatalog.Delete)
 
 		adminGroup.GET("/error-rules", middleware.RequireAction(permCache, "error_rule:list"), handlers.ErrorRule.List)
 		adminGroup.POST("/error-rules", middleware.RequireAction(permCache, "error_rule:create"), handlers.ErrorRule.Create)
@@ -1033,6 +1046,12 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// authenticated callers (its 404/400 responses used to be a pre-auth
 	// oracle for template names and variable schemas — audit #22).
 	gwGroup.Use(middleware.ContextAssembler(templateRegistry, ext.AssemblerHook))
+	// Upstream request-id tap: mounted after auth/limits (early-rejected
+	// requests never pay for the tap) and directly before debug.Middleware —
+	// like the debug collector it rides the request context the outbound
+	// transport reads, but it is not a debug feature: every usage row
+	// carries the last upstream attempt's request id back.
+	gwGroup.Use(middleware.UpstreamRequestIDTap())
 	gwGroup.Use(debug.Middleware(debugStore))
 	gwGroup.Use(middleware.RequireModel())
 	gwGroup.Use(middleware.OrgResolve())

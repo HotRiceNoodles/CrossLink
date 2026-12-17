@@ -164,3 +164,77 @@ func TestQueryToolMetrics_RejectsMixing(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, res.Rows)
 }
+
+// The scope of a team member adds "team = their team" to every DataLens
+// query. The tool rollup has no team column, so a tool query by a team member
+// used to answer 400. The filter is read through the team's keys instead.
+func TestQueryToolMetrics_TeamFilterReadsThroughTheKeys(t *testing.T) {
+	s, db := newToolMetricsDB(t)
+	day := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	org, teamA, teamB := int64(1), int64(3), int64(4)
+	keys := []*model.APIKey{
+		{ID: 71, Name: "a1", KeyHash: "h71", KeyPrefix: "cl-x", Status: 1, OrgID: &org, TeamID: &teamA},
+		{ID: 72, Name: "a2", KeyHash: "h72", KeyPrefix: "cl-x", Status: 1, OrgID: &org, TeamID: &teamA},
+		{ID: 81, Name: "b1", KeyHash: "h81", KeyPrefix: "cl-x", Status: 1, OrgID: &org, TeamID: &teamB},
+		{ID: 90, Name: "no-team", KeyHash: "h90", KeyPrefix: "cl-x", Status: 1, OrgID: &org},
+	}
+	calls := []int64{10, 20, 7, 40}
+	for _, k := range keys {
+		require.NoError(t, db.Create(k).Error)
+	}
+	for i, k := range keys {
+		require.NoError(t, db.Create(&model.DataLensToolDailyMetric{OrgID: org, DayBucket: day, APIKeyID: &k.ID, ToolName: "t", McpCalls: calls[i]}).Error)
+	}
+	// A call made with no key at all belongs to no team either.
+	require.NoError(t, db.Create(&model.DataLensToolDailyMetric{OrgID: org, DayBucket: day, ToolName: "t", McpCalls: 50}).Error)
+
+	ctx := context.Background()
+	toolQuery := func(filters []Filter, dimensions ...string) (*QueryResult, error) {
+		if len(dimensions) == 0 {
+			dimensions = []string{"tool"}
+		}
+		return s.Query(ctx, QueryParams{
+			OrgID: org, Dimensions: dimensions, Metrics: []string{"mcp_calls"},
+			Filters: filters, TimeRange: toolTimeRange(), Granularity: "day",
+		})
+	}
+	sum := func(t *testing.T, filters ...Filter) float64 {
+		t.Helper()
+		res, err := toolQuery(filters)
+		require.NoError(t, err)
+		var total float64
+		for _, r := range res.Rows {
+			total += toFloat64(r["mcp_calls"])
+		}
+		return total
+	}
+	teamEQ := func(v any) Filter { return Filter{Dimension: "team", Operator: "eq", Value: v} }
+
+	t.Run("the team's keys, however the id is spelled", func(t *testing.T) {
+		assert.EqualValues(t, 30, sum(t, teamEQ("3")), "both keys of team A, spelled as the scope spells it")
+		assert.EqualValues(t, 7, sum(t, teamEQ(4)), "spelled as a number")
+		assert.EqualValues(t, 20, sum(t, teamEQ("3"), Filter{Dimension: "key", Operator: "eq", Value: "72"}), "with a key filter on top")
+	})
+
+	t.Run("no team is nothing", func(t *testing.T) {
+		assert.EqualValues(t, 0, sum(t, teamEQ("-1")), "the scope's no-team value")
+	})
+
+	t.Run("lists and negations", func(t *testing.T) {
+		assert.EqualValues(t, 37, sum(t, Filter{Dimension: "team", Operator: "in", Values: []any{"3", "4"}}))
+		assert.EqualValues(t, 127, sum(t, Filter{Dimension: "team", Operator: "in"}), "no values: an empty IN narrows nothing")
+		// Team B's key and the key of no team; the keyless row is left out
+		// either way.
+		assert.EqualValues(t, 47, sum(t, Filter{Dimension: "team", Operator: "neq", Value: "3"}))
+		assert.EqualValues(t, 47, sum(t, Filter{Dimension: "team", Operator: "not_in", Values: []any{"3"}}))
+	})
+
+	t.Run("what the rollup cannot answer", func(t *testing.T) {
+		_, err := toolQuery([]Filter{{Dimension: "team", Operator: "gt", Value: "3"}})
+		require.ErrorContains(t, err, "operator gt is not available for the team filter with tool metrics")
+
+		// Grouping by team still needs a team column the rollup does not have.
+		_, err = toolQuery(nil, "tool", "team")
+		require.ErrorContains(t, err, "cannot be combined with tool metrics")
+	})
+}

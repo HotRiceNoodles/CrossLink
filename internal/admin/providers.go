@@ -40,6 +40,9 @@ type ProviderHandler struct {
 	accountRepo      *repository.ProviderAccountRepo
 	accountQuota     *router.AccountQuotaTracker
 	accountCooldowns *router.AccountCooldownStore
+	// allocRepo counts each account's directed allocations for the views
+	// (SetAccountAllocations); nil = the count reads as zero.
+	allocRepo *repository.ProviderAccountAllocationRepo
 	// modelCRUD is the mapping repository the batch model sync upserts
 	// through (SetModelCRUD); nil = the endpoint answers 503.
 	modelCRUD *repository.ProviderModelCRUDRepo
@@ -88,11 +91,20 @@ func (h *ProviderHandler) List(c *gin.Context) {
 		// account pool is on, and how its accounts are doing right now.
 		PlanMode       bool            `json:"plan_mode"`
 		AccountSummary *accountSummary `json:"account_summary,omitempty"`
+		// Credential rotation in progress (000140): the key a rotation
+		// replaced is still standing by until this time, and the cadence
+		// says when the next rotation falls due.
+		PrevKeyActive  bool       `json:"prev_key_active"`
+		PrevKeyUntil   *time.Time `json:"prev_key_until"`
+		NextRotationAt *time.Time `json:"next_rotation_at"`
 	}
 	result := make([]providerWithLatency, len(providers))
 	now := time.Now()
 	for i := range providers {
 		entry := providerWithLatency{Provider: providers[i]}
+		entry.PrevKeyActive = providers[i].PrevKeyActive(now)
+		entry.PrevKeyUntil = providers[i].PrevKeyUntil
+		entry.NextRotationAt = providers[i].NextRotationAt()
 		if h.latencySvc != nil {
 			entry.Latency = h.latencySvc.GetAvgLatency(c.Request.Context(), providers[i].Name)
 		}
@@ -109,14 +121,7 @@ func (h *ProviderHandler) List(c *gin.Context) {
 }
 
 func (h *ProviderHandler) Create(c *gin.Context) {
-	var input struct {
-		Name        string          `json:"name" binding:"required"`
-		DisplayName string          `json:"display_name" binding:"required"`
-		AdapterType string          `json:"adapter_type" binding:"required"`
-		BaseURL     string          `json:"base_url"`
-		APIKey      string          `json:"api_key"`
-		ExtraConfig json.RawMessage `json:"extra_config"`
-	}
+	var input providerCreateInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "provider:create", "provider", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
@@ -156,6 +161,15 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 	if orgID != 0 {
 		p.OrgID = &orgID
 	}
+	// A new key counts as rotated the moment it is put in (000140).
+	p.Rotate(time.Now().UTC(), 0)
+	if err := input.applyLifecycleTo(&p.CredentialLifecycle); err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:create", "provider", "", p.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
 	if err := h.encryptProvider(p); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "provider:create", "provider", "", p.Name, service.AuditDetail(map[string]any{"reason": "encrypt_failed", "error": err.Error()}))
@@ -183,7 +197,7 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 	}
 	// M0: distinguish persisted from applied — a config that saved but failed
 	// to build/apply into the local registry must not masquerade as live.
-	resp := gin.H{"data": redactExtraConfig(p), "applied": applyErr == nil}
+	resp := gin.H{"data": providerView(p), "applied": applyErr == nil}
 	if applyErr != nil {
 		slog.Error("provider saved but not applied to local registry", "name", p.Name, "error", applyErr)
 		resp["apply_error"] = applyErr.Error()
@@ -225,8 +239,18 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 		APIKey      *string         `json:"api_key"`
 		Status      *int16          `json:"status"`
 		ExtraConfig json.RawMessage `json:"extra_config"`
+		// The key's expiry and rotation cadence (000140): absent keeps the
+		// stored value, null clears it.
+		lifecyclePatch
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
+	if err := input.applyLifecycleTo(&p.CredentialLifecycle); err != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
 		}
@@ -289,6 +313,9 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 			}
 			p.APIKey = encrypted
 		}
+		// A direct replacement is not a rotation (000140): the new key stands
+		// alone at once and any grace window of an earlier rotation ends.
+		p.Rotate(time.Now().UTC(), 0)
 	}
 	if input.Status != nil {
 		p.Status = *input.Status
@@ -325,7 +352,7 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"before": before, "after": sanitizeProviderFromModel(p)}))
 	}
-	resp := gin.H{"data": redactExtraConfig(p), "applied": applyErr == nil}
+	resp := gin.H{"data": providerView(p), "applied": applyErr == nil}
 	if applyErr != nil {
 		slog.Error("provider saved but not applied to local registry", "name", p.Name, "error", applyErr)
 		resp["apply_error"] = applyErr.Error()
@@ -667,23 +694,65 @@ func (h *ProviderHandler) encryptExtraConfig(p *model.Provider) error {
 	}
 	return nil
 }
-func sanitizeProviderMap(input struct {
+
+// providerCreateInput is the body of POST /providers.
+type providerCreateInput struct {
 	Name        string          `json:"name" binding:"required"`
 	DisplayName string          `json:"display_name" binding:"required"`
 	AdapterType string          `json:"adapter_type" binding:"required"`
 	BaseURL     string          `json:"base_url"`
 	APIKey      string          `json:"api_key"`
 	ExtraConfig json.RawMessage `json:"extra_config"`
-}) map[string]any {
+	// The key's expiry and rotation cadence (000140), optional.
+	lifecyclePatch
+}
+
+func sanitizeProviderMap(input providerCreateInput) map[string]any {
 	m := map[string]any{"name": input.Name, "display_name": input.DisplayName, "adapter_type": input.AdapterType, "base_url": input.BaseURL}
 	if input.APIKey != "" {
 		m["api_key_length"] = len(input.APIKey)
 	}
+	lifecycleAudit(m, input.ExpiresAt, input.RotationPeriodDays)
 	return m
 }
 
+// lifecycleAudit adds what a write said about expiry and rotation cadence to
+// an audit detail. The previous key of a rotation never appears anywhere: it
+// is a credential.
+func lifecycleAudit(m map[string]any, expiresAt, period json.RawMessage) {
+	if len(expiresAt) > 0 {
+		m["expires_at"] = string(expiresAt)
+	}
+	if len(period) > 0 {
+		m["rotation_period_days"] = string(period)
+	}
+}
+
 func sanitizeProviderFromModel(p *model.Provider) map[string]any {
-	return map[string]any{"id": p.ID, "name": p.Name, "display_name": p.DisplayName, "adapter_type": p.AdapterType, "base_url": p.BaseURL, "status": p.Status, "api_key_length": len(p.APIKey)}
+	return map[string]any{
+		"id": p.ID, "name": p.Name, "display_name": p.DisplayName, "adapter_type": p.AdapterType,
+		"base_url": p.BaseURL, "status": p.Status, "api_key_length": len(p.APIKey),
+		"expires_at": p.ExpiresAt, "rotation_period_days": p.RotationPeriodDays, "rotated_at": p.RotatedAt,
+		"prev_key_active": p.PrevKeyActive(time.Now()),
+	}
+}
+
+// providerView is one provider as a create / update / rotation response
+// returns it: the model's own JSON (extra_config masked) plus the rotation
+// state the model keeps off its JSON. The previous key itself never appears.
+func providerView(p *model.Provider) gin.H {
+	raw, err := json.Marshal(redactExtraConfig(p))
+	if err != nil {
+		return gin.H{}
+	}
+	var view gin.H
+	if json.Unmarshal(raw, &view) != nil {
+		return gin.H{}
+	}
+	view["next_rotation_at"] = p.NextRotationAt()
+	view["prev_key_active"] = p.PrevKeyActive(time.Now())
+	view["prev_key_until"] = p.PrevKeyUntil
+	return view
 }
 
 // redactExtraConfig returns a copy of the Provider with sensitive extra_config fields masked.

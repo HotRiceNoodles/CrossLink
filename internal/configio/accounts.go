@@ -3,6 +3,7 @@ package configio
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
@@ -129,6 +130,7 @@ func importProviderAccounts(db *gorm.DB, encStore *secret.EncryptedDBStore, prov
 			continue
 		}
 		weight, priority := accountDefaults(ae)
+		now := time.Now().UTC()
 		a := &model.ProviderAccount{
 			ProviderID:     providerID,
 			Name:           ae.Name,
@@ -140,6 +142,12 @@ func importProviderAccounts(db *gorm.DB, encStore *secret.EncryptedDBStore, prov
 			PlanTier:       ae.PlanTier,
 			QuotaConfig:    quota,
 			ExtraHeaders:   headers,
+			Reserved:       ae.Reserved,
+			// The imported key counts as rotated now; no previous key comes
+			// along with a bundle.
+			CredentialLifecycle: model.CredentialLifecycle{
+				ExpiresAt: ae.ExpiresAt, RotationPeriodDays: ae.RotationPeriodDays, RotatedAt: &now,
+			},
 		}
 		err = db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Create(a).Error; err != nil {
