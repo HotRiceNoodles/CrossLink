@@ -213,17 +213,30 @@ type onboardingProviderInput struct {
 	BaseURL     string          `json:"base_url"`
 	APIKey      string          `json:"api_key"`
 	ExtraConfig json.RawMessage `json:"extra_config"`
+	// The channel's two labels for the routing rules (000141): "" = unlabelled,
+	// the same shape the create / update handlers take.
+	ComputeZone        string `json:"compute_zone"`
+	DataClassification string `json:"data_classification"`
 }
 
 type onboardingModelInput struct {
-	ModelName       string  `json:"model_name" binding:"required"`
-	ProviderModel   string  `json:"provider_model" binding:"required"`
-	Weight          int     `json:"weight"`
+	ModelName     string `json:"model_name" binding:"required"`
+	ProviderModel string `json:"provider_model" binding:"required"`
+	// Weight omitted = onboardingModelWeight, the share of a primary mapping.
+	// An explicit 0 is the fallback-only mapping it is everywhere else — but
+	// the wizard sends none, and a weight-0 row sits outside every strategy's
+	// primary pool (000141 walk: a channel onboarded through the wizard never
+	// took part in priority / best_path ordering).
+	Weight          *int    `json:"weight"`
 	Priority        int     `json:"priority"`
 	InputPrice      float64 `json:"input_price"`
 	OutputPrice     float64 `json:"output_price"`
 	RoutingStrategy string  `json:"routing_strategy"`
 }
+
+// onboardingModelWeight is the mapping weight onboarding writes when the
+// caller names none — the default the console's other creation paths use.
+const onboardingModelWeight = 100
 
 type onboardingKeyInput struct {
 	Name          string     `json:"name" binding:"required,max=64"`
@@ -292,6 +305,13 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 				h.auditSvc.LogFailure(c, "onboarding:commit", "provider", "", input.Provider.Name, service.AuditDetail(map[string]any{"reason": "prices_negative"}))
 			}
 			errorResp(c, http.StatusBadRequest, ErrPricesNegative, fmt.Sprintf("models[%d]: prices must be non-negative", i))
+			return
+		}
+		if m.Weight != nil && *m.Weight < 0 {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "onboarding:commit", "provider", "", input.Provider.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, fmt.Sprintf("models[%d]: weight must be non-negative", i))
 			return
 		}
 		strategy := m.RoutingStrategy
@@ -487,10 +507,14 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 	// --- build models in memory (provider_id filled inside tx) ---
 	models := make([]*model.ProviderModel, 0, len(input.Models))
 	for _, m := range input.Models {
+		weight := onboardingModelWeight
+		if m.Weight != nil {
+			weight = *m.Weight
+		}
 		models = append(models, &model.ProviderModel{
 			ModelName:       m.ModelName,
 			ProviderModel:   m.ProviderModel,
-			Weight:          m.Weight,
+			Weight:          weight,
 			Priority:        m.Priority,
 			InputPrice:      m.InputPrice,
 			OutputPrice:     m.OutputPrice,
@@ -508,16 +532,27 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
 		return
 	}
+	// A label the wizard sends must land on the row or be refused: dropping it
+	// would leave a channel the routing rules cannot see (000141 walk).
+	if !model.ValidComputeZone(input.Provider.ComputeZone) || !model.ValidDataClassification(input.Provider.DataClassification) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "onboarding:commit", "provider", "", input.Provider.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "compute_zone must be internal_owned, external_cloud or empty; data_classification must be public, internal, confidential, secret or empty")
+		return
+	}
 
 	// --- build provider (encrypt outside tx; pure CPU) ---
 	p := &model.Provider{
-		Name:        input.Provider.Name,
-		DisplayName: input.Provider.DisplayName,
-		AdapterType: input.Provider.AdapterType,
-		BaseURL:     input.Provider.BaseURL,
-		APIKey:      input.Provider.APIKey,
-		ExtraConfig: datatypes.JSON(input.Provider.ExtraConfig),
-		Status:      1,
+		Name:               input.Provider.Name,
+		DisplayName:        input.Provider.DisplayName,
+		AdapterType:        input.Provider.AdapterType,
+		BaseURL:            input.Provider.BaseURL,
+		APIKey:             input.Provider.APIKey,
+		ExtraConfig:        datatypes.JSON(input.Provider.ExtraConfig),
+		ComputeZone:        input.Provider.ComputeZone,
+		DataClassification: input.Provider.DataClassification,
+		Status:             1,
 	}
 	if orgID != 0 {
 		p.OrgID = &orgID
@@ -622,6 +657,20 @@ func (h *OnboardingHandler) Commit(c *gin.Context) {
 			}
 			if cnt == 0 {
 				return fmt.Errorf("provider no longer available for reuse")
+			}
+			// A label the wizard chose lands on the reused channel too; an
+			// empty one leaves what the channel already carries.
+			labels := map[string]any{}
+			if input.Provider.ComputeZone != "" {
+				labels["compute_zone"] = input.Provider.ComputeZone
+			}
+			if input.Provider.DataClassification != "" {
+				labels["data_classification"] = input.Provider.DataClassification
+			}
+			if len(labels) > 0 {
+				if err := tx.Model(&model.Provider{}).Where("id = ?", existingProvider.ID).Updates(labels).Error; err != nil {
+					return classifyCreateErr(err, "label existing provider")
+				}
 			}
 		}
 		providerID := p.ID

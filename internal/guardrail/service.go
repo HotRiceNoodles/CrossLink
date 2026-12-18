@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/secret"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -629,6 +630,10 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 	// sanitizeComposed: 任一贡献改写的规则 action=sanitize 时,组合结果的
 	// 动作标签为 sanitize(机制与 mask 同通道;冻结件 C1/C3)。
 	var sanitizeComposed bool
+	// reroute keeps the FIRST reroute_internal verdict of the request: the
+	// zone pin is first-pin-wins downstream, so a second rule must not
+	// overwrite it. A later block still wins over any recorded reroute.
+	var reroute *RerouteDecision
 	// matched collects every participating rule (evaluated and matched) for
 	// decision attribution: the FINAL decision carries this list so no record
 	// ever smears one rule's version across all rules.
@@ -750,7 +755,14 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 		if action == "" {
 			action = "block"
 		}
-		if logOnly && action == "block" {
+		// reroute_internal is not an enforcement action: shadow (log-only)
+		// mode degrades it to log exactly like block, and a response-direction
+		// evaluation cannot reroute anything (the response already came back),
+		// so a both-direction rule degrades to log there too (§3.5).
+		if logOnly && (action == "block" || action == "reroute_internal") {
+			action = "log"
+		}
+		if action == "reroute_internal" && req.Direction == DirectionResponse {
 			action = "log"
 		}
 		matched = append(matched, MatchedRule{RuleID: rule.ID, Version: rule.Version, Action: action})
@@ -780,6 +792,15 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 
 		if action == "log" {
 			logRuleName = rule.Name
+			continue
+		}
+		if action == "reroute_internal" {
+			// Pin, don't reject: record the first verdict and keep evaluating —
+			// later rules may still mask or block (a block returns below
+			// WITHOUT the decision, so blocked responses never carry one).
+			if reroute == nil {
+				reroute = &RerouteDecision{RuleID: rule.ID, RuleName: rule.Name, Zone: model.ComputeZoneInternalOwned}
+			}
 			continue
 		}
 		if action == "mask" || action == "sanitize" {
@@ -827,13 +848,14 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 			composedAction = "sanitize"
 		}
 		return &CheckResponse{
-			Blocked:       false,
-			Action:        composedAction,
-			RuleName:      maskedRuleName,
-			MaskedContent: applySpans(req.Content, composed),
-			MaskedSpans:   composed,
-			Truncated:     truncated,
-			Matched:       append([]MatchedRule(nil), matched...),
+			Blocked:         false,
+			Action:          composedAction,
+			RuleName:        maskedRuleName,
+			MaskedContent:   applySpans(req.Content, composed),
+			MaskedSpans:     composed,
+			Truncated:       truncated,
+			Matched:         append([]MatchedRule(nil), matched...),
+			RerouteInternal: reroute,
 		}, nil
 	}
 	if maskedContent != "" {
@@ -842,18 +864,22 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 			composedAction = "sanitize"
 		}
 		return &CheckResponse{
-			Blocked:       false,
-			Action:        composedAction,
-			RuleName:      maskedRuleName,
-			MaskedContent: maskedContent,
-			Truncated:     truncated,
-			Matched:       append([]MatchedRule(nil), matched...),
+			Blocked:         false,
+			Action:          composedAction,
+			RuleName:        maskedRuleName,
+			MaskedContent:   maskedContent,
+			Truncated:       truncated,
+			Matched:         append([]MatchedRule(nil), matched...),
+			RerouteInternal: reroute,
 		}, nil
 	}
 	if logRuleName != "" {
-		return &CheckResponse{Blocked: false, Action: "log", RuleName: logRuleName, Truncated: truncated, Matched: append([]MatchedRule(nil), matched...)}, nil
+		return &CheckResponse{Blocked: false, Action: "log", RuleName: logRuleName, Truncated: truncated, Matched: append([]MatchedRule(nil), matched...), RerouteInternal: reroute}, nil
 	}
-	return &CheckResponse{Blocked: false, Truncated: truncated}, nil
+	// The plain pass historically carries no Matched (it was always empty
+	// there); a reroute hit is a participating match and must be attributed —
+	// the bypass detector derives its event rows from this list.
+	return &CheckResponse{Blocked: false, Truncated: truncated, Matched: append([]MatchedRule(nil), matched...), RerouteInternal: reroute}, nil
 }
 
 // composeSpans merges spans from multiple mask rules into a non-overlapping

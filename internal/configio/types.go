@@ -30,6 +30,10 @@ type ProviderExport struct {
 	APIKey      string         `yaml:"api_key"`
 	ExtraConfig map[string]any `yaml:"extra_config,omitempty"`
 	Status      int16          `yaml:"status"`
+	// The two routing labels (000141 §2.1). Empty = unlabeled, which the yaml
+	// omitempty drops — an older reader imports such a bundle unchanged.
+	ComputeZone        string `yaml:"compute_zone,omitempty"`
+	DataClassification string `yaml:"data_classification,omitempty"`
 	// The key's expiry and rotation cadence travel with the provider (000140).
 	// The rotation record does not: rotated_at is the import's own moment, and
 	// a previous key is never exported.

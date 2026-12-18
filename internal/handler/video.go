@@ -154,13 +154,21 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 	// Resolve routes
 	routes, err := h.resolver.Resolve(c.Request.Context(), req.Model, orgID)
 	if err != nil {
-		if errors.Is(err, router.ErrNoActiveProvider) {
+		if errors.Is(err, router.ErrZoneUnavailable) {
+			// Pinned to a compute zone with no servable channel there: refused,
+			// not sent outside the zone (design §3.3) — 403, never a 404. The
+			// message-only body matches the OpenAI route's resolve-error shape.
+			c.JSON(resolveErrorStatus(err), gin.H{"error": map[string]string{"message": resolveErrorMessage(err)}})
+		} else if errors.Is(err, router.ErrNoActiveProvider) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"message": resolveErrorMessage(err), "type": "server_error"}})
 		} else {
 			c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "model not found", "type": "invalid_request_error"}})
 		}
 		return
 	}
+	// Routing trace (000141): captured synchronously here, before any
+	// goroutine — gin.Context dies with the request.
+	noteRoutingDecision(c, routes)
 
 	// Filter to VideoProvider routes
 	var videoRoutes []*router.RouteResult

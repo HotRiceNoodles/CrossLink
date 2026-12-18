@@ -492,3 +492,225 @@ func TestUpstreamCredentialLifecycleMigration(t *testing.T) {
 	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM provider_accounts WHERE name = 'alice'`).Scan(&left).Error)
 	require.Equal(t, int64(1), left, "the rows themselves survive the rollback")
 }
+
+// 规则路由与算力域（000141）：在真实的 140 形态上迁移，渠道拿到两个标签、
+// 账本拿到三列路由留痕、规则表连同唯一键建好、四个角色动作授下去；回滚全部
+// 撤销，原有行不受影响。不可 t.Parallel。需要 PostgreSQL；容器未运行时不执行。
+func TestRoutingRulesComputeZoneMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 140)
+	db := pg.DB
+
+	require.NoError(t, db.Exec(`INSERT INTO providers (name, display_name, adapter_type, base_url, api_key, extra_config, status) VALUES ('mig-zone', 'mig-zone', 'openai_compatible', 'https://upstream/v1', 'enc://k', '{}'::jsonb, 1)`).Error)
+	insertUsageLog(t, db, "mig-zone-r1", "", "")
+	for _, column := range []string{"compute_zone", "data_classification"} {
+		require.False(t, db.Migrator().HasColumn("providers", column), "providers."+column)
+	}
+	for _, column := range []string{"routing_rule_id", "routing_rule_name", "routing_zone"} {
+		require.False(t, db.Migrator().HasColumn("usage_logs", column), "usage_logs."+column)
+	}
+	require.False(t, db.Migrator().HasTable("routing_rules"))
+
+	require.NoError(t, m.Steps(1), "000141 up must apply on the pre-migration shape")
+
+	// 渠道的两个标签，账本的三列留痕。
+	for _, column := range []string{"compute_zone", "data_classification"} {
+		require.True(t, db.Migrator().HasColumn("providers", column), "providers."+column)
+	}
+	for _, column := range []string{"routing_rule_id", "routing_rule_name", "routing_zone"} {
+		require.True(t, db.Migrator().HasColumn("usage_logs", column), "usage_logs."+column)
+	}
+
+	// 两个新的选路策略进映射表的取值约束：真实库上这条约束会挡住 INSERT，
+	// 自动建表的 SQLite 用例看不到它（实测就是在这里 500 的）。
+	var migProviderID int64
+	require.NoError(t, db.Raw(`SELECT id FROM providers WHERE name = 'mig-zone'`).Scan(&migProviderID).Error)
+	for _, strategy := range []string{"priority", "best_path", "least_busy"} {
+		require.NoError(t, db.Exec(`INSERT INTO provider_models (provider_id, model_name, provider_model, weight, status, routing_strategy)
+			VALUES (?, 'mig-' || ?, 'up', 100, 1, ?)`, migProviderID, strategy, strategy).Error, strategy)
+	}
+
+	// 规则表的全部列与唯一键，以及列默认值。
+	require.True(t, db.Migrator().HasTable("routing_rules"))
+	for _, column := range []string{"org_id", "name", "description", "status", "priority", "model_patterns", "conditions", "action_type", "action_value", "created_by", "created_at", "updated_at"} {
+		require.True(t, db.Migrator().HasColumn("routing_rules", column), column)
+	}
+	require.True(t, db.Migrator().HasIndex("routing_rules", "routing_rules_org_name_unique"), "the (org_id, name) unique key")
+	require.True(t, db.Migrator().HasIndex("routing_rules", "idx_routing_rules_org_status"))
+
+	require.Error(t, db.Exec(`INSERT INTO routing_rules (action_type, action_value) VALUES ('pin_zone', 'internal_owned')`).Error,
+		"name has no default: a rule must be named")
+	require.NoError(t, db.Exec(`INSERT INTO routing_rules (name, action_type, action_value) VALUES ('default-pin', 'pin_zone', 'internal_owned')`).Error)
+	var rule struct {
+		OrgID         int64
+		Status        int16
+		Priority      int
+		ModelPatterns string
+		Conditions    string
+		CreatedBy     string
+	}
+	require.NoError(t, db.Raw(`SELECT org_id, status, priority, model_patterns::text, conditions::text, created_by FROM routing_rules`).Scan(&rule).Error)
+	require.Zero(t, rule.OrgID, "platform-level by default")
+	require.EqualValues(t, 1, rule.Status)
+	require.Equal(t, 100, rule.Priority)
+	require.Equal(t, "[]", rule.ModelPatterns)
+	require.Equal(t, "[]", rule.Conditions)
+	require.Empty(t, rule.CreatedBy)
+	require.Error(t, db.Exec(`INSERT INTO routing_rules (org_id, name, action_type, action_value) VALUES (0, 'default-pin', 'pin_zone', 'external_cloud')`).Error,
+		"(org_id, name) is unique — a second platform rule of the same name is rejected")
+	require.NoError(t, db.Exec(`INSERT INTO routing_rules (org_id, name, action_type, action_value) VALUES (7, 'default-pin', 'pin_zone', 'external_cloud')`).Error,
+		"the same name is free in another org")
+
+	// 升级前的账本行带上默认值：没有规则、没有钉域。
+	var usage struct {
+		RoutingRuleID   int64
+		RoutingRuleName string
+		RoutingZone     string
+	}
+	require.NoError(t, db.Raw(`SELECT routing_rule_id, routing_rule_name, routing_zone FROM usage_logs WHERE request_id = 'mig-zone-r1'`).Scan(&usage).Error)
+	require.Zero(t, usage.RoutingRuleID)
+	require.Empty(t, usage.RoutingRuleName)
+	require.Empty(t, usage.RoutingZone)
+
+	// 四个种子动作行：admin 与 org_admin 各拿到读和写。
+	rows := []struct {
+		Role  string
+		Count int64
+	}{}
+	require.NoError(t, db.Raw(`SELECT r.name AS role, COUNT(*) AS count
+		FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE rp.action IN ('routing_rule:list', 'routing_rule:manage')
+		GROUP BY r.name`).Scan(&rows).Error)
+	got := map[string]int64{}
+	for _, r := range rows {
+		got[r.Role] = r.Count
+	}
+	require.Equal(t, map[string]int64{"admin": 2, "org_admin": 2}, got)
+
+	require.NoError(t, m.Steps(-1), "000141 down must apply cleanly")
+	require.False(t, db.Migrator().HasTable("routing_rules"))
+	for _, column := range []string{"compute_zone", "data_classification"} {
+		require.False(t, db.Migrator().HasColumn("providers", column), "providers."+column)
+	}
+	for _, column := range []string{"routing_rule_id", "routing_rule_name", "routing_zone"} {
+		require.False(t, db.Migrator().HasColumn("usage_logs", column), "usage_logs."+column)
+	}
+	var left int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions WHERE action IN ('routing_rule:list', 'routing_rule:manage')`).Scan(&left).Error)
+	require.Zero(t, left, "the seeded actions go with the table")
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM providers WHERE name = 'mig-zone'`).Scan(&left).Error)
+	require.Equal(t, int64(1), left, "the rows themselves survive the rollback")
+	// 回滚把用了新策略的映射退回默认值，旧约束不再接受它们。
+	var strategy string
+	require.NoError(t, db.Raw(`SELECT routing_strategy FROM provider_models WHERE model_name = 'mig-priority'`).Scan(&strategy).Error)
+	require.Equal(t, "weighted_random", strategy, "a mapping on a new strategy falls back to the default")
+	require.Error(t, db.Exec(`UPDATE provider_models SET routing_strategy = 'best_path' WHERE model_name = 'mig-best_path'`).Error,
+		"the pre-000141 check constraint is back and refuses best_path")
+}
+
+// 汇总查看者与详情动作（000142）：在真实的 141 形态上迁移，所有持有 usage:list 的角色
+// 补上 usage:detail，内置的汇总查看者连同三个动作建好；回滚全部撤销，还挂着这个角色
+// 的账号挪到 member。不可 t.Parallel。需要 PostgreSQL；容器未运行时不执行。
+func TestSummaryViewerMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 141)
+	db := pg.DB
+
+	// 一个只持列表权限的角色：代表升级前能点开详情的任何自定义角色。
+	require.NoError(t, db.Exec(`INSERT INTO roles (name, display_name, is_system, created_at) VALUES ('mig-rows', 'mig-rows', false, NOW())`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO role_permissions (role_id, action) SELECT id, 'usage:list' FROM roles WHERE name = 'mig-rows'`).Error)
+	var count int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions WHERE action = 'usage:detail'`).Scan(&count).Error)
+	require.Zero(t, count, "the action does not exist before the migration")
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM roles WHERE name = 'summary_viewer'`).Scan(&count).Error)
+	require.Zero(t, count)
+
+	require.NoError(t, m.Steps(1), "000142 up must apply on the pre-migration shape")
+
+	// 升级前能列明细的角色，升级后照旧能点开一条。
+	rows := []struct {
+		Role      string
+		HasDetail bool
+	}{}
+	require.NoError(t, db.Raw(`SELECT r.name AS role,
+		EXISTS (SELECT 1 FROM role_permissions d WHERE d.role_id = r.id AND d.action = 'usage:detail') AS has_detail
+		FROM roles r
+		WHERE EXISTS (SELECT 1 FROM role_permissions l WHERE l.role_id = r.id AND l.action = 'usage:list')`).Scan(&rows).Error)
+	require.NotEmpty(t, rows)
+	for _, r := range rows {
+		require.True(t, r.HasDetail, "role %s lists rows and must keep opening one", r.Role)
+	}
+
+	// 汇总查看者：系统角色，恰好三个动作——没有列表、没有详情、没有导出。
+	var summary struct {
+		IsSystem bool
+		Actions  string
+	}
+	require.NoError(t, db.Raw(`SELECT r.is_system, string_agg(rp.action, ',' ORDER BY rp.action) AS actions
+		FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id
+		WHERE r.name = 'summary_viewer' GROUP BY r.is_system`).Scan(&summary).Error)
+	require.True(t, summary.IsSystem)
+	require.Equal(t, "datalens:view,system:password,usage:stats", summary.Actions)
+
+	// 再跑一遍不重复：角色行靠名字去重，权限行靠冲突忽略。
+	require.NoError(t, db.Exec(`INSERT INTO roles (name, display_name, is_system, created_at) VALUES ('summary_viewer', 'Summary Viewer', true, NOW()) ON CONFLICT (name) DO NOTHING`).Error)
+
+	var viewerID int64
+	require.NoError(t, db.Raw(`SELECT id FROM roles WHERE name = 'summary_viewer'`).Scan(&viewerID).Error)
+	require.NoError(t, db.Exec(`INSERT INTO users (id, username, password_hash, display_name, role_id, org_id) VALUES (99, 'mig-summary', 'x', 'mig-summary', ?, 1)`, viewerID).Error)
+
+	require.NoError(t, m.Steps(-1), "000142 down must apply cleanly")
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions WHERE action = 'usage:detail'`).Scan(&count).Error)
+	require.Zero(t, count, "the action goes with the migration")
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM roles WHERE name = 'summary_viewer'`).Scan(&count).Error)
+	require.Zero(t, count)
+	var moved int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM users u JOIN roles r ON r.id = u.role_id WHERE u.username = 'mig-summary' AND r.name = 'member'`).Scan(&moved).Error)
+	require.Equal(t, int64(1), moved, "an account holding the removed role is moved to member, not left dangling")
+}
+
+// 算力资源池纳管（000143）：在真实的 142 形态上迁移，发现源表连同取值约束建好、admin 拿到
+// 两个动作位；回滚撤表并收回动作位，发现源登记出来的渠道留下、只摘掉归属标记。
+// 不可 t.Parallel。需要 PostgreSQL；容器未运行时不执行。
+func TestComputeSourcesMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 142)
+	db := pg.DB
+
+	require.NoError(t, db.Exec(`INSERT INTO providers (name, display_name, adapter_type, base_url, api_key, extra_config, status)
+		VALUES ('mig-managed', 'mig-managed', 'openai_compatible', 'https://upstream/v1', 'enc://k',
+			'{"compute_source_id": 9, "compute_endpoint": "qwen.ns", "compute_misses": 1, "compute_models_path": "/models", "note": "kept"}'::jsonb, 1)`).Error)
+	require.False(t, db.Migrator().HasTable("compute_sources"))
+
+	require.NoError(t, m.Steps(1), "000143 up must apply on the pre-migration shape")
+
+	require.True(t, db.Migrator().HasTable("compute_sources"))
+	for _, column := range []string{"name", "kind", "status", "config", "credential", "endpoint_api_key", "compute_zone", "interval_sec", "last_sync_at", "sync_status", "last_error", "snapshot", "created_by", "created_at", "updated_at"} {
+		require.True(t, db.Migrator().HasColumn("compute_sources", column), column)
+	}
+	// A new source starts with an empty snapshot and the default zone and interval.
+	require.NoError(t, db.Exec(`INSERT INTO compute_sources (name, kind) VALUES ('mig-pool', 'kubernetes')`).Error)
+	var source struct {
+		ComputeZone string
+		IntervalSec int
+		Snapshot    string
+		Credential  string
+	}
+	require.NoError(t, db.Raw(`SELECT compute_zone, interval_sec, snapshot::text, credential FROM compute_sources WHERE name = 'mig-pool'`).Scan(&source).Error)
+	require.Equal(t, "internal_owned", source.ComputeZone)
+	require.Equal(t, 60, source.IntervalSec)
+	require.Equal(t, "{}", source.Snapshot)
+	require.Empty(t, source.Credential)
+	require.Error(t, db.Exec(`INSERT INTO compute_sources (name, kind) VALUES ('mig-bad-kind', 'slurm')`).Error, "only the two kinds are stored")
+	require.Error(t, db.Exec(`INSERT INTO compute_sources (name, kind, compute_zone) VALUES ('mig-bad-zone', 'http_json', 'mars')`).Error, "only the two zones are stamped")
+
+	var granted int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions rp JOIN roles r ON r.id = rp.role_id
+		WHERE r.name = 'admin' AND rp.action IN ('compute_pool:list', 'compute_pool:manage')`).Scan(&granted).Error)
+	require.Equal(t, int64(2), granted)
+
+	require.NoError(t, m.Steps(-1), "000143 down must apply cleanly")
+	require.False(t, db.Migrator().HasTable("compute_sources"))
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM role_permissions WHERE action IN ('compute_pool:list', 'compute_pool:manage')`).Scan(&granted).Error)
+	require.Zero(t, granted)
+	var extra string
+	require.NoError(t, db.Raw(`SELECT extra_config::text FROM providers WHERE name = 'mig-managed'`).Scan(&extra).Error)
+	require.JSONEq(t, `{"note": "kept"}`, extra, "the channel stays, as an ordinary one")
+}

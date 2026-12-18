@@ -267,6 +267,9 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	// plan pool defers its reservation to the overflow gate instead.
 	var maxCtx *int // primary route's context window, captured synchronously (analysis input)
 	if routes, rerr := h.resolver.Resolve(c.Request.Context(), req.Model, orgID); rerr == nil && len(routes) > 0 {
+		// Routing trace (000141): captured synchronously here, before any
+		// goroutine — gin.Context dies with the request.
+		noteRoutingDecision(c, routes)
 		maxCtx = routes[0].MaxContext
 		expanded := service.ExpandFallbackRoutes(c.Request.Context(), h.resolver, routes, orgID)
 		if len(expanded) == 0 {
@@ -1193,7 +1196,10 @@ func gatewayErrorStatus(err error) int {
 		errors.Is(err, translator.ErrMissingMessages),
 		errors.Is(err, translator.ErrMissingMaxTokens):
 		status = http.StatusBadRequest
-	case errors.Is(err, router.ErrProRequired):
+	case errors.Is(err, router.ErrProRequired), errors.Is(err, router.ErrZoneUnavailable):
+		// Tier gate, or a compute-zone pin with no servable channel there
+		// (000141): policy refusals, not server failures — same mapping as the
+		// OpenAI path's resolveErrorStatus.
 		status = http.StatusForbidden
 	case errors.Is(err, router.ErrNoActiveProvider), errors.Is(err, router.ErrResolveDegraded):
 		// Model exists but every route is circuit-open/tier-gated, or the

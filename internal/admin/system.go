@@ -54,6 +54,15 @@ type ResilienceConfig struct {
 	CircuitProbeEnabled int `json:"circuit_probe_enabled"`
 	// CircuitProbeInterval is the probe period in seconds (min 3).
 	CircuitProbeInterval int `json:"circuit_probe_interval"`
+	// HealthProbeEnabled turns on the background HealthProber that sends a
+	// 1-token chat to healthy (circuit-closed) channels — 000141 design §5.
+	// Off by default: probes are real upstream calls that cost money and
+	// quota, so the deployment opts in. The prober re-reads this while it
+	// runs, so the console's switch applies without a restart.
+	HealthProbeEnabled int `json:"health_probe_enabled"`
+	// HealthProbeInterval is the probe period in seconds
+	// (60–86400, default 300); shorter periods are clamped to 60.
+	HealthProbeInterval int `json:"health_probe_interval"`
 }
 
 // LoadResilienceConfig loads resilience settings from DB, applying defaults for missing keys.
@@ -68,10 +77,15 @@ func LoadResilienceConfig(db *gorm.DB) ResilienceConfig {
 		CircuitBreakerMaxDuration: 300,
 		CircuitProbeEnabled:       1,
 		CircuitProbeInterval:      10,
+		HealthProbeEnabled:        0,
+		HealthProbeInterval:       300,
 	}
 	loadInt := func(key string, target *int) {
 		var s model.SystemSetting
-		if db.Where("system_settings.key = ?", key).First(&s).Error == nil {
+		// Find, not First: an unset key is the normal case, and First would log
+		// "record not found" for each of the eleven keys on every read — the
+		// health prober re-reads them every 30 s.
+		if db.Where("system_settings.key = ?", key).Limit(1).Find(&s).Error == nil && s.Value != "" {
 			if v, err := strconv.Atoi(s.Value); err == nil {
 				*target = v
 			}
@@ -86,6 +100,17 @@ func LoadResilienceConfig(db *gorm.DB) ResilienceConfig {
 	loadInt("circuit_breaker_max_duration", &rc.CircuitBreakerMaxDuration)
 	loadInt("circuit_probe_enabled", &rc.CircuitProbeEnabled)
 	loadInt("circuit_probe_interval", &rc.CircuitProbeInterval)
+	loadInt("health_probe_enabled", &rc.HealthProbeEnabled)
+	loadInt("health_probe_interval", &rc.HealthProbeInterval)
+	// A stored interval outside the documented range falls back to the bounds
+	// (the prober clamps again defensively, but the GET should not show an
+	// out-of-range value).
+	if rc.HealthProbeInterval < 60 {
+		rc.HealthProbeInterval = 60
+	}
+	if rc.HealthProbeInterval > 86400 {
+		rc.HealthProbeInterval = 86400
+	}
 	return rc
 }
 

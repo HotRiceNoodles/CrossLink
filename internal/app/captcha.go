@@ -36,18 +36,18 @@ func buildCaptchaGate(cfg config.CaptchaConfig, rdb *redis.Client, jwtSecret []b
 // buildCaptchaGate (initial) and the runtime-settings subscriber (hot swap).
 func captchaConfigsFrom(cfg config.CaptchaConfig) (captcha.CaptchaGateConfig, captcha.SliderConfig) {
 	return captcha.CaptchaGateConfig{
-			Enabled:       cfg.Enabled,
-			TrustDays:     cfg.TrustDays,
-			TrustIPMask:   cfg.TrustIPMask,
-			RedisFailOpen: cfg.RedisFailOpen,
-		}, captcha.SliderConfig{
-			BGWidth:     orDefault(cfg.Slider.BGWidth, 300),
-			BGHeight:    orDefault(cfg.Slider.BGHeight, 150),
-			PieceSize:   orDefault(cfg.Slider.PieceSize, 44),
-			TolerancePx: orZeroDefault(cfg.Slider.TolerancePx, 5),
-			MinPoints:   orDefault(cfg.Slider.MinPoints, 5),
-			TTL:         5 * time.Minute,
-		}
+		Enabled:       cfg.Enabled,
+		TrustDays:     cfg.TrustDays,
+		TrustIPMask:   cfg.TrustIPMask,
+		RedisFailOpen: cfg.RedisFailOpen,
+	}, captcha.SliderConfig{
+		BGWidth:     orDefault(cfg.Slider.BGWidth, 300),
+		BGHeight:    orDefault(cfg.Slider.BGHeight, 150),
+		PieceSize:   orDefault(cfg.Slider.PieceSize, 44),
+		TolerancePx: orZeroDefault(cfg.Slider.TolerancePx, 5),
+		MinPoints:   orDefault(cfg.Slider.MinPoints, 5),
+		TTL:         5 * time.Minute,
+	}
 }
 
 func orDefault(v, def int) int {

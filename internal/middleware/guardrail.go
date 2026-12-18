@@ -14,6 +14,8 @@ import (
 
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/router"
 	"github.com/gin-gonic/gin"
 	"gorm.io/datatypes"
 )
@@ -322,6 +324,25 @@ func GuardrailsRequest(svc *guardrail.GuardrailService, toolObs domain.ToolObser
 				case "sanitize":
 					streamContent = applyRequestSanitize(result)
 				}
+			}
+			// reroute_internal: pin the request to internal compute instead of
+			// rejecting it (§3.5). The guardrail pin is installed BEFORE the
+			// routing rules evaluate, so it overrides any rule pin (first pin
+			// stands); the resolver then only offers internal-owned channels —
+			// no such channel refuses the request, it never leaks outside.
+			if result != nil && result.RerouteInternal != nil {
+				d := result.RerouteInternal
+				pinCtx, _ := router.ContextWithZonePin(c.Request.Context(), model.ComputeZoneInternalOwned, 0, "guardrail:"+d.RuleName)
+				c.Request = c.Request.WithContext(pinCtx)
+				c.Set("guardrail_triggered", true)
+				c.Set("guardrail_rule", d.RuleName)
+				// Routing attribution keys the usage row reads — same contract
+				// as routing-rule pins, ruleID 0 (no routing rule made it).
+				c.Set(RoutingRuleIDKey, int64(0))
+				c.Set(RoutingRuleNameKey, "guardrail:"+d.RuleName)
+				c.Set(RoutingZoneKey, model.ComputeZoneInternalOwned)
+				c.Header("X-Guardrail-Action", "reroute_internal")
+				setSecurityEvent(c, result, "rerouted to internal compute")
 			}
 			next()
 			return

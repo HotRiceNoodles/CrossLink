@@ -117,6 +117,11 @@ type Resolver struct {
 	// its requests would re-query the mapping table.
 	exactMiss   map[string]time.Time // cacheKey -> suppressed-until
 	exactMissMu sync.Mutex
+	// ruleEngine evaluates the routing rules (000141) as a request resolves:
+	// it may rewrite the target model and/or pin the request to a compute
+	// zone. nil = no rules (the default and the Community build without
+	// wiring); SetRuleEngine keeps NewResolver positional.
+	ruleEngine *RuleEngine
 }
 
 // exactMissCap bounds the negative cache, like degradedCacheCap.
@@ -269,6 +274,13 @@ type RouteResult struct {
 	// current key.
 	PrevAPIKey   string
 	PrevKeyUntil time.Time
+	// Routing trace (000141, design routing-rules-and-channel-strategies.md
+	// §3.4): the rule that shaped this request and the compute zone it is
+	// pinned to. Stamped per request by Resolver.applyZonePin on copies, so
+	// a shared single-flight result is never written to. Empty zone = free.
+	RoutingRuleID   int64
+	RoutingRuleName string
+	RoutingZone     string
 }
 
 // PreviousKey returns the key a rotation replaced when it may still stand in
@@ -337,7 +349,37 @@ func (r *Resolver) SetResolveTimeout(d time.Duration) {
 	}
 }
 
+// SetRuleEngine installs the routing-rule engine. nil (the default) turns
+// rules off: Resolve then behaves exactly as before, and the rules cannot
+// cost a request anything.
+func (r *Resolver) SetRuleEngine(e *RuleEngine) {
+	r.ruleEngine = e
+}
+
 func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
+	// Rules run before the lookup (design §3.4): the first match may rewrite
+	// the target model, and its pin — or a guardrail's, which landed on the
+	// same state holder earlier in the chain — filters the routes below.
+	target := modelName
+	decision := RoutingDecision{}
+	if r.ruleEngine != nil {
+		decision = r.ruleEngine.Decide(ctx, modelName, orgID)
+		if decision.Action == model.RuleActionRewriteModel && decision.Target != "" {
+			target = decision.Target
+		}
+	}
+	routes, err := r.resolveTarget(ctx, target, orgID)
+	if err != nil {
+		return nil, err
+	}
+	return r.applyZonePin(ctx, target, decision, routes)
+}
+
+// resolveTarget is the lookup half of Resolve — the alias resolver first,
+// then the plain mapping caches — applied to the rule engine's target. Both
+// halves funnel here, so a zone pin filters alias members the same way it
+// filters a directly mapped model.
+func (r *Resolver) resolveTarget(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
 	// Alias resolution is delegated to the injected AliasResolver (nil in
 	// Community). Aliases are resolved per-request (never cached) so member/health
 	// changes take effect immediately — see design §4.3.
@@ -347,6 +389,57 @@ func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) (
 		}
 	}
 	return r.resolveModel(ctx, modelName, orgID)
+}
+
+// applyZonePin applies the request's zone pin (000141, design §3.4) to one
+// resolve outcome: with a pin only the channels labelled with that zone
+// remain, and every surviving route is a COPY stamped with the rule and the
+// zone. Copies are mandatory — the single-flight probe shares one
+// []*RouteResult between concurrent waiters, and a guardrail/rule trace is
+// per request, so a shared route is never written to. A pinned model with no
+// channel in the zone is refused (ErrZoneUnavailable): a pinned request
+// fails rather than leaks outside the zone.
+func (r *Resolver) applyZonePin(ctx context.Context, modelName string, decision RoutingDecision, routes []*RouteResult) ([]*RouteResult, error) {
+	zone, zoneRuleID, zoneRule := ZonePinFrom(ctx)
+	// The ledger's rule trace (RoutingDecision.Trace); the resolver reads the
+	// pin off the request, where a memoized decision may predate a later pin.
+	trace := traceRule(decision, zone, zoneRuleID, zoneRule)
+	if zone == "" {
+		// Free to go anywhere; only a decision's trace is added, per request.
+		if trace.RuleID == 0 || len(routes) == 0 {
+			return routes, nil
+		}
+		stamped := make([]*RouteResult, len(routes))
+		for i, rt := range routes {
+			cp := *rt
+			cp.RoutingRuleID, cp.RoutingRuleName = trace.RuleID, trace.Rule
+			stamped[i] = &cp
+		}
+		return stamped, nil
+	}
+	kept := routes[:0:0]
+	for _, rt := range routes {
+		if rt != nil && rt.ProviderRow != nil && rt.ProviderRow.ComputeZone == zone {
+			kept = append(kept, rt)
+		}
+	}
+	if len(kept) == 0 {
+		// The rule that pinned: the guardrail names itself (ruleID 0,
+		// "guardrail:<name>"), a routing rule is the decision's.
+		rule := zoneRule
+		if rule == "" {
+			rule = decision.RuleName
+		}
+		return nil, fmt.Errorf("%w: model %s has no channel labelled %q (rule %s)", ErrZoneUnavailable, modelName, zone, rule)
+	}
+	out := make([]*RouteResult, len(kept))
+	for i, rt := range kept {
+		cp := *rt
+		cp.RoutingZone = zone
+		cp.RoutingRuleID, cp.RoutingRuleName = trace.RuleID, trace.Rule
+		out[i] = &cp
+	}
+	return out, nil
 }
 
 // resolveModel is Resolve without the alias step: a real model name resolved

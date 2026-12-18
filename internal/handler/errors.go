@@ -22,11 +22,14 @@ import (
 // resolveErrorStatus maps a Resolver error to an HTTP status. Alias-on-Community
 // is 403; "model exists but every route was filtered out" (ErrNoActiveProvider —
 // all circuits open / tier-gated) is a temporary server condition and maps to
-// 503 so clients retry instead of treating the model as unknown; everything
-// else (unknown model, DB query failure) stays 404 (the historical behavior).
+// 503 so clients retry instead of treating the model as unknown; a request the
+// routing rules pinned to a compute zone with no servable channel there is a
+// policy refusal (403 — the gateway kept the request inside its zone rather
+// than sending it out, design §3.3); everything else (unknown model, DB query
+// failure) stays 404 (the historical behavior).
 func resolveErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, router.ErrProRequired):
+	case errors.Is(err, router.ErrProRequired), errors.Is(err, router.ErrZoneUnavailable):
 		return http.StatusForbidden
 	case errors.Is(err, router.ErrNoActiveProvider), errors.Is(err, router.ErrResolveDegraded):
 		return http.StatusServiceUnavailable
@@ -38,13 +41,18 @@ func resolveErrorStatus(err error) int {
 // resolveErrorMessage returns a client-safe body message for a Resolve
 // failure. The 503 no-active-provider case states the real condition without
 // upstream cause detail (which may embed provider internals); the detailed
-// cause stays in server logs and usage_logs via logRequestStageError.
+// cause stays in server logs and usage_logs via logRequestStageError. The
+// zone-refusal message names neither the providers filtered out nor the rule
+// that pinned the zone — routing internals stay server-side.
 func resolveErrorMessage(err error) string {
 	if errors.Is(err, router.ErrNoActiveProvider) {
 		return "model temporarily unavailable: all provider routes are circuit-open or disabled; retry later"
 	}
 	if errors.Is(err, router.ErrResolveDegraded) {
 		return "model routing temporarily unavailable (directory degraded); retry later"
+	}
+	if errors.Is(err, router.ErrZoneUnavailable) {
+		return "this request is restricted to a compute zone and no channel there can serve it right now; it was not sent outside the zone"
 	}
 	return safeProviderError(err)
 }

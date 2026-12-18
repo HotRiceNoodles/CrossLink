@@ -56,7 +56,10 @@ type AppDeps struct {
 	BudgetAlertSvc service.BudgetAlertServiceInterface
 	// PricingEngine applies the mappings' pricing rules on the route; exposed
 	// so the overlay's rule admin API can drop its cache after a write.
-	PricingEngine  *service.PricingEngine
+	PricingEngine *service.PricingEngine
+	// RuleEngine evaluates the routing rules (000141); the overlay's admin
+	// handler needs it for the online simulate and the post-write invalidation.
+	RuleEngine     *router.RuleEngine
 	GuardrailSvc   *guardrail.GuardrailService
 	Config         *config.Config
 	Settings       *settings.Provider // runtime DB-backed operational config (P2)
@@ -96,6 +99,7 @@ type Extensions struct {
 	ExtraEngineRoutes        func(*gin.Engine, *Extensions)          // main router (for docs, etc.)
 	MCPEncSetter             func(encStore *secret.EncryptedDBStore) // called by app.go after encStore is ready
 	MCPSettingsSetter        func(p mcp.MCPSettingsProvider)         // called by app.go after the settings provider is ready
+	ExtraSecretStores        func(resolver *secret.SecretResolver)   // registers the external key managers after the built-in stores; nil in Community
 	IPPolicy                 service.IPPolicy
 	KeyWindowPolicy          service.KeyWindowPolicy  // pro seam: API-key time-window admission (design: api-key-time-window-control); Noop in Community
 	AssemblerHook            middleware.AssemblerHook // enterprise seam: per-Key template permission check; nil in Community

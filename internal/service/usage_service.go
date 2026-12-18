@@ -215,6 +215,21 @@ type UsageEntry struct {
 	// the submitter computed none (see model.UsageLog).
 	PromptHash string
 	LoopDepth  int
+	// Routing trace (migration 000141, design §2.3): the rule that shaped the
+	// request and the compute zone it was pinned to. Stamped by
+	// middleware.AttributeUsage from the gin context the resolver's pipeline
+	// filled; zero values mean the request was free to go anywhere. Serialized
+	// through the disk spool like the rest of the entry, so pre-field spool
+	// lines decode as zero.
+	RoutingRuleID   int64
+	RoutingRuleName string
+	RoutingZone     string
+	// Classifier trace (migration 000144): the routing classifier that read
+	// the request, and what it said (router.LabelTrace, marshalled). Stamped
+	// by middleware.AttributeUsage from the gin context the engine's sink
+	// filled; zero values mean the request was not classified.
+	ClassifierID     int64
+	ClassifierDetail datatypes.JSON
 }
 
 func (e *UsageEntry) cost() float64 {
@@ -364,7 +379,22 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	log.UpstreamRequestID = entry.UpstreamRequestID
 	log.PromptHash = entry.PromptHash
 	log.LoopDepth = entry.LoopDepth
+	log.RoutingRuleID = entry.RoutingRuleID
+	log.RoutingRuleName = entry.RoutingRuleName
+	log.RoutingZone = entry.RoutingZone
+	log.ClassifierID = entry.ClassifierID
+	if entry.ClassifierID != 0 && carriesJSON(entry.ClassifierDetail) {
+		log.ClassifierDetail = entry.ClassifierDetail
+	}
 	return log
+}
+
+// carriesJSON reports whether a nullable JSON column's value is a document.
+// An absent value comes back two ways — empty on the direct path, the
+// literal null after the entry's round trip through the disk spool — and
+// both must read as "nothing recorded", never be written as a JSON null.
+func carriesJSON(raw datatypes.JSON) bool {
+	return len(raw) > 0 && string(raw) != "null"
 }
 
 func (s *UsageService) Log(ctx context.Context, entry *UsageEntry) {

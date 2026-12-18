@@ -55,6 +55,9 @@ func BuildBundle(db *gorm.DB, encStore *secret.EncryptedDBStore) (*ExportBundle,
 			AdapterType: p.AdapterType,
 			BaseURL:     p.BaseURL,
 			Status:      p.Status,
+
+			ComputeZone:        p.ComputeZone,
+			DataClassification: p.DataClassification,
 		}
 		apiKey, err := resolveForExport(encStore, p.APIKey)
 		if err != nil {

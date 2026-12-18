@@ -66,7 +66,24 @@ func (r *OrgRepo) Count(ctx context.Context) (int64, error) {
 
 // Member operations
 
+// AddMember puts a user in an organization. Removing a member is a soft delete, so
+// the row stays and keeps holding the (org, user) slot under the unique index
+// (000047): that row is restored, with the role this request gives, instead of
+// running into the index. The same thing TeamRepo.AddMember does for teams.
 func (r *OrgRepo) AddMember(ctx context.Context, m *model.OrgMember) error {
+	restored := r.db.WithContext(ctx).Unscoped().
+		Model(&model.OrgMember{}).
+		Where("org_id = ? AND user_id = ? AND deleted_at IS NOT NULL", m.OrgID, m.UserID).
+		Updates(map[string]interface{}{
+			"deleted_at": nil,
+			"role":       m.Role,
+		})
+	if restored.Error != nil {
+		return restored.Error
+	}
+	if restored.RowsAffected > 0 {
+		return nil
+	}
 	return r.db.WithContext(ctx).Create(m).Error
 }
 

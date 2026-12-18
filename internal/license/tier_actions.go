@@ -20,6 +20,7 @@ var communityActions = map[string]bool{
 	"key:regenerate":  true,
 	"key:import":      true,
 	"usage:list":      true,
+	"usage:detail":    true,
 	"usage:stats":     true,
 	"routing:stats":   true,
 	"system:password": true,
@@ -76,15 +77,26 @@ var proExtraActions = map[string]bool{
 	// and admin handler all live in the commercial overlay, which is only built
 	// into Pro/Enterprise. Runtime usage is additionally gated via the alias
 	// resolver's RequirePro check.
-	"capability:list":        true,
-	"capability:create":      true,
-	"capability:update":      true,
-	"capability:delete":      true,
-	"guardrail_alert:list":   true,
-	"guardrail_alert:create": true,
-	"guardrail_alert:update": true,
-	"guardrail_alert:delete": true,
-	"guardrail_alert:logs":   true,
+	"capability:list":   true,
+	"capability:create": true,
+	"capability:update": true,
+	"capability:delete": true,
+	// 规则路由（第 3 波次）：算力域与规则的管理接口在商业 overlay，按 Pro 档放行；
+	// 求值引擎在社区链，社区版没有规则可建，引擎空转。
+	"routing_rule:list":   true,
+	"routing_rule:manage": true,
+	// 算力资源池纳管（第 4 波次）：发现源的管理接口在商业 overlay，Pro 档放行。
+	"compute_pool:list":   true,
+	"compute_pool:manage": true,
+	// 路由决策模型（第 4 波次）：分类服务、样本与评测的管理接口在商业 overlay，
+	// Pro 档放行；label 条件与引擎钩子在社区链，社区版没有分类器可建。
+	"routing_classifier:list":   true,
+	"routing_classifier:manage": true,
+	"guardrail_alert:list":      true,
+	"guardrail_alert:create":    true,
+	"guardrail_alert:update":    true,
+	"guardrail_alert:delete":    true,
+	"guardrail_alert:logs":      true,
 	// 护栏 CRUD 与容灾错误分类 —— Pro 及以上（产品决策 2026-11-09：社区版整体
 	// 隐藏「安全与治理」模块；护栏 CRUD 与 error_rule:* 原为 community-core，
 	// 自该决策起上移至 Pro）。

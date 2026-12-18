@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/crosslink/internal/model"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -148,4 +149,62 @@ func (r *ProviderModelCRUDRepo) GetProvider(ctx context.Context, providerID, org
 		return nil, err
 	}
 	return &p, nil
+}
+
+// HealthProbePair is one chat target of the health prober (000141 design §5):
+// an enabled text mapping on an enabled provider, with the provider row bits
+// the probe needs. APIKey may be an enc:// reference — the prober resolves it
+// like the circuit prober does. ExtraConfig rides along so the prober can
+// re-check the plan-pool opt-in with the production parser; neither field is
+// serialized anywhere.
+type HealthProbePair struct {
+	ProviderName string         `json:"-"`
+	Model        string         `json:"-"`
+	APIKey       string         `json:"-"`
+	ExtraConfig  datatypes.JSON `json:"-"`
+}
+
+// ListHealthProbePairs returns up to limit probe pairs starting at offset
+// (deterministic id order, so a larger set is covered by rotating the offset),
+// ONE per channel model — not per mapping: several public models (chat,
+// chat-fast, summary ...) may point at the same provider model, and to the
+// upstream they are the same request, so probing each would multiply the
+// spend by the fan-in. The oldest mapping of a (provider, provider_model)
+// stands in for its group. Wildcard patterns ("*" or a prefix pattern) and
+// non-text modalities never probe; plan-pool providers are excluded by the
+// raw extra_config shape every write path produces (the prober re-checks the
+// survivors with provider.PlanEnabled, so a hand-edited row can only cost one
+// skipped pass, never a pool probe).
+func (r *ProviderModelCRUDRepo) ListHealthProbePairs(ctx context.Context, limit, offset int) ([]HealthProbePair, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	eligible := r.db.WithContext(ctx).
+		Model(&model.ProviderModel{}).
+		Select("MIN(provider_models.id) AS id").
+		Where("provider_models.status = 1").
+		Where("provider_models.modality IN ('', 'text')").
+		Where("provider_models.model_name NOT LIKE '%*%'").
+		Group("provider_models.provider_id, provider_models.provider_model")
+	var rows []HealthProbePair
+	q := r.db.WithContext(ctx).
+		Table("(?) AS picked", eligible).
+		Select("providers.name AS provider_name, provider_models.provider_model AS model, providers.api_key AS api_key, providers.extra_config AS extra_config").
+		Joins("JOIN provider_models ON provider_models.id = picked.id").
+		Joins("JOIN providers ON providers.id = provider_models.provider_id").
+		Where("providers.status = 1").
+		Order("provider_models.id").
+		Offset(offset).
+		Limit(limit)
+	// providers.extra_config is JSONB on PostgreSQL: COALESCE with '' is a
+	// cast error there, and jsonb prints a key with a space after its colon —
+	// which the LIKE pattern written for the text SQLite stores never matches.
+	// Each dialect gets the predicate it can evaluate.
+	if r.db.Name() == "postgres" {
+		q = q.Where("COALESCE(providers.extra_config ->> 'plan_mode', '') <> 'true'")
+	} else {
+		q = q.Where("COALESCE(providers.extra_config, '') NOT LIKE '%\"plan_mode\":true%'")
+	}
+	err := q.Scan(&rows).Error
+	return rows, err
 }

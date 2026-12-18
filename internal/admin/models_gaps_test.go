@@ -21,8 +21,8 @@ import (
 )
 
 // G1-G4 acceptance: context window becomes a settable field, routing fields
-// are bounds-checked, duplicate live mappings are refused, and provider
-// delete frees the name for immediate reuse.
+// are bounds-checked, duplicate mappings are refused (switched off counts
+// too), and provider delete frees the name for immediate reuse.
 
 func newModelGapEnv(t *testing.T) (*ModelHandler, *repository.ProviderModelCRUDRepo, int64, int64) {
 	t.Helper()
@@ -137,7 +137,7 @@ func TestModelCreate_RoutingFieldsAbsentDefaults(t *testing.T) {
 	assert.Equal(t, 0, got.Weight, "absent weight must stay 0 (fallback-only pool)")
 }
 
-func TestModelCreate_DuplicateLiveMappingRejected(t *testing.T) {
+func TestModelCreate_DuplicateMappingRejected(t *testing.T) {
 	t.Parallel()
 	h, repo, providerID, _ := newModelGapEnv(t)
 
@@ -149,6 +149,25 @@ func TestModelCreate_DuplicateLiveMappingRejected(t *testing.T) {
 	h.Create(c)
 	assert.Equal(t, http.StatusConflict, w.Code)
 	assert.Contains(t, w.Body.String(), ErrModelMappingExists)
+	assert.Contains(t, w.Body.String(), "already has a mapping for model")
+	assert.NotContains(t, w.Body.String(), "live mapping", "the row may be on; the pair is what counts")
+
+	// The seeded row switched off still holds the pair: refused again, and now
+	// the message says the way out — it used to call the row "live".
+	seeded, err := repo.FindByProviderAndName(context.Background(), providerID, "g-model")
+	require.NoError(t, err)
+	require.NotNil(t, seeded)
+	seeded.Status = 0
+	require.NoError(t, repo.Update(context.Background(), seeded, 0))
+
+	c, w = newTestContext(t, http.MethodPost, "/admin/api/models", gin.H{
+		"provider_id": providerID, "model_name": "g-model", "provider_model": "up-other",
+		"weight": 1, "priority": 1, "routing_strategy": "weighted_random",
+	})
+	h.Create(c)
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), ErrModelMappingExists)
+	assert.Contains(t, w.Body.String(), "switched off: switch it back on")
 
 	// A DIFFERENT provider may map the same model_name — the constraint is
 	// per (provider, model_name), not global.

@@ -236,12 +236,17 @@ func (p *Pipeline) buildEvents(req *DetectRequest, res *DetectResult) []model.Gu
 
 // bypassAction 把 CheckResponse 映射为旁路动作：block→would_block 影子
 // 判定（事件全量产生，但不影响已放行流量）；mask/log/review 原样。
+// reroute_internal 在旁路里没有可执行语义（不能改道已放行流量），影子降级
+// 为 log——规则命中仍经 Matched 落事件（bypassRuleAction 同步降级）。
 func bypassAction(res *guardrail.CheckResponse) string {
 	if res == nil {
 		return "pass"
 	}
 	if res.Blocked && (res.Action == "" || res.Action == "block") {
 		return "would_block"
+	}
+	if res.RerouteInternal != nil && res.Action == "" {
+		return "log"
 	}
 	if res.Action != "" {
 		return res.Action
@@ -250,6 +255,9 @@ func bypassAction(res *guardrail.CheckResponse) string {
 }
 
 func bypassRuleAction(action string) string {
+	if action == "reroute_internal" {
+		return "log"
+	}
 	if action == "" || action == "block" {
 		return "would_block"
 	}

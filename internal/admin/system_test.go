@@ -37,6 +37,10 @@ func TestLoadResilienceConfig_NewKeysDefaultAndOverridden(t *testing.T) {
 	assert.Equal(t, 300, rc.CircuitBreakerMaxDuration) // escalation cap
 	assert.Equal(t, 1, rc.CircuitProbeEnabled)         // prober on by default
 	assert.Equal(t, 10, rc.CircuitProbeInterval)
+	// 主动探测（000141 设计 §5）默认关、间隔 300 秒：探测是真实上游调用，
+	// 花钱占配额，由部署方自己开。
+	assert.Equal(t, 0, rc.HealthProbeEnabled)
+	assert.Equal(t, 300, rc.HealthProbeInterval)
 
 	// Overriding persistent_cooldown is picked up.
 	require.NoError(t, db.Create(&model.SystemSetting{Key: "persistent_cooldown", Value: "600"}).Error)
@@ -46,9 +50,29 @@ func TestLoadResilienceConfig_NewKeysDefaultAndOverridden(t *testing.T) {
 	// New keys are overridable too.
 	require.NoError(t, db.Create(&model.SystemSetting{Key: "circuit_probe_enabled", Value: "0"}).Error)
 	require.NoError(t, db.Create(&model.SystemSetting{Key: "circuit_breaker_max_duration", Value: "120"}).Error)
+	require.NoError(t, db.Create(&model.SystemSetting{Key: "health_probe_enabled", Value: "1"}).Error)
+	require.NoError(t, db.Create(&model.SystemSetting{Key: "health_probe_interval", Value: "900"}).Error)
 	rc = LoadResilienceConfig(db)
 	assert.Equal(t, 0, rc.CircuitProbeEnabled)
 	assert.Equal(t, 120, rc.CircuitBreakerMaxDuration)
+	assert.Equal(t, 1, rc.HealthProbeEnabled)
+	assert.Equal(t, 900, rc.HealthProbeInterval)
+}
+
+// The health-probe interval is clamped to its documented 60–86400 range on
+// load, so the console GET and the prober never see an out-of-range value
+// (a hand-edited or stale row must not turn the probe into a tight loop).
+func TestLoadResilienceConfig_HealthProbeIntervalClamped(t *testing.T) {
+	t.Parallel()
+	db := setupSystemTestDB(t)
+	require.NoError(t, db.Create(&model.SystemSetting{Key: "health_probe_enabled", Value: "1"}).Error)
+	require.NoError(t, db.Create(&model.SystemSetting{Key: "health_probe_interval", Value: "5"}).Error)
+	rc := LoadResilienceConfig(db)
+	assert.Equal(t, 60, rc.HealthProbeInterval)
+
+	require.NoError(t, db.Model(&model.SystemSetting{}).Where("key = ?", "health_probe_interval").Update("value", "999999").Error)
+	rc = LoadResilienceConfig(db)
+	assert.Equal(t, 86400, rc.HealthProbeInterval)
 }
 
 func TestRunResilienceRefreshLoop_RunsAndStops(t *testing.T) {

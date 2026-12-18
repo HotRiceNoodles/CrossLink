@@ -148,6 +148,22 @@ type UsageLog struct {
 	// structure). See service.LoopFingerprint; the loop scanner reads both.
 	PromptHash string `gorm:"size:64;not null;default:''" json:"prompt_hash,omitempty"`
 	LoopDepth  int    `gorm:"not null;default:0" json:"loop_depth"`
+	// Routing trace (migration 000141): the routing rule this request hit
+	// and the compute zone it was pinned to. A guardrail reroute leaves the
+	// id 0 and names the guardrail rule "guardrail:<name>". Empty zone = the
+	// request was free to go anywhere.
+	RoutingRuleID   int64  `gorm:"not null;default:0" json:"routing_rule_id"`
+	RoutingRuleName string `gorm:"size:64;not null;default:''" json:"routing_rule_name,omitempty"`
+	RoutingZone     string `gorm:"size:32;not null;default:''" json:"routing_zone,omitempty"`
+	// Classifier trace (migration 000144): the routing classifier that read
+	// this request — its labels and confidence, or why it did not answer —
+	// as a router.LabelTrace. ClassifierID is the same classifier's id, a
+	// plain column so the stats page can select its rows without opening the
+	// JSON; 0 = the request was not classified. NULL detail = not classified
+	// or a row written before the column existed; no gorm default, for the
+	// reason PricingDetail has none.
+	ClassifierID     int64          `gorm:"not null;default:0" json:"classifier_id"`
+	ClassifierDetail datatypes.JSON `json:"classifier_detail,omitempty"`
 	// Attribution, recorded when the row is built and never rewritten after
 	// (a key transfer or a team changing cost center moves later rows only):
 	// the person behind the key — its holder, or the signed-in caller when

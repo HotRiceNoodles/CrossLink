@@ -56,7 +56,7 @@ func TestCodexAcceptanceCacheHitIsRechecked(t *testing.T) {
 	svc.RefreshSettings(t.Context())
 	fake := codexAcceptanceCache{body: []byte(`{"choices":[{"message":{"content":"SECRET"}}]}`)}
 	r := gin.New()
-	r.Use(Cache(fake, testCP(), svc, nil))
+	r.Use(Cache(fake, testCP(), svc, nil, nil))
 	calls := 0
 	r.POST("/v1/chat/completions", func(c *gin.Context) { calls++; c.String(200, "safe regenerated response") })
 	w := httptest.NewRecorder()

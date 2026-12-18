@@ -19,7 +19,7 @@ import (
 var (
 	validDirections = map[string]bool{"request": true, "response": true, "both": true}
 	validSeverities = map[string]bool{"low": true, "medium": true, "high": true, "critical": true}
-	validActions    = map[string]bool{"block": true, "log": true, "mask": true}
+	validActions    = map[string]bool{"block": true, "log": true, "mask": true, "reroute_internal": true}
 )
 
 type GuardrailHandler struct {
@@ -130,7 +130,7 @@ func (h *GuardrailHandler) Create(c *gin.Context) {
 			if h.auditSvc != nil {
 				h.auditSvc.LogFailure(c, "guardrail:create", "guardrail", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_action"}))
 			}
-			errorResp(c, http.StatusBadRequest, ErrInvalidAction, "invalid action, must be one of: block, log, mask")
+			errorResp(c, http.StatusBadRequest, ErrInvalidAction, "invalid action, must be one of: block, log, mask, reroute_internal")
 			return
 		}
 		action = input.Action
@@ -140,6 +140,15 @@ func (h *GuardrailHandler) Create(c *gin.Context) {
 			h.auditSvc.LogFailure(c, "guardrail:create", "guardrail", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_action"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidAction, err.Error())
+		return
+	}
+	// reroute 只在请求方向有意义：响应已回来改不了路由（both 的响应侧在
+	// Check 里按 log 降级，这里仍拒绝显式 response 方向）。
+	if action == "reroute_internal" && input.Direction == "response" {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "guardrail:create", "guardrail", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_action"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidAction, "reroute_internal applies to the request direction only")
 		return
 	}
 
@@ -292,7 +301,7 @@ func (h *GuardrailHandler) Update(c *gin.Context) {
 			if h.auditSvc != nil {
 				h.auditSvc.LogFailure(c, "guardrail:update", "guardrail", fmt.Sprintf("%d", id), rule.Name, service.AuditDetail(map[string]any{"reason": "invalid_action"}))
 			}
-			errorResp(c, http.StatusBadRequest, ErrInvalidAction, "invalid action, must be one of: block, log, mask")
+			errorResp(c, http.StatusBadRequest, ErrInvalidAction, "invalid action, must be one of: block, log, mask, reroute_internal")
 			return
 		}
 		rule.Action = *input.Action
@@ -308,6 +317,15 @@ func (h *GuardrailHandler) Update(c *gin.Context) {
 			h.auditSvc.LogFailure(c, "guardrail:update", "guardrail", fmt.Sprintf("%d", id), rule.Name, service.AuditDetail(map[string]any{"reason": "invalid_action"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidAction, err.Error())
+		return
+	}
+	// 合并后的规则状态校验：把 direction 改成 response、或给 response 规则
+	// 换上 reroute_internal，都必须拒绝（create 同款语义）。
+	if !onlyDisable && rule.Action == "reroute_internal" && rule.Direction == "response" {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "guardrail:update", "guardrail", fmt.Sprintf("%d", id), rule.Name, service.AuditDetail(map[string]any{"reason": "invalid_action"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidAction, "reroute_internal applies to the request direction only")
 		return
 	}
 
@@ -432,11 +450,28 @@ func (h *GuardrailHandler) Test(c *gin.Context) {
 		defer vault.Clear()
 		vault.MaskResult(input.Text, result)
 	}
+	// reroute_internal is decided in the service, not by the engine: the
+	// engine only answers "matched" (and, for keyword rules, masks as a
+	// side effect). The test reports what the rule does with a hit, as the
+	// online path would — otherwise a reroute rule reads as a block with a
+	// masked text the gateway never produces.
+	var out any = result
+	if rule.Action == "reroute_internal" && result.Blocked {
+		out = guardrail.CheckResponse{
+			Action:   "reroute_internal",
+			RuleName: rule.Name,
+			Reason:   result.Reason,
+			Matched:  []guardrail.MatchedRule{{RuleID: rule.ID, Version: rule.Version, Action: "reroute_internal"}},
+			RerouteInternal: &guardrail.RerouteDecision{
+				RuleID: rule.ID, RuleName: rule.Name, Zone: model.ComputeZoneInternalOwned,
+			},
+		}
+	}
 
 	if h.auditSvc != nil {
 		h.auditSvc.LogFromContext(c, "guardrail:test", "guardrail", fmt.Sprintf("%d", rule.ID), rule.Name, service.AuditDetail(map[string]any{"blocked": result.Blocked}))
 	}
-	c.JSON(http.StatusOK, gin.H{"data": result})
+	c.JSON(http.StatusOK, gin.H{"data": out})
 }
 
 func (h *GuardrailHandler) Stats(c *gin.Context) {

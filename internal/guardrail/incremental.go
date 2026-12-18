@@ -172,6 +172,13 @@ func (r *ResponseStream) action(rule GuardrailRule) string {
 	if r.logOnly && rule.Action != "mask" {
 		return "log"
 	}
+	if rule.Action == "reroute_internal" {
+		// This stream only ever evaluates the response direction, where a
+		// reroute is meaningless (the response is already coming back): a
+		// both-direction reroute rule records log events instead of holding
+		// release or blocking.
+		return "log"
+	}
 	if rule.Action == "" {
 		return "block"
 	}

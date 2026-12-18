@@ -183,6 +183,21 @@ type CheckResponse struct {
 	// produced the blocking return) as (rule_id, version, action). Rules
 	// evaluated after the blocking return did not participate and are absent.
 	Matched []MatchedRule `json:"matched,omitempty"`
+	// RerouteInternal is set when a request-direction rule with the action
+	// reroute_internal matched: the gateway pins the request to internal
+	// compute instead of rejecting it. It never appears on a blocked
+	// response — a block from any rule always wins (docs/design/
+	// routing-rules-and-channel-strategies.md §3.5).
+	RerouteInternal *RerouteDecision `json:"reroute_internal,omitempty"`
+}
+
+// RerouteDecision is one reroute_internal verdict: which rule asked for it
+// and the compute zone the request must stay in. Zone is always the
+// internal-owned label in this version.
+type RerouteDecision struct {
+	RuleID   int64  `json:"rule_id"`
+	RuleName string `json:"rule_name"`
+	Zone     string `json:"zone"`
 }
 
 type GuardrailEvent struct {

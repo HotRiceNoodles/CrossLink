@@ -11,6 +11,7 @@ import (
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -41,20 +42,20 @@ func TestBuildCacheKey_IncludesCarriedBetaTokens(t *testing.T) {
 	body := []byte(`{"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
 	const path = "/v1/messages"
 
-	plain := buildCacheKey(path, body, contextCarrying(""), testCP())
-	assert.Equal(t, plain, buildCacheKey(path, body, mockContext(), testCP()),
+	plain := buildCacheKey(path, body, contextCarrying(""), testCP(), router.RoutingDecision{})
+	assert.Equal(t, plain, buildCacheKey(path, body, mockContext(), testCP(), router.RoutingDecision{}),
 		"a request without beta tokens keeps its historical key, so existing entries stay valid")
 
-	contextManagement := buildCacheKey(path, body, contextCarrying("context-management-2025-06-27"), testCP())
+	contextManagement := buildCacheKey(path, body, contextCarrying("context-management-2026-06-27"), testCP(), router.RoutingDecision{})
 	assert.NotEqual(t, plain, contextManagement)
 	assert.NotEqual(t, contextManagement,
-		buildCacheKey(path, body, contextCarrying("context-management-2025-06-27,compact-2026-01-12"), testCP()),
+		buildCacheKey(path, body, contextCarrying("context-management-2026-06-27,compact-2026-01-12"), testCP(), router.RoutingDecision{}),
 		"a different token set is a different request")
 
 	// Admission normalizes the header (trim, dedupe), so equivalent spellings
 	// that reach the key through the envelope share one entry.
 	assert.Equal(t, contextManagement,
-		buildCacheKey(path, body, contextCarrying("context-management-2025-06-27"), testCP()))
+		buildCacheKey(path, body, contextCarrying("context-management-2026-06-27"), testCP(), router.RoutingDecision{}))
 }
 
 // End to end through the real admission and cache middlewares.
@@ -78,7 +79,7 @@ func TestCache_BetaTokensSeparateEntries(t *testing.T) {
 	r.Use(func(c *gin.Context) { c.Set("api_key_id", int64(7)); c.Next() })
 	r.Use(ReadBodyWithBudget(10<<20, NewInflightBodyBudget(0), 0))
 	r.Use(Admission())
-	r.Use(Cache(cacheSvc, cp, nil, nil))
+	r.Use(Cache(cacheSvc, cp, nil, nil, nil))
 	var served int
 	r.POST("/v1/messages", func(c *gin.Context) {
 		served++

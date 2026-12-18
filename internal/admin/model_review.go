@@ -11,8 +11,9 @@ func (h *GuardrailHandler) validateReviewRule(c *gin.Context, r *guardrail.Guard
 		return true
 	}
 	var cfg guardrail.ReviewConfig
-	if r.Direction != "request" || (r.Action != "block" && r.Action != "log") || json.Unmarshal(r.Config, &cfg) != nil {
-		errorResp(c, 400, ErrInvalidConfig, "模型审核仅支持请求正文的记录或阻断")
+	// reroute_internal 与 block 同款请求向动作：审核 unsafe 时不拦截，改钉自有算力。
+	if r.Direction != "request" || (r.Action != "block" && r.Action != "log" && r.Action != "reroute_internal") || json.Unmarshal(r.Config, &cfg) != nil {
+		errorResp(c, 400, ErrInvalidConfig, "模型审核仅支持请求正文的记录、阻断或改走自有算力")
 		return false
 	}
 	// 社区/Pro 单租户 admin 建的规则无组织作用域（OrgID=nil，guardrail.go 同款

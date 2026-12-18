@@ -17,6 +17,14 @@ type Provider struct {
 	ExtraConfig datatypes.JSON `json:"extra_config"`
 	Status      int16          `gorm:"not null;default:1" json:"status"`
 	OrgID       *int64         `gorm:"index" json:"org_id"`
+	// ComputeZone labels where the channel's compute sits (000141,
+	// docs/design/routing-rules-and-channel-strategies.md §2.1): a request
+	// pinned to a zone is served by the channels labelled with it only. ""
+	// = unlabelled.
+	ComputeZone string `gorm:"size:32;not null;default:''" json:"compute_zone"`
+	// DataClassification is the highest data classification this channel may
+	// process. Recorded and shown only; it takes no part in routing yet.
+	DataClassification string `gorm:"size:32;not null;default:''" json:"data_classification"`
 	// CredentialLifecycle: the key's expiry and rotation record (000140).
 	CredentialLifecycle `gorm:"embedded"`
 	CreatedAt           time.Time      `gorm:"not null" json:"created_at"`

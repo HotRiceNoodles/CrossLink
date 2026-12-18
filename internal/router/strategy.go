@@ -30,6 +30,12 @@ const (
 	StrategyLeastCost      StrategyName = "least_cost"
 	StrategyCanary         StrategyName = "canary"
 	StrategyLeastBusy      StrategyName = "least_busy"
+	// StrategyPriority is strict primary/backup: the healthy primary with the
+	// lowest Priority serves, the rest follow in priority order. Pro.
+	StrategyPriority StrategyName = "priority"
+	// StrategyBestPath scores every healthy primary on cost, latency, load
+	// and health and takes the best. Enterprise.
+	StrategyBestPath StrategyName = "best_path"
 )
 
 // GateChecker is implemented by license.Gate to check tier access.
@@ -45,7 +51,8 @@ func IsValidStrategy(name StrategyName, gate GateChecker) bool {
 	if gate == nil {
 		switch name {
 		case StrategyWeightedRandom, StrategyRoundRobin, StrategyLeastLatency,
-			StrategyLeastCost, StrategyCanary, StrategyLeastBusy:
+			StrategyLeastCost, StrategyCanary, StrategyLeastBusy,
+			StrategyPriority, StrategyBestPath:
 			return true
 		}
 		return false
@@ -53,9 +60,9 @@ func IsValidStrategy(name StrategyName, gate GateChecker) bool {
 	switch name {
 	case StrategyWeightedRandom, StrategyRoundRobin:
 		return true
-	case StrategyLeastLatency, StrategyLeastBusy:
+	case StrategyLeastLatency, StrategyLeastBusy, StrategyPriority:
 		return gate.RequirePro() == nil
-	case StrategyLeastCost, StrategyCanary:
+	case StrategyLeastCost, StrategyCanary, StrategyBestPath:
 		return gate.RequireEnterprise() == nil
 	}
 	return false

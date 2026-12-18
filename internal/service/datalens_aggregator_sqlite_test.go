@@ -50,7 +50,17 @@ func (testMCPToolCallLog) TableName() string { return "mcp_tool_call_logs" }
 // transactions never fight SQLite's write lock).
 func newAggSQLite(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+	return newAggSQLiteNamed(t, t.Name())
+}
+
+// newAggSQLiteNamed is newAggSQLite under a name of the caller's choosing: the
+// replicas of one service in a test each get a database of their own. Under one
+// name they would share it, and SQLite's shared cache answers two overlapping
+// writers with "database table is locked" — a cycle fails there that PostgreSQL
+// would have let finish.
+func newAggSQLiteNamed(t *testing.T, name string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", name)), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	require.NoError(t, err)

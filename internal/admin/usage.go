@@ -140,16 +140,16 @@ func excludeSyntheticTraffic(query *gorm.DB, column string) *gorm.DB {
 }
 
 // applyTeamScope restricts the query to the caller's rows: everyone's for the
-// platform admin, the organization's for an org admin, the team's for a team
-// member, none for a member outside every team. The organization is part of
-// it — a query scoped by this alone (the fallback and retry statistics) must
-// not hand an org admin the whole instance; applyOrgScope repeats the same
-// condition where it is chained after it.
+// platform admin, the organization's for an org admin or a summary viewer, the
+// team's for a team member, none for a member outside every team. The
+// organization is part of it — a query scoped by this alone (the fallback and
+// retry statistics) must not hand an org admin the whole instance;
+// applyOrgScope repeats the same condition where it is chained after it.
 func applyTeamScope(query *gorm.DB, c *gin.Context) *gorm.DB {
 	switch {
 	case IsAdmin(c):
 		return query
-	case IsOrgAdmin(c):
+	case IsOrgAdmin(c) || IsSummaryViewer(c):
 		if orgID := GetOrgID(c); orgID > 0 {
 			return query.Where("org_id = ?", orgID)
 		}
@@ -185,6 +185,10 @@ var usageListColumns = []string{
 	"plan_overflow", "affinity_hit",
 	"cache_hit", "agent_type", "security_events",
 	"upstream_request_id", "prompt_hash", "loop_depth",
+	"routing_rule_id", "routing_rule_name", "routing_zone",
+	// The classifier trace is a small blob of labels (000144), like
+	// context_snapshot: it stays, for the list's expand row.
+	"classifier_id", "classifier_detail",
 	"image_count", "image_size", "image_quality",
 	"system_tokens", "history_tokens", "question_tokens", "tool_tokens", "tool_output_tokens",
 	"context_window", "context_utilization_bp", "analysis_flags", "context_snapshot",

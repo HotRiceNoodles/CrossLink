@@ -2,9 +2,13 @@ package dialect
 
 import (
 	"context"
+	"io"
+	"log"
+	"os"
 	"time"
 
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // Dialect isolates database-specific behavior behind a unified interface.
@@ -96,6 +100,8 @@ type DBConfig struct {
 //   - PrepareStmt: the hot paths (usage-log insert, budget/rate-limit reads,
 //     aggregator SQL) run a bounded set of fixed-shape statements; caching
 //     their prepared statements removes a parse/plan round trip each.
+//   - Logger: GORM's default, except that a "record not found" answer is not
+//     an error line — see newGormLogger.
 //
 // PrepareStmt safety: migrations run through golang-migrate's own connection,
 // not this handle, so they never populate or invalidate the statement cache.
@@ -107,9 +113,27 @@ type DBConfig struct {
 // filter builder key the cache by arity, not per request.
 func gormRuntimeConfig() *gorm.Config {
 	return &gorm.Config{
+		Logger:                 newGormLogger(os.Stdout),
 		SkipDefaultTransaction: true,
 		PrepareStmt:            true,
 	}
+}
+
+// newGormLogger is GORM's default logger — failed statements and queries slower
+// than 200ms go to the writer, nothing below warn — with one difference: a
+// statement that answers "record not found" is not logged as an error. Lookups
+// that are allowed to come back empty are routine here (the outbound allowlist
+// that was never configured, a member without a team, the rotation watcher's
+// key row) and each miss wrote an error line; on a walked two-replica instance
+// all 359 database error lines were such misses. A slow miss is still reported
+// as a slow query.
+func newGormLogger(w io.Writer) gormlogger.Interface {
+	return gormlogger.New(log.New(w, "\r\n", log.LstdFlags), gormlogger.Config{
+		SlowThreshold:             200 * time.Millisecond,
+		LogLevel:                  gormlogger.Warn,
+		IgnoreRecordNotFoundError: true,
+		Colorful:                  true,
+	})
 }
 
 // applyPoolOverrides copies non-zero config pool settings over the dialect's

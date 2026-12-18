@@ -15,6 +15,7 @@ import (
 	"github.com/crosslink/internal/crypto"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -46,6 +47,12 @@ func (w *responseCapture) WriteString(s string) (int, error) {
 // HIT's priced cost — the row and the budget settle carry the same number.
 type CacheHitBiller func(c *gin.Context, cached *service.CacheEntry, cost service.CacheCost)
 
+// CacheRouteDecider is the routing rules' verdict on one request's model;
+// *router.RuleEngine implements it.
+type CacheRouteDecider interface {
+	Decide(ctx context.Context, modelName string, orgID int64) router.RoutingDecision
+}
+
 // Cache returns a middleware that caches non-streaming responses in Redis via CacheService.
 // It must be mounted INNERMOST (after BudgetCheck/TPM/ReportBudgetUsage, just
 // before the handlers): a cache HIT still passes admission control and is
@@ -59,7 +66,10 @@ type CacheHitBiller func(c *gin.Context, cached *service.CacheEntry, cost servic
 // block (or a mask that would rewrite the body) bypasses the cache and falls
 // through to the upstream pipeline, so a stale cached response can never leak
 // content that today's policy forbids.
-func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, guardrailSvc *guardrail.GuardrailService, billHit CacheHitBiller) gin.HandlerFunc {
+// rules may be nil (no routing rules). When present, the rules' verdict is
+// part of the cache key, so an answer produced under one routing decision is
+// never served for a request the rules route differently (000141).
+func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, guardrailSvc *guardrail.GuardrailService, billHit CacheHitBiller, rules CacheRouteDecider) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Tokens are scoped to this request; semantic cache entries cannot be
 		// reused without the private mapping and must never store restored PII.
@@ -159,7 +169,18 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 			ttl = modelTTL
 		}
 
-		key := buildCacheKey(c.Request.URL.Path, bodyBytes, c, cp)
+		// The routing rules' verdict rides the key (000141): a rule may match
+		// on what the body does not carry — a task-tag header, the caller — so
+		// two requests with one body can be routed to different models or
+		// zones. Decide pins its zone and memoizes on the request exactly as
+		// the resolver's own call after a MISS would; the handler then sees one
+		// decision. A request no rule matched keeps its historical key.
+		var decision router.RoutingDecision
+		if rules != nil {
+			decision = rules.Decide(ctx, probe.Model, c.GetInt64("org_id"))
+		}
+
+		key := buildCacheKey(c.Request.URL.Path, bodyBytes, c, cp, decision)
 
 		cached, ok := cacheSvc.Get(ctx, key)
 		bypassUnpriced := ok && cached != nil && !cached.Priced
@@ -185,6 +206,10 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 				return
 			}
 			c.Header("X-Cache", "HIT")
+			// The entry was produced under this very decision (it is part of
+			// the key): the HIT's ledger row and headers name the rule and the
+			// zone, as the served request's do.
+			noteRoutingTrace(c, decision.Trace())
 			c.Header("Content-Type", "application/json")
 			c.Status(http.StatusOK)
 			c.Writer.Write(cached.Body)
@@ -266,7 +291,7 @@ func carriedBetaTokens(c *gin.Context) string {
 }
 
 // buildCacheKey generates a deterministic cache key from the request path, body, caller identity,
-// and the carried anthropic-beta tokens.
+// the carried anthropic-beta tokens and the routing rules' verdict.
 // Excludes non-semantic fields: stream, stream_options, user.
 // Includes api_key_id or user_id to prevent cross-user cache poisoning.
 //
@@ -275,7 +300,14 @@ func carriedBetaTokens(c *gin.Context) string {
 // (context management, 1M context, token accounting), and a response
 // generated under one set must not be served for another. A request without
 // beta tokens keeps its historical key, so existing entries stay valid.
-func buildCacheKey(path string, body []byte, c *gin.Context, cp crypto.CryptoProvider) string {
+//
+// The routing verdict rides the key the same way: the rule, its action and
+// target, the zone in effect and the rule (or guardrail) that pinned it decide
+// which model and which channels answer — an answer produced under another
+// verdict is another request's answer. The verdict is hashed on its own, so
+// a rule name cannot blur the line between the prefix and the body. A request
+// no rule matched keeps its historical key.
+func buildCacheKey(path string, body []byte, c *gin.Context, cp crypto.CryptoProvider, decision router.RoutingDecision) string {
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(body, &raw) != nil {
 		return "cl:cache:" + cp.HashHex(body)
@@ -306,7 +338,30 @@ func buildCacheKey(path string, body []byte, c *gin.Context, cp crypto.CryptoPro
 	if beta := carriedBetaTokens(c); beta != "" {
 		input += "anthropic-beta: " + beta + "\n"
 	}
+	if decision != (router.RoutingDecision{}) {
+		verdict := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%s", decision.RuleID, decision.Action, decision.Target,
+			decision.ZoneRuleID, decision.ZoneRuleName, decision.Zone)
+		input += "route: " + cp.HashHex([]byte(verdict)) + "\n"
+	}
 	return "cl:cache:" + cp.HashHex(append([]byte(input), canonical...))
+}
+
+// noteRoutingTrace records a routing decision where the usage rows and the
+// response headers read it — the keys the handler writes after a resolve.
+// A request no rule matched and nothing pinned is left untouched.
+func noteRoutingTrace(c *gin.Context, trace router.RoutingTrace) {
+	if trace == (router.RoutingTrace{}) {
+		return
+	}
+	c.Set(RoutingRuleIDKey, trace.RuleID)
+	c.Set(RoutingRuleNameKey, trace.Rule)
+	c.Set(RoutingZoneKey, trace.Zone)
+	if trace.Zone != "" {
+		c.Header("X-CrossLink-Routing-Zone", trace.Zone)
+	}
+	if trace.Rule != "" {
+		c.Header("X-CrossLink-Routing-Rule", trace.Rule)
+	}
 }
 
 // cacheHitPassesGuardrail re-checks a cached response body against the current

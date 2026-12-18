@@ -116,8 +116,9 @@ type circuitState struct {
 }
 
 // HealthTracker tracks per-key circuit state. Keys: account scope → provider name;
-// model scope → "name|model". It is process-local (per-instance); multi-replica
-// deployments do not share circuit state (see design §4.2⑤).
+// model scope → "name|model". The map is process-local; with a CircuitPeer set
+// (health_sync.go, docs/design/stateless-scale-out.md §3) the replicas share
+// their transitions, so each map holds what the fleet knows.
 type HealthTracker struct {
 	mu                 sync.Mutex
 	states             map[string]*circuitState
@@ -127,6 +128,14 @@ type HealthTracker struct {
 	maxEscalation      time.Duration // cap for the escalating transient cooldown
 	retryAfterMin      time.Duration
 	retryAfterMax      time.Duration
+	// peer shares circuit state with the other replicas; nil = this
+	// instance is alone (the default, and the whole story before the
+	// replicas could scale out and back).
+	peer CircuitPeer
+	// leases are the keys this instance holds the fleet-wide probe lease
+	// for (see IsHealthyModel), so ClearProbe can give them back even after
+	// the circuit's state is gone.
+	leases map[string]bool
 }
 
 func NewHealthTracker() *HealthTracker {
@@ -142,6 +151,7 @@ func NewHealthTrackerWithConfig(failThreshold int, openDuration time.Duration) *
 	}
 	return &HealthTracker{
 		states:             make(map[string]*circuitState),
+		leases:             make(map[string]bool),
 		transientThreshold: failThreshold,
 		persistentCooldown: 30 * time.Minute,
 		transientCooldown:  openDuration,
@@ -168,10 +178,10 @@ func (h *HealthTracker) IsHealthy(name string) bool {
 // IsHealthyModel reports whether (name, model) is healthy, checking both the account
 // key and the model key. When an expired (half-open) circuit is found, exactly one
 // caller is allowed to probe (probeInFlight); concurrent callers are told unhealthy so
-// they fall back instead of stampeding the just-recovered upstream (C2).
+// they fall back instead of stampeding the just-recovered upstream (C2). With a peer
+// set, "one caller" means one in the whole fleet: the probe lease for the key is
+// taken in Redis, and a replica that cannot take it stands down too.
 func (h *HealthTracker) IsHealthyModel(name, model string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	keys := []string{name}
 	if model != "" {
 		keys = append(keys, name+"|"+model)
@@ -182,13 +192,101 @@ func (h *HealthTracker) IsHealthyModel(name, model string) bool {
 			return false
 		}
 	}
-	// Pass 2: become the probe for any expired key (set probeInFlight).
+	// Pass 2: the keys whose cooldown is over. Their lease is taken first,
+	// outside the lock: Redis is slow next to a mutex, and nothing above
+	// may hold the tracker while the network answers.
+	expired := h.expiredKeys(keys)
+	leased := make([]string, 0, len(expired))
+	for _, k := range expired {
+		if h.peer != nil {
+			if !h.peer.LeaseProbe(k) {
+				h.releaseLeases(leased)
+				return false
+			}
+			leased = append(leased, k)
+		}
+	}
+	// Pass 3: become the probe, unless another caller got there first or the
+	// circuit was re-armed under us — then this caller stands down and gives
+	// back every lease it took.
+	if !h.beginProbes(expired) {
+		h.releaseLeases(leased)
+		return false
+	}
+	h.mu.Lock()
+	h.leaseHeld(leased)
+	h.mu.Unlock()
+	return true
+}
+
+// expiredKeys lists, of keys, the ones whose cooldown is over — the
+// half-open circuits a caller may probe.
+func (h *HealthTracker) expiredKeys(keys []string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var expired []string
+	now := time.Now()
 	for _, k := range keys {
-		if s := h.states[k]; s != nil && !s.openUntil.IsZero() && time.Now().After(s.openUntil) {
+		if s := h.states[k]; s != nil && !s.openUntil.IsZero() && now.After(s.openUntil) {
+			expired = append(expired, k)
+		}
+	}
+	return expired
+}
+
+// beginProbes marks this caller as the prober of each key whose circuit is
+// still expired. It reports false when the caller must stand down: a circuit
+// was re-armed (open again) or another caller is probing it by now.
+func (h *HealthTracker) beginProbes(keys []string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	for _, k := range keys {
+		s := h.states[k]
+		if s == nil {
+			continue // closed meanwhile: nothing to probe
+		}
+		if now.Before(s.openUntil) || s.probeInFlight {
+			return false
+		}
+	}
+	for _, k := range keys {
+		if s := h.states[k]; s != nil {
 			s.probeInFlight = true
 		}
 	}
 	return true
+}
+
+// leaseHeld records that this instance holds the probe lease of each key.
+// The caller holds h.mu.
+func (h *HealthTracker) leaseHeld(keys []string) {
+	for _, k := range keys {
+		h.leases[k] = true
+	}
+}
+
+// releaseLeases gives back the fleet-wide probe lease of each key this
+// instance took, and forgets the circuit's local probe mark with it.
+func (h *HealthTracker) releaseLeases(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	h.mu.Lock()
+	mine := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if h.leases[k] {
+			delete(h.leases, k)
+			mine = append(mine, k)
+		}
+	}
+	h.mu.Unlock()
+	if h.peer == nil {
+		return
+	}
+	for _, k := range mine {
+		h.peer.ReleaseProbe(k)
+	}
 }
 
 // blockedOrProbed reports whether key k blocks this caller: still-open, or expired but
@@ -247,13 +345,17 @@ func (h *HealthTracker) RecordSuccessModel(name, model string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if model != "" {
-		delete(h.states, name+"|"+model)
+		if _, open := h.states[name+"|"+model]; open {
+			delete(h.states, name+"|"+model)
+			h.closed(name + "|" + model)
+		}
 	}
 	if s := h.states[name]; s != nil {
 		if s.kind != kindTransient && time.Now().Before(s.openUntil) {
 			return // persistent / quota-window circuit still active — leave it
 		}
 		delete(h.states, name)
+		h.closed(name)
 	}
 }
 
@@ -268,8 +370,10 @@ func (h *HealthTracker) ForceClear(name, model string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.states, name)
+	h.closed(name)
 	if model != "" {
 		delete(h.states, name+"|"+model)
+		h.closed(name + "|" + model)
 	}
 }
 
@@ -285,6 +389,7 @@ func (h *HealthTracker) ForceClearPrefix(prefix string) int {
 	for k := range h.states {
 		if strings.HasPrefix(k, prefix) {
 			delete(h.states, k)
+			h.closed(k)
 			n++
 		}
 	}
@@ -356,6 +461,7 @@ func (h *HealthTracker) recordTransientOnKey(k string, retryAfter time.Duration)
 			open = h.escalatedCooldown(s.openCount)
 		}
 		s.openUntil = now.Add(open)
+		h.opened(k, s)
 	}
 }
 
@@ -396,6 +502,7 @@ func (h *HealthTracker) RecordPersistentFailure(name, model, scope string, coold
 	s.openUntil = time.Now().Add(cooldown)
 	s.consecutiveFails = 0
 	s.probeInFlight = false
+	h.opened(k, s)
 }
 
 // recordScopedCooldown opens (or re-arms) exactly ONE circuit for cooldown,
@@ -424,6 +531,7 @@ func (h *HealthTracker) recordScopedCooldown(name, model, scope string, cooldown
 	s.openUntil = time.Now().Add(cooldown)
 	s.consecutiveFails = 0
 	s.probeInFlight = false
+	h.opened(k, s)
 }
 
 // RecordQuotaWindowCooldown opens (or re-arms) exactly one circuit for an
@@ -445,15 +553,21 @@ func (h *HealthTracker) RecordBurstCooldown(name, model, scope string, cooldown 
 // guarantee probeInFlight never gets stuck (C2 hardening).
 func (h *HealthTracker) ClearProbe(name, model string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if s := h.states[name]; s != nil {
-		s.probeInFlight = false
-	}
+	keys := []string{name}
 	if model != "" {
-		if s := h.states[name+"|"+model]; s != nil {
+		keys = append(keys, name+"|"+model)
+	}
+	var leased []string
+	for _, k := range keys {
+		if s := h.states[k]; s != nil {
 			s.probeInFlight = false
 		}
+		if h.leases[k] {
+			leased = append(leased, k)
+		}
 	}
+	h.mu.Unlock()
+	h.releaseLeases(leased)
 }
 
 func (h *HealthTracker) clampRetryAfter(d time.Duration) time.Duration {
@@ -479,8 +593,10 @@ func (h *HealthTracker) ResolveCircuit(name, model string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.states, name)
+	h.closed(name)
 	if model != "" {
 		delete(h.states, name+"|"+model)
+		h.closed(name + "|" + model)
 	}
 }
 
@@ -496,10 +612,12 @@ func (h *HealthTracker) RecordCause(name, model, errType, msg string) {
 	defer h.mu.Unlock()
 	if s := h.states[name]; s != nil {
 		s.lastErrType, s.lastErrMsg = errType, msg
+		h.opened(name, s)
 	}
 	if model != "" {
 		if s := h.states[name+"|"+model]; s != nil {
 			s.lastErrType, s.lastErrMsg = errType, msg
+			h.opened(name+"|"+model, s)
 		}
 	}
 }

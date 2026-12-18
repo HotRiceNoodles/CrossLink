@@ -41,10 +41,17 @@ func (r *SecretResolver) Stores() []string {
 
 // HasStore reports whether a store with the given name is registered.
 func (r *SecretResolver) HasStore(name string) bool {
+	_, ok := r.Store(name)
+	return ok
+}
+
+// Store returns the backend registered under name, for callers that ask it more than
+// GetSecret (whether an external key manager is reachable, for a status page).
+func (r *SecretResolver) Store(name string) (SecretStore, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	_, ok := r.stores[name]
-	return ok
+	store, ok := r.stores[name]
+	return store, ok
 }
 
 // Resolve resolves a secret reference to its plaintext value.

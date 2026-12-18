@@ -65,6 +65,14 @@ var systemRolePermissions = map[string][]string{
 		"mcp:list",
 		"mcp:view",
 	},
+	// The summary viewer's whole grant, kept whole at every start: the role row
+	// is seeded by migration 000142, and an edition that predates a later
+	// aggregate action still hands it over once the instance is upgraded.
+	model.RoleSummaryViewer: {
+		"usage:stats",
+		"datalens:view",
+		"system:password",
+	},
 }
 
 func syncSystemRolePermissions(db *gorm.DB) {
@@ -106,6 +114,11 @@ func buildSecrets(db *gorm.DB, cfg *config.Config, ext *Extensions, cp crypto.Cr
 	// Initialize SecretResolver
 	secretResolver := secret.NewSecretResolver(cfg.SecretManager.CacheTTL)
 	secretResolver.Register(secret.NewEnvSecretStore())
+	// An external key manager is reached through a reference's scheme like the built-in stores
+	// (vault://…), so it has to be in place before anything resolves a stored secret.
+	if ext.ExtraSecretStores != nil {
+		ext.ExtraSecretStores(secretResolver)
+	}
 
 	// Resolve active key + construct store via the shared helper.
 	encStore, activeKey, err := secret.InitActiveEncryptionWithPrevious(db, cfg.SecretManager.EncryptionKey, cfg.SecretManager.PreviousEncryptionKey, cp)
@@ -129,11 +142,7 @@ func buildSecrets(db *gorm.DB, cfg *config.Config, ext *Extensions, cp crypto.Cr
 		} else if len(undecryptable) > 0 {
 			slog.Error("stored secrets cannot be decrypted with the active encryption key", "undecryptable", undecryptable, "hint", "restore the key the data was written with (CL_ENCRYPTION_KEY, or the previous key in CL_PREVIOUS_ENCRYPTION_KEY), or enter the secret again on those rows; `crosslink -rotate-encryption-key -dry-run` lists them")
 		}
-		if result, err := secret.MigratePlaintextSecrets(db, encStore); err != nil {
-			slog.Warn("secret migration encountered errors", "error", err)
-		} else if len(result.Failed) > 0 {
-			slog.Warn("secret migration had partial failures", "failed", result.Failed)
-		}
+		encryptLatePlaintext(db, encStore)
 
 		// The configuration is where the key lives. A copy the database still holds goes away
 		// once the configuration provably carries the same key; until then it is what this
@@ -204,12 +213,29 @@ func runEncryptionWatcher(ctx context.Context, db *gorm.DB, secretResolver *secr
 		}
 
 		// Retry failed secret migrations / encrypt late-arriving plaintext.
-		if result, err := secret.MigratePlaintextSecrets(db, encStore); err != nil {
-			slog.Warn("secret migration retry failed", "error", err)
-		} else if len(result.Failed) > 0 {
-			slog.Warn("secret migration retry had failures", "failed", result.Failed)
-		} else if result.Migrated > 0 {
-			slog.Info("secret migration retry succeeded", "migrated", result.Migrated)
+		encryptLatePlaintext(db, encStore)
+	}
+}
+
+// encryptLatePlaintext encrypts plaintext secrets that arrived after the startup pass — a row
+// written straight to the database, an import. It covers the providers and the accounts of their
+// plan pools; the result is logged, never fatal: the next tick tries again.
+func encryptLatePlaintext(db *gorm.DB, encStore *secret.EncryptedDBStore) {
+	for _, pass := range []struct {
+		scope string
+		run   func() (*secret.MigrationResult, error)
+	}{
+		{"providers", func() (*secret.MigrationResult, error) { return secret.MigratePlaintextSecrets(db, encStore) }},
+		{"plan-pool accounts", func() (*secret.MigrationResult, error) { return secret.MigratePlaintextAccountSecrets(db, encStore, 0) }},
+	} {
+		result, err := pass.run()
+		switch {
+		case err != nil:
+			slog.Warn("secret migration encountered errors", "scope", pass.scope, "error", err)
+		case len(result.Failed) > 0:
+			slog.Warn("secret migration had partial failures", "scope", pass.scope, "failed", result.Failed)
+		case result.Migrated > 0:
+			slog.Info("secret migration completed", "scope", pass.scope, "migrated", result.Migrated)
 		}
 	}
 }

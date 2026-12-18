@@ -24,6 +24,7 @@ import (
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/crypto"
 	"github.com/crosslink/internal/model"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -101,7 +102,7 @@ func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client,
 	})
 	r.Use(BudgetCheck(budgetSvc, nil, nil, nil))
 	r.Use(ReportBudgetUsage(budgetSvc, nopAlertSvc{}, nil, nil, nil))
-	r.Use(Cache(cacheSvc, cp, nil, rec.bill))
+	r.Use(Cache(cacheSvc, cp, nil, rec.bill, nil))
 	r.POST("/v1/chat/completions", func(c *gin.Context) {
 		// Stand-in for the non-stream handler: publishes the billing context
 		// the real handler sets, and a cacheable 200 body with usage.
@@ -299,7 +300,7 @@ func writeCacheEntryAt(t *testing.T, rdb *redis.Client, cp crypto.CryptoProvider
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request, _ = http.NewRequest(http.MethodPost, path, nil)
 	c.Set("api_key_id", apiKey.ID)
-	key := buildCacheKey(path, []byte(body), c, cp)
+	key := buildCacheKey(path, []byte(body), c, cp, router.RoutingDecision{})
 	data, err := json.Marshal(entry)
 	if err != nil {
 		t.Fatalf("marshal entry: %v", err)

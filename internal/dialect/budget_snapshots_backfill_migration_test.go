@@ -59,9 +59,9 @@ func TestBudgetSnapshotsBillableBackfillMigration(t *testing.T) {
 		usage("bf-w2", time.Date(2026, 1, 5, 0, 30, 0, 0, time.UTC), 100, 200),
 	}
 	// Columns the chain adds to usage_logs after 000120 (000123, 000125, 000128,
-	// 000132, 000135, 000137, 000138): the model carries them, the table this
-	// migration runs on does not.
-	laterColumns := []string{"provider_account_id", "plan_overflow", "affinity_hit", "plan_overflow_from_provider_id", "user_id", "project_id", "application_id", "cost_center_id", "engine_cache_created_tokens", "pricing_detail", "upstream_request_id", "prompt_hash", "loop_depth"}
+	// 000132, 000135, 000137, 000138, 000141, 000144): the model carries them,
+	// the table this migration runs on does not.
+	laterColumns := []string{"provider_account_id", "plan_overflow", "affinity_hit", "plan_overflow_from_provider_id", "user_id", "project_id", "application_id", "cost_center_id", "engine_cache_created_tokens", "pricing_detail", "upstream_request_id", "prompt_hash", "loop_depth", "routing_rule_id", "routing_rule_name", "routing_zone", "classifier_id", "classifier_detail"}
 	for i := range logs {
 		require.NoError(t, db.Omit(laterColumns...).Create(&logs[i]).Error)
 	}

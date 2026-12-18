@@ -36,6 +36,17 @@ type DataLensAggregatorService struct {
 	// day counts per cleanup cycle (hot-reload via PUT /system/config).
 	// nil ⇒ boot values. The interval/lookback/backfill remain boot-pinned.
 	settings DataLensSettingsProvider
+	// scheduledRunLock, when set (SetScheduledRunLock), lets one replica in
+	// the fleet run each SCHEDULED cycle; nil ⇒ every replica runs its own,
+	// as a single-instance deployment does. An on-demand refresh
+	// (AggregateOnce) is an administrator's explicit act and is not locked.
+	scheduledRunLock func(ctx context.Context) (release func(), ok bool)
+}
+
+// SetScheduledRunLock makes the scheduled cycles single-run across the
+// fleet (service.RedisRunLock); an on-demand refresh is not affected.
+func (s *DataLensAggregatorService) SetScheduledRunLock(lock func(ctx context.Context) (release func(), ok bool)) {
+	s.scheduledRunLock = lock
 }
 
 // DataLensSettingsProvider supplies effective DataLens settings per cycle
@@ -109,6 +120,22 @@ func (s *DataLensAggregatorService) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if s.scheduledRunLock != nil {
+				// One cycle per interval across the fleet: the lock is held for
+				// the interval (its TTL, see RedisRunLock), so a replica ticking
+				// later in the same interval skips instead of running its own.
+				release, ok := s.scheduledRunLock(ctx)
+				if !ok {
+					continue
+				}
+				s.mu.Lock()
+				err := s.runAggregationCycle(ctx) // logged inside; a cycle's failure never stops the loop
+				s.mu.Unlock()
+				if err != nil {
+					release() // nothing was computed: let another replica retry at its tick
+				}
+				continue
+			}
 			s.mu.Lock()
 			s.runAggregationCycle(ctx)
 			s.mu.Unlock()

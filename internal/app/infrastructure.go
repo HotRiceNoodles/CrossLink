@@ -25,7 +25,10 @@ type Infrastructure struct {
 	GatewaySvc   *service.GatewayService
 	RetryBudget  *provider.RetryBudget
 	RegistrySync *provider.RegistrySync
-	Classifier   *service.ErrorClassifier
+	// CircuitSync shares the tracker's circuit state with the other
+	// replicas (docs/design/stateless-scale-out.md §3); nil without Redis.
+	CircuitSync *provider.CircuitSync
+	Classifier  *service.ErrorClassifier
 	// Plan-pool runtime state (docs/design/coding-token-plan-pool.md §7-8):
 	// local quota windows, session → account bindings and shared cooldowns.
 	// The resolver reads them to order a pool's accounts; the settlement path
@@ -33,6 +36,10 @@ type Infrastructure struct {
 	AccountQuota     *router.AccountQuotaTracker
 	AccountAffinity  *router.AccountAffinity
 	AccountCooldowns *router.AccountCooldownStore
+	// RuleEngine evaluates the routing rules (000141) on the resolver's
+	// behalf; the traits middleware and the overlay's rule admin API (its
+	// Simulate + Invalidate) reach it through here.
+	RuleEngine *router.RuleEngine
 }
 
 // InfraDeps holds the dependencies needed to construct Infrastructure.
@@ -94,6 +101,12 @@ func ProvideInfrastructure(deps *InfraDeps) *Infrastructure {
 	// Pricing rules (time windows, tiers) are applied as routes leave the
 	// resolver, so every consumer downstream quotes the same unit price.
 	resolver.SetRoutePricer(deps.Svcs.PricingEngine)
+	// Routing rules (000141) evaluate before the lookup for the same reason:
+	// one rule may rewrite the target model and pin the request to a compute
+	// zone, and every resolve of the request — fallbacks included — must see
+	// the same pin.
+	ruleEngine := router.NewRuleEngine(deps.Repos.RoutingRuleRepo)
+	resolver.SetRuleEngine(ruleEngine)
 
 	gatewaySvc := service.NewGatewayService(
 		resolver, registry, deps.Svcs.LatencySvc, deps.Svcs.ActiveTracker, retryBudget,
@@ -145,6 +158,16 @@ func ProvideInfrastructure(deps *InfraDeps) *Infrastructure {
 		slog.Warn("plan pool: account cooldowns not replayed", "error", err)
 	}
 
+	// Circuit state across replicas (docs/design/stateless-scale-out.md §3).
+	// The peer goes on after the replay above: replayed cooldowns are the
+	// fleet's own records already, not news to publish. The fleet's open
+	// circuits are loaded into the tracker by the app before it serves.
+	var circuitSync *provider.CircuitSync
+	if deps.RDB != nil {
+		circuitSync = provider.NewCircuitSync(deps.RDB, health)
+		health.SetPeer(circuitSync)
+	}
+
 	return &Infrastructure{
 		Registry:         registry,
 		Health:           health,
@@ -152,9 +175,11 @@ func ProvideInfrastructure(deps *InfraDeps) *Infrastructure {
 		GatewaySvc:       gatewaySvc,
 		RetryBudget:      retryBudget,
 		RegistrySync:     registrySync,
+		CircuitSync:      circuitSync,
 		Classifier:       classifier,
 		AccountQuota:     accountQuota,
 		AccountAffinity:  accountAffinity,
 		AccountCooldowns: accountCooldowns,
+		RuleEngine:       ruleEngine,
 	}
 }

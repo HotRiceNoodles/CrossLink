@@ -53,6 +53,7 @@ const (
 
 	// Users
 	ErrUserNotFound           = "user_not_found"
+	ErrUserExists             = "user_exists"
 	ErrInvalidRoleID          = "invalid_role_id"
 	ErrOnlyAdminAssignRole    = "only_admin_assign_role"
 	ErrCannotDemoteLastAdmin  = "cannot_demote_last_admin"
@@ -80,6 +81,9 @@ const (
 	ErrProviderURLInvalid = "provider_url_invalid"
 	ErrProviderHasModels  = "provider_has_models"
 	ErrProviderExists     = "provider_exists"
+	// A channel registered by a compute source's sync (docs/design/compute-pool-adapter.md):
+	// its fields follow the platform, so the admin API does not edit or delete it.
+	ErrProviderManaged = "provider_managed"
 
 	// Plan pools (Coding / Token Plan account pools). An unknown plan_preset
 	// is a provider-write validation error (invalid_request), not its own code.
@@ -112,6 +116,7 @@ const (
 	// Teams
 	ErrTeamNotFound              = "team_not_found"
 	ErrUserAlreadyInTeam         = "user_already_in_team"
+	ErrTeamMemberExists          = "team_member_exists"
 	ErrCannotRemoveLastTeamAdmin = "cannot_remove_last_team_admin"
 
 	// Roles

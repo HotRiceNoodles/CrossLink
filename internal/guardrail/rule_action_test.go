@@ -13,11 +13,15 @@ func TestValidateRuleAction(t *testing.T) {
 		{"prompt_injection", "mask", true},
 		{"prompt_injection", "block", false},
 		{"prompt_injection", "log", false},
+		{"prompt_injection", "reroute_internal", false},
 		{"content_length", "mask", true},
 		{"content_length", "block", false},
+		{"content_length", "reroute_internal", false},
 		{"pii_detection", "mask", false},
 		{"keyword_filter", "mask", false},
+		{"keyword_filter", "reroute_internal", false},
 		{"model_review", "block", false},
+		{"model_review", "reroute_internal", false},
 	}
 	for _, c := range cases {
 		err := ValidateRuleAction(c.kind, c.action)

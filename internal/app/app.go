@@ -369,6 +369,31 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		go prober.Run(appCtx)
 	}
 
+	// Health prober (000141, docs/design/routing-rules-and-channel-strategies.md
+	// §5): the slow-cycle counterpart that probes the channels still HEALTHY,
+	// so a failing one leaves rotation before real traffic finds out. Off by
+	// default — a probe is real upstream spend. Unlike the circuit prober the
+	// switch and the interval are re-read while running: an opt-in feature
+	// must also switch off from the console, or the spend continues until a
+	// restart. Results reach GET /admin/api/providers/health.
+	var healthProbeStore service.ProbeStore
+	if rdb != nil {
+		healthProbeStore = service.NewRedisProbeStore(rdb, time.Duration(admin.LoadResilienceConfig(db).HealthProbeInterval)*time.Second)
+	} else {
+		healthProbeStore = service.NewMemoryProbeStore()
+	}
+	healthProber := service.NewHealthProber(
+		infra.Health, infra.Registry,
+		repos.ProviderModelCRUDRepo,
+		secrets.SecretResolver,
+		0, // the interval comes from the settings below
+		healthProbeStore,
+	)
+	go healthProber.Run(appCtx, func() (bool, time.Duration) {
+		rc := admin.LoadResilienceConfig(db)
+		return rc.HealthProbeEnabled != 0, time.Duration(rc.HealthProbeInterval) * time.Second
+	})
+
 	// Handlers
 
 	// A DataLens query no pre-aggregation level covers is aggregated from
@@ -389,6 +414,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		BudgetSvc:      svcs.BudgetSvc,
 		BudgetAlertSvc: svcs.BudgetAlertSvc,
 		PricingEngine:  svcs.PricingEngine,
+		RuleEngine:     infra.RuleEngine,
 		Resolver:       infra.Resolver,
 		Health:         infra.Health,
 		RetryBudget:    infra.RetryBudget,
@@ -522,8 +548,13 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	r.Use(middleware.Logger())
 	r.Use(middleware.Metrics())
 
+	// Draining manager for graceful shutdown of in-flight gateway streams —
+	// created before the routes: readiness reads it, so a pod that began its
+	// shutdown stops being served before the pod is gone from the Service.
+	dm := NewDrainingManager()
+
 	// Health endpoint (no auth)
-	r.GET("/health", healthCheck(db))
+	r.GET("/health", healthCheck(db, dm))
 	// /livez is process-liveness ONLY: always 200 while the process can serve
 	// HTTP. Liveness probes MUST use this — pointing them at /health turns a
 	// fleet-wide DB outage into a restart storm (pods are fine; the DB is
@@ -636,8 +667,24 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		}
 		go infra.RegistrySync.Start(appCtx)
 	}
+	// Circuit state across replicas: read where the fleet is before serving
+	// a request — a replica that just scaled out must not start with every
+	// circuit closed — then share each transition as it happens.
+	if infra.CircuitSync != nil {
+		if n := infra.CircuitSync.Load(appCtx); n > 0 {
+			slog.Info("circuit_sync: adopted the fleet's open circuits", "count", n)
+		}
+		go infra.CircuitSync.Start(appCtx)
+	}
 	// 运行时熔断视图依赖（provider_health.go；无条件注入）
 	handlers.Provider.SetHealthTracker(infra.Health)
+	// 主动探测的结果与设置透出到 /providers/health 的 probes / health_probe。
+	// 未启用时 store 为 nil：视图回退为空数组与设置里的默认值。
+	handlers.Provider.SetProbeStore(healthProbeStore)
+	handlers.Provider.SetProbeSettings(func() (bool, int) {
+		rc := admin.LoadResilienceConfig(db)
+		return rc.HealthProbeEnabled != 0, rc.HealthProbeInterval
+	})
 	// Plan-pool admin: account rows plus the quota windows and shared
 	// cooldowns the account views read and the reset action clears.
 	handlers.Provider.SetPlanPool(repos.ProviderAccountRepo, infra.AccountQuota, infra.AccountCooldowns)
@@ -794,21 +841,27 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.POST("/keys/import", middleware.RequireAction(permCache, "key:import"), handlers.Key.Import)
 		adminGroup.POST("/keys/transfer", middleware.RequireAction(permCache, "key:update"), handlers.Key.Transfer)
 
-		// Usage
+		// Usage. Three kinds of reader: the rows (usage:list), one row with its
+		// content (usage:detail), the aggregates (usage:stats). The trend and
+		// distribution charts are aggregates, but whoever reads the rows has
+		// always had them: either action opens them. A summary viewer — the role
+		// that is shown aggregates only — holds usage:stats and neither of the
+		// other two.
 		adminGroup.GET("/usage", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.List)
 
 		adminGroup.GET("/usage/stats", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.Stats)
 		// Plan-pool operations panel (docs/design/coding-token-plan-pool.md §9.2).
 		adminGroup.GET("/usage/plan-summary", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.PlanSummary)
-		adminGroup.GET("/usage/daily", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.DailyTrend)
-		adminGroup.GET("/usage/models", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.ModelDistribution)
-		adminGroup.GET("/usage/templates", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.TemplateStats)
+		trendReader := middleware.RequireAnyAction(permCache, "usage:stats", "usage:list")
+		adminGroup.GET("/usage/daily", trendReader, handlers.Usage.DailyTrend)
+		adminGroup.GET("/usage/models", trendReader, handlers.Usage.ModelDistribution)
+		adminGroup.GET("/usage/templates", trendReader, handlers.Usage.TemplateStats)
 		adminGroup.GET("/usage/reconciliation", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.ReconciliationPreview)
 		adminGroup.GET("/usage/reconciliation/export", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.ReconciliationExport)
-		adminGroup.GET("/usage/sessions", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.Sessions)
+		adminGroup.GET("/usage/sessions", trendReader, handlers.Usage.Sessions)
 		adminGroup.GET("/usage/team-stats", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.TeamStats)
 		adminGroup.GET("/usage/attribution", middleware.RequireAction(permCache, "usage:stats"), handlers.Usage.Attribution)
-		adminGroup.GET("/usage/:id", middleware.RequireAction(permCache, "usage:list"), handlers.Usage.Get)
+		adminGroup.GET("/usage/:id", middleware.RequireAction(permCache, "usage:detail"), handlers.Usage.Get)
 		adminGroup.GET("/routing/stats", middleware.RequireAction(permCache, "routing:stats"), handlers.Routing.Stats)
 
 		// Guardrails (Community baseline)
@@ -983,9 +1036,6 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		}
 	}
 
-	// Draining manager for graceful shutdown of in-flight gateway streams
-	dm := NewDrainingManager()
-
 	// Gateway endpoints (auth + model permission + rate limit)
 	gwGroup := r.Group("/")
 	gwGroup.Use(dm.Middleware())
@@ -1055,6 +1105,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	gwGroup.Use(debug.Middleware(debugStore))
 	gwGroup.Use(middleware.RequireModel())
 	gwGroup.Use(middleware.OrgResolve())
+	// Routing-rule traits (000141): org_id is known here, and the guardrail
+	// reroute below pins its zone on the same request state holder, before
+	// any rule can.
+	gwGroup.Use(middleware.RoutingTraits(infra.RuleEngine))
 	gwGroup.Use(middleware.GuardrailsRequest(guardrailSvc, ext.ToolObserver))
 	gwGroup.Use(middleware.RateLimitFromProvider(rdb, settingsProvider, teamCache, orgCache))
 	// BudgetCheck before TPMLimit: a budget-rejected request must not make a
@@ -1075,9 +1129,12 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// bypass the current rules. Scope-limited to the two chat endpoints.
 	// Unknown-param census: opens the per-request observation before admission
 	// and reports it when the request is over — including what admission refused.
+	// The routing rules' verdict is part of the cache key: an answer produced
+	// under one decision is never served for a request the rules route
+	// differently (000141).
 	gwGroup.Use(middleware.UnknownParams(unknownParamRec))
 	gwGroup.Use(middleware.Admission())
-	gwGroup.Use(middleware.Cache(svcs.CacheSvc, cryptoProvider, guardrailSvc, handler.NewCacheHitBiller(svcs.UsageSvc)))
+	gwGroup.Use(middleware.Cache(svcs.CacheSvc, cryptoProvider, guardrailSvc, handler.NewCacheHitBiller(svcs.UsageSvc), infra.RuleEngine))
 	// RoutingStats (per-minute Redis hashes) removed: it was write-only —
 	// /admin/routing/stats reads usage_logs directly. Reintroduce with a reader
 	// if minute-level routing telemetry is needed.
@@ -1218,6 +1275,23 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 			// Retention day counts hot-reload via runtime settings (interval /
 			// lookback / enabled stay boot-pinned, labeled restart-required).
 			svcs.DataLensAggSvc.SetSettingsProvider(settingsProvider)
+			// One scheduled cycle per interval across the fleet (docs/design/
+			// stateless-scale-out.md §3.3): the holder keeps the lock for the
+			// interval, so a replica that ticks later in the same interval skips —
+			// replicas are rarely started together, so their ticks rarely coincide.
+			// The TTL stops just short of the interval: expired by the holder's
+			// next tick, free for whichever replica ticks first after that.
+			if rdb != nil {
+				interval, _ := time.ParseDuration(cfg.DataLens.Agg.Interval)
+				if interval <= 0 {
+					interval = time.Hour
+				}
+				hold := interval - 2*time.Second
+				if hold < interval/2 {
+					hold = interval / 2
+				}
+				svcs.DataLensAggSvc.SetScheduledRunLock(service.RedisRunLock(rdb, "datalens:aggregate", hold))
+			}
 			go svcs.DataLensAggSvc.Run(appCtx)
 		}
 	}
@@ -1351,8 +1425,19 @@ func registerAPIDocs(r *gin.Engine, enabled bool) {
 	}
 }
 
-func healthCheck(db *gorm.DB) gin.HandlerFunc {
+// healthCheck is the readiness probe: a pod is served while its database
+// answers and it is not shutting down. Draining is part of readiness for the
+// sake of a rolling update or a scale-in: Kubernetes takes a terminating pod
+// out of the Service asynchronously, and for the moment in between the pod
+// is still sent requests — which the drain's middleware would answer 503.
+// A 503 here, with the manifest's preStop pause in front of SIGTERM, makes
+// that window empty instead of merely short.
+func healthCheck(db *gorm.DB, draining *DrainingManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if draining != nil && draining.IsDraining() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "draining"})
+			return
+		}
 		sqlDB, err := db.DB()
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error"})

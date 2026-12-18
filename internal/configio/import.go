@@ -81,6 +81,17 @@ func ApplyBundle(db *gorm.DB, encStore *secret.EncryptedDBStore, bundle *ExportB
 			report.Errors = append(report.Errors, fmt.Sprintf("provider %q extra_config: %v", pe.Name, err))
 			continue
 		}
+		// The routing labels (000141 §2.1) must be known values or empty: a
+		// typo'd label in a bundle would silently unroute the channel from
+		// every zone pin that names it. Per-record error, the run continues.
+		if !model.ValidComputeZone(pe.ComputeZone) {
+			report.Errors = append(report.Errors, fmt.Sprintf("provider %q compute_zone: unknown value %q", pe.Name, pe.ComputeZone))
+			continue
+		}
+		if !model.ValidDataClassification(pe.DataClassification) {
+			report.Errors = append(report.Errors, fmt.Sprintf("provider %q data_classification: unknown value %q", pe.Name, pe.DataClassification))
+			continue
+		}
 
 		// The imported key counts as rotated now; no previous key comes along
 		// with a bundle.
@@ -88,7 +99,8 @@ func ApplyBundle(db *gorm.DB, encStore *secret.EncryptedDBStore, bundle *ExportB
 		p := &model.Provider{
 			Name: pe.Name, DisplayName: pe.DisplayName, AdapterType: pe.AdapterType,
 			BaseURL: pe.BaseURL, APIKey: apiKey, ExtraConfig: extra,
-			Status: pe.Status,
+			Status:      pe.Status,
+			ComputeZone: pe.ComputeZone, DataClassification: pe.DataClassification,
 			CredentialLifecycle: model.CredentialLifecycle{
 				ExpiresAt: pe.ExpiresAt, RotationPeriodDays: pe.RotationPeriodDays, RotatedAt: &now,
 			},

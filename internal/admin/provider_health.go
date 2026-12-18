@@ -24,6 +24,37 @@ import (
 // construction (same pattern as SetFixtureStore).
 func (h *ProviderHandler) SetHealthTracker(t *provider.HealthTracker) { h.health = t }
 
+// SetProbeStore injects the health prober's result store (SetProbeStore is
+// called from app.go next to SetHealthTracker). Nil-safe: without it the
+// health view simply carries an empty probes list.
+func (h *ProviderHandler) SetProbeStore(s service.ProbeStore) { h.probeStore = s }
+
+// SetProbeSettings injects the console-facing health-probe settings, read
+// from LoadResilienceConfig so the view and the prober agree on what is on
+// and how often it runs. Nil = the off-by-default shape.
+func (h *ProviderHandler) SetProbeSettings(fn func() (enabled bool, interval int)) {
+	h.probeSettings = fn
+}
+
+// probeSettingsView is the health_probe object of GET /admin/api/providers/health.
+type probeSettingsView struct {
+	Enabled  bool `json:"enabled"`
+	Interval int  `json:"interval"`
+}
+
+// providerProbeDTO is the latest probe outcome of one (provider, model) pair —
+// runtime facts only, no provider connection detail (same discipline as
+// providerCircuitDTO).
+type providerProbeDTO struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	// Status ok | error | rate_limited.
+	Status    string `json:"status"`
+	LatencyMs int64  `json:"latency_ms"`
+	At        int64  `json:"at"` // unix seconds
+	Error     string `json:"error,omitempty"`
+}
+
 // providerCircuitDTO 是对外字段白名单：只有运行时电路事实，绝不含供应商连接
 // 信息（base_url/密钥等，纪律同 pat_read 的 patHealthProviderDTO）。
 type providerCircuitDTO struct {
@@ -78,9 +109,32 @@ func (h *ProviderHandler) Circuits(c *gin.Context) {
 		}
 		rows = append(rows, row)
 	}
+	// 主动探测（000141 设计 §5）：最近一次探测结果（新→旧）与探测设置。
+	// probeStore 未注入时 probes 是空数组（不是 null，前端直接 v-for）。
+	probes := make([]providerProbeDTO, 0)
+	if h.probeStore != nil {
+		if stored, err := h.probeStore.ListProbes(c.Request.Context()); err == nil {
+			for _, r := range stored {
+				probes = append(probes, providerProbeDTO{
+					Provider:  r.Provider,
+					Model:     r.Model,
+					Status:    r.Status,
+					LatencyMs: r.LatencyMs,
+					At:        r.At,
+					Error:     r.Error,
+				})
+			}
+		}
+	}
+	settings := probeSettingsView{Interval: 300} // LoadResilienceConfig 的默认档
+	if h.probeSettings != nil {
+		settings.Enabled, settings.Interval = h.probeSettings()
+	}
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
-		"server_now": now.UTC(),
-		"circuits":   rows,
+		"server_now":   now.UTC(),
+		"circuits":     rows,
+		"probes":       probes,
+		"health_probe": settings,
 	}})
 }
 

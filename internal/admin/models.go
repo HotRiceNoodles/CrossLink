@@ -116,15 +116,22 @@ func (h *ModelHandler) Create(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "max_context must be a positive token count")
 		return
 	}
-	// G3: duplicate live mapping (provider, model_name) skews weighted
-	// routing (the same candidate appears twice). Soft-deleted rows are
-	// excluded — a DB unique index cannot express that portably across
-	// dialects, so the check is a pre-create query.
+	// G3: duplicate mapping (provider, model_name) skews weighted routing
+	// (the same candidate appears twice). Soft-deleted rows are excluded — a
+	// DB unique index cannot express that portably across dialects, so the
+	// check is a pre-create query. A switched-off row counts too: the pair
+	// has one mapping, and its switch is how it leaves and re-enters routing.
 	if existing, err := h.repo.FindByProviderAndName(c.Request.Context(), input.ProviderID, input.ModelName); err == nil && existing != nil {
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "model:create", "model", "", input.ModelName, service.AuditDetail(map[string]any{"reason": "model_mapping_exists"}))
 		}
-		errorResp(c, http.StatusConflict, ErrModelMappingExists, fmt.Sprintf("provider %d already has a live mapping for model %q", input.ProviderID, input.ModelName))
+		msg := fmt.Sprintf("provider %d already has a mapping for model %q", input.ProviderID, input.ModelName)
+		if existing.Status != 1 {
+			// Say which way out: adding another is refused, and nothing hints that the
+			// existing one only needs switching back on.
+			msg += ", switched off: switch it back on instead of adding another"
+		}
+		errorResp(c, http.StatusConflict, ErrModelMappingExists, msg)
 		return
 	}
 	// M3.2 write half: request_overrides / allowed_extensions keys are

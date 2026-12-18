@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
 
 type ProviderHandler struct {
@@ -34,6 +36,10 @@ type ProviderHandler struct {
 	latencySvc     *service.LatencyService
 	fixtureStore   provider.FixtureStore   // nil = recording disabled
 	health         *provider.HealthTracker // 运行时熔断视图（provider_health.go；SetHealthTracker 注入）
+	// 主动探测（000141 设计 §5）：探测结果存储与设置读取器（provider_health.go；
+	// SetProbeStore / SetProbeSettings 注入）。均可为 nil —— 视图回退为空数组与默认档。
+	probeStore    service.ProbeStore
+	probeSettings func() (enabled bool, interval int)
 	// Plan pool (provider_accounts.go; SetPlanPool injects): the account rows
 	// and the runtime state the account views read and the admin actions
 	// reset. accountRepo nil = no pool endpoints.
@@ -148,6 +154,23 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
 		return
 	}
+	// The two 000141 labels: an unknown value is a rejected write, not a
+	// silently unlabeled channel. The empty string is a valid value on create
+	// (the column default) — the zero value below IS the empty label.
+	if !model.ValidComputeZone(input.ComputeZone) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:create", "provider", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "compute_zone must be internal_owned, external_cloud or empty")
+		return
+	}
+	if !model.ValidDataClassification(input.DataClassification) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:create", "provider", "", input.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "data_classification must be public, internal, confidential, secret or empty")
+		return
+	}
 
 	p := &model.Provider{
 		Name:        input.Name,
@@ -157,6 +180,9 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 		APIKey:      input.APIKey,
 		ExtraConfig: datatypes.JSON(input.ExtraConfig),
 		Status:      1,
+
+		ComputeZone:        input.ComputeZone,
+		DataClassification: input.DataClassification,
 	}
 	if orgID != 0 {
 		p.OrgID = &orgID
@@ -178,6 +204,16 @@ func (h *ProviderHandler) Create(c *gin.Context) {
 		return
 	}
 	if err := h.repo.Create(c.Request.Context(), p); err != nil {
+		// A name that is taken is the caller's to fix, not a fault: the same 409 the
+		// onboarding wizard answers. The unique index is the check — a query first would
+		// leave a window, and read differently per dialect.
+		if isDuplicateNameErr(err) || errors.Is(err, gorm.ErrDuplicatedKey) {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "provider:create", "provider", "", p.Name, service.AuditDetail(map[string]any{"reason": ErrProviderExists}))
+			}
+			errorResp(c, http.StatusConflict, ErrProviderExists, "provider name already exists")
+			return
+		}
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "provider:create", "provider", "", p.Name, service.AuditDetail(map[string]any{"reason": "internal_error", "error": err.Error()}))
 		}
@@ -231,6 +267,14 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 	}
 	before := sanitizeProviderFromModel(p)
 
+	if sourceID, _, managed := model.ComputeManagedProvider(p.ExtraConfig); managed {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "provider_managed", "compute_source_id": sourceID}))
+		}
+		errorResp(c, http.StatusConflict, ErrProviderManaged, fmt.Sprintf("this channel is kept in step with compute source %d by its sync: change the source, or edit its model mappings", sourceID))
+		return
+	}
+
 	var input struct {
 		Name        *string         `json:"name"`
 		DisplayName *string         `json:"display_name"`
@@ -239,6 +283,11 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 		APIKey      *string         `json:"api_key"`
 		Status      *int16          `json:"status"`
 		ExtraConfig json.RawMessage `json:"extra_config"`
+		// The two 000141 labels: absent keeps the stored label, an explicit ""
+		// clears it — plain pointers express both (unlike a time, "" here IS
+		// the cleared value, so no RawMessage indirection is needed).
+		ComputeZone        *string `json:"compute_zone"`
+		DataClassification *string `json:"data_classification"`
 		// The key's expiry and rotation cadence (000140): absent keeps the
 		// stored value, null clears it.
 		lifecyclePatch
@@ -255,6 +304,22 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 			h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, err.Error())
+		return
+	}
+	// The labels are validated BEFORE any field lands on the row: a typo must
+	// fail the whole write, not half-apply the patch.
+	if input.ComputeZone != nil && !model.ValidComputeZone(*input.ComputeZone) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "compute_zone must be internal_owned, external_cloud or empty")
+		return
+	}
+	if input.DataClassification != nil && !model.ValidDataClassification(*input.DataClassification) {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:update", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+		}
+		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "data_classification must be public, internal, confidential, secret or empty")
 		return
 	}
 
@@ -320,6 +385,12 @@ func (h *ProviderHandler) Update(c *gin.Context) {
 	if input.Status != nil {
 		p.Status = *input.Status
 	}
+	if input.ComputeZone != nil {
+		p.ComputeZone = *input.ComputeZone
+	}
+	if input.DataClassification != nil {
+		p.DataClassification = *input.DataClassification
+	}
 	if input.ExtraConfig != nil {
 		p.ExtraConfig = datatypes.JSON(input.ExtraConfig)
 		if err := h.encryptExtraConfig(p); err != nil {
@@ -380,6 +451,17 @@ func (h *ProviderHandler) Delete(c *gin.Context) {
 			h.auditSvc.LogFailure(c, "provider:delete", "provider", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "not_found", "error": err.Error()}))
 		}
 		errorResp(c, http.StatusNotFound, ErrNotFound, "not found")
+		return
+	}
+
+	// Why this channel cannot be deleted, most fundamental first: one kept in step
+	// with a compute source stays refused after its mappings are gone, so it must
+	// not be told to delete them first.
+	if sourceID, _, managed := model.ComputeManagedProvider(p.ExtraConfig); managed {
+		if h.auditSvc != nil {
+			h.auditSvc.LogFailure(c, "provider:delete", "provider", fmt.Sprintf("%d", id), p.Name, service.AuditDetail(map[string]any{"reason": "provider_managed", "compute_source_id": sourceID}))
+		}
+		errorResp(c, http.StatusConflict, ErrProviderManaged, fmt.Sprintf("this channel is kept in step with compute source %d by its sync: remove the source instead", sourceID))
 		return
 	}
 
@@ -475,6 +557,28 @@ func (h *ProviderHandler) syncRegistry(p *model.Provider) error {
 	}
 	h.registry.Register(p.Name, prov)
 	slog.Info("synced provider to registry", "name", p.Name, "adapter_type", p.AdapterType)
+	return nil
+}
+
+// ApplyDiscovered puts a provider row the platform keeps in step with something
+// outside itself — a compute source's discovered endpoint — on this instance's
+// registry, the same load every admin write path does, and tells the other
+// instances. A disabled row is taken off instead of put on.
+func (h *ProviderHandler) ApplyDiscovered(p *model.Provider) error {
+	if err := h.syncRegistry(p); err != nil {
+		return err
+	}
+	h.cache.Invalidate()
+	if h.cacheSvc != nil {
+		h.cacheSvc.FlushAll(context.Background())
+	}
+	if h.OnRegistryChange != nil {
+		if p.Status == 1 {
+			h.OnRegistryChange("reload", p.Name)
+		} else {
+			h.OnRegistryChange("remove", p.Name)
+		}
+	}
 	return nil
 }
 
@@ -703,6 +807,9 @@ type providerCreateInput struct {
 	BaseURL     string          `json:"base_url"`
 	APIKey      string          `json:"api_key"`
 	ExtraConfig json.RawMessage `json:"extra_config"`
+	// The two 000141 labels (000141 §2.1): empty = unlabeled, the default.
+	ComputeZone        string `json:"compute_zone"`
+	DataClassification string `json:"data_classification"`
 	// The key's expiry and rotation cadence (000140), optional.
 	lifecyclePatch
 }
@@ -712,6 +819,10 @@ func sanitizeProviderMap(input providerCreateInput) map[string]any {
 	if input.APIKey != "" {
 		m["api_key_length"] = len(input.APIKey)
 	}
+	// The labels are plain enum values, not secrets — the audit names them so
+	// "why did traffic move to owned compute" is answerable from the trail.
+	m["compute_zone"] = input.ComputeZone
+	m["data_classification"] = input.DataClassification
 	lifecycleAudit(m, input.ExpiresAt, input.RotationPeriodDays)
 	return m
 }
@@ -732,6 +843,9 @@ func sanitizeProviderFromModel(p *model.Provider) map[string]any {
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "display_name": p.DisplayName, "adapter_type": p.AdapterType,
 		"base_url": p.BaseURL, "status": p.Status, "api_key_length": len(p.APIKey),
+		// The two routing labels (000141) are enum values, not secrets: a
+		// before/after diff shows a zone change without any credential detail.
+		"compute_zone": p.ComputeZone, "data_classification": p.DataClassification,
 		"expires_at": p.ExpiresAt, "rotation_period_days": p.RotationPeriodDays, "rotated_at": p.RotatedAt,
 		"prev_key_active": p.PrevKeyActive(time.Now()),
 	}

@@ -110,3 +110,47 @@ func tierNeededFor(action string) string {
 	}
 	return license.TierEnterprise
 }
+
+// RequireAnyAction passes a caller whose role holds any one of the actions. It
+// is for a route that serves two kinds of reader — the trend charts belong to
+// whoever reads the rows and to whoever reads only the aggregates. Each action
+// is checked the way RequireAction checks it (degraded fail-closed, admin
+// exclusive, edition); a caller held back only by the edition is told so.
+func RequireAnyAction(cache *PermissionCache, actions ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if AuthPermDegraded(c) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "permission data unavailable, retry shortly", "error_code": "auth_degraded"})
+			c.Abort()
+			return
+		}
+		roleID := getRoleID(c)
+		unlicensed := ""
+		for _, action := range actions {
+			if !cache.HasPermission(roleID, action) {
+				continue
+			}
+			if model.AdminExclusiveActions[action] && getRoleName(c) != model.RoleAdmin {
+				continue
+			}
+			if !license.TierAllowsAction(action) {
+				if unlicensed == "" {
+					unlicensed = action
+				}
+				continue
+			}
+			c.Next()
+			return
+		}
+		if unlicensed != "" {
+			c.JSON(http.StatusForbidden, gin.H{
+				"error":       "feature not available in current edition",
+				"code":        "TIER_REQUIRED",
+				"tier_needed": tierNeededFor(unlicensed),
+			})
+			c.Abort()
+			return
+		}
+		c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
+		c.Abort()
+	}
+}

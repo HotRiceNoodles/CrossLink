@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/crosslink/internal/model"
 )
 
 const ModelReview = "model_review"
@@ -310,6 +312,12 @@ func (s *GuardrailService) applyReviews(ctx context.Context, req *CheckRequest, 
 			if r.Action == "block" && !s.IsLogOnly() && (out.Status == "unsafe" || cfg.Incomplete == "block_alert") {
 				action = "block"
 			}
+			// reroute_internal 与 block 同条件触发，但不拦截：审核判为 unsafe
+			//（或 incomplete+block_alert）时改为把请求钉到自有算力；只记录模式
+			// 与响应方向照旧降级为 log（响应方向根本不会进入本函数）。
+			if r.Action == "reroute_internal" && !s.IsLogOnly() && (out.Status == "unsafe" || cfg.Incomplete == "block_alert") {
+				action = "reroute_internal"
+			}
 		}
 		elapsed := time.Since(start).Milliseconds()
 		level := slog.LevelInfo
@@ -335,6 +343,16 @@ func (s *GuardrailService) applyReviews(ctx context.Context, req *CheckRequest, 
 		if action == "block" && !res.Blocked {
 			res.Action, res.RuleName, res.Reason = action, r.Name, reason
 			res.Blocked = true
+			// 拦截优先：阻断响应不携带 reroute 决策（中间件也按 Blocked 忽略）。
+			res.RerouteInternal = nil
+			continue
+		}
+		if action == "reroute_internal" {
+			// 首个 reroute 为准；不改写 Action 标签，让后续规则（mask/block）
+			// 语义保持原样。
+			if res.RerouteInternal == nil {
+				res.RerouteInternal = &RerouteDecision{RuleID: r.ID, RuleName: r.Name, Zone: model.ComputeZoneInternalOwned}
+			}
 			continue
 		}
 		if action == "log" && !res.Blocked && res.Action == "" {

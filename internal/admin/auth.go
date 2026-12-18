@@ -722,23 +722,30 @@ func IsOrgAdmin(c *gin.Context) bool {
 	return GetRoleName(c) == model.RoleOrgAdmin
 }
 
+// IsSummaryViewer returns true for the caller holding the built-in summary-viewer
+// role. It reads the whole of its organization like an org admin does — and
+// only through the actions granted to it, which are the aggregate ones.
+func IsSummaryViewer(c *gin.Context) bool {
+	return GetRoleName(c) == model.RoleSummaryViewer
+}
+
 // SeesWholeOrg returns true for a caller who is not held to one team's rows:
-// the org admin, who reads every row of their organization, and the platform
-// admin, who reads every organization's. It is about which rows are read.
-// Which costs are read is IsAdmin alone — an org admin reads the whole org on
-// the customer-billable basis.
+// the org admin and the summary viewer, who read every row of their
+// organization, and the platform admin, who reads every organization's. It is
+// about which rows are read. Which costs are read is IsAdmin alone — an org
+// admin reads the whole org on the customer-billable basis.
 func SeesWholeOrg(c *gin.Context) bool {
-	return IsAdmin(c) || IsOrgAdmin(c)
+	return IsAdmin(c) || IsOrgAdmin(c) || IsSummaryViewer(c)
 }
 
 // ReadsWholeOrg reports whether the caller reads across a whole organization
 // on a surface that scopes by GetOrgID itself, without applyTeamScope: the
-// platform admin everywhere, an org admin inside their own organization. An
-// org admin with no organization has no rows to scope to, so they read none
-// here — the caller must then take its own empty branch, never an unscoped
-// query.
+// platform admin everywhere, an org admin or a summary viewer inside their own
+// organization. One with no organization has no rows to scope to, so they read
+// none here — the caller must then take its own empty branch, never an
+// unscoped query.
 func ReadsWholeOrg(c *gin.Context) bool {
-	return IsAdmin(c) || (IsOrgAdmin(c) && GetOrgID(c) > 0)
+	return IsAdmin(c) || ((IsOrgAdmin(c) || IsSummaryViewer(c)) && GetOrgID(c) > 0)
 }
 
 // isAdminUser checks if a user has the admin role by preloaded Role relation.

@@ -11,6 +11,10 @@ const (
 	RoleMember   = "member"
 	RoleViewer   = "viewer"
 	RoleOrgAdmin = "org_admin"
+	// RoleSummaryViewer reads an organization's aggregates — statistics, trends,
+	// distributions, DataLens reports — and none of its rows: the role handed to
+	// whoever is shown summaries only (a regulator, a peer department, a report).
+	RoleSummaryViewer = "summary_viewer"
 )
 
 // ValidActions is the canonical set of permission actions.
@@ -42,6 +46,7 @@ var ValidActions = map[string]bool{
 	"user:update":         true,
 	"user:delete":         true,
 	"usage:list":          true,
+	"usage:detail":        true,
 	"usage:export":        true,
 	"usage:stats":         true,
 	"routing:stats":       true,
@@ -152,10 +157,23 @@ var ValidActions = map[string]bool{
 	"capability:create":           true,
 	"capability:update":           true,
 	"capability:delete":           true,
-	"template:list":               true,
-	"template:create":             true,
-	"template:update":             true,
-	"template:delete":             true,
+	// 规则路由（第 3 波次）：读一个动作位、写一个动作位。求值在社区链，
+	// 管理接口在商业 overlay，Pro 档放行。
+	"routing_rule:list":   true,
+	"routing_rule:manage": true,
+	// 算力资源池纳管（第 4 波次）：看一个动作位、管一个动作位。表在社区链
+	// （迁移 000143），发现、登记与接口在商业 overlay，Pro 档放行。
+	"compute_pool:list":   true,
+	"compute_pool:manage": true,
+	// 路由决策模型（第 4 波次）：读一个动作位（分类器、样本、评测报告）、
+	// 写一个动作位。label 条件与引擎钩子在社区链（迁移 000144），分类服务、
+	// 采样与接口在商业 overlay，Pro 档放行。
+	"routing_classifier:list":   true,
+	"routing_classifier:manage": true,
+	"template:list":             true,
+	"template:create":           true,
+	"template:update":           true,
+	"template:delete":           true,
 	// 内容合规（商业版 content_compliance 引擎 + 事件复核）
 	"compliance:policy": true,
 	"compliance:check":  true,

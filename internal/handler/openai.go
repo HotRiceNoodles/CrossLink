@@ -229,6 +229,9 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 		c.JSON(resolveErrorStatus(err), gin.H{"error": map[string]string{"message": resolveErrorMessage(err)}})
 		return
 	}
+	// Routing trace (000141): captured synchronously here, before any
+	// goroutine — gin.Context dies with the request.
+	noteRoutingDecision(c, routes)
 
 	// Context analysis inputs, captured synchronously (gin.Context must not be
 	// read inside the async submitUsage closure).

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/crosslink/internal/crypto"
@@ -508,6 +509,80 @@ func TestOnboarding_Commit_ReuseProviderCreatesKeyOnly(t *testing.T) {
 	assert.EqualValues(t, 2, modelCount, "1 pre-existing + 1 newly added (deepseek-reasoner)")
 }
 
+// The wizard collects the channel's two labels in its connection step and
+// Commit must land them on the row. The 000141 browser walk found them
+// dropped: the channel came out unlabelled and no routing rule could see it.
+func TestOnboarding_Commit_LabelsLandOnProvider(t *testing.T) {
+	db := setupOnboardingTestDB(t)
+	h := newOnboardingHandlerForTest(db)
+
+	commit := func(labels gin.H, top gin.H) *httptest.ResponseRecorder {
+		prov := gin.H{"name": "labelled", "display_name": "Labelled", "adapter_type": "openai_compatible",
+			"base_url": "https://api.openai.com/v1", "api_key": "sk-test"}
+		for k, v := range labels {
+			prov[k] = v
+		}
+		body := gin.H{
+			"provider": prov,
+			"models":   []gin.H{{"model_name": "m", "provider_model": "m-upstream"}},
+			"currency": "CNY",
+		}
+		for k, v := range top {
+			body[k] = v
+		}
+		c, w := newTestContext(t, http.MethodPost, "/admin/api/system/onboarding", body)
+		setAdminContext(c, 1, 1, "admin")
+		h.Commit(c)
+		return w
+	}
+
+	// An unknown label is a refused write, not a silently unlabelled channel —
+	// and it leaves no row behind.
+	w := commit(gin.H{"compute_zone": "mars"}, nil)
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	var count int64
+	db.Model(&model.Provider{}).Count(&count)
+	assert.Zero(t, count)
+
+	w = commit(gin.H{"compute_zone": model.ComputeZoneInternalOwned, "data_classification": "confidential"}, nil)
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	var p model.Provider
+	require.NoError(t, db.Where("name = ?", "labelled").First(&p).Error)
+	assert.Equal(t, model.ComputeZoneInternalOwned, p.ComputeZone)
+	assert.Equal(t, "confidential", p.DataClassification)
+
+	// Reusing the channel with a newly chosen label applies it; an empty one
+	// keeps what the channel already carries.
+	w = commit(gin.H{"compute_zone": model.ComputeZoneExternalCloud}, gin.H{"reuse_provider": true})
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	require.NoError(t, db.Where("name = ?", "labelled").First(&p).Error)
+	assert.Equal(t, model.ComputeZoneExternalCloud, p.ComputeZone)
+	assert.Equal(t, "confidential", p.DataClassification)
+}
+
+// The wizard names no weight; the mapping must still be a primary. A weight-0
+// row sits outside every strategy's primary pool (000141 walk: a channel
+// onboarded through the wizard never took part in priority / best_path
+// ordering). An explicit 0 keeps its meaning.
+func TestOnboarding_Commit_ModelWeightDefaults(t *testing.T) {
+	db := setupOnboardingTestDB(t)
+	h := newOnboardingHandlerForTest(db)
+
+	body := wizardBody("weighted")
+	body["models"] = []gin.H{
+		{"model_name": "defaulted", "provider_model": "m-upstream"},
+		{"model_name": "standby", "provider_model": "m-standby", "weight": 0},
+	}
+	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/onboarding", body)
+	setAdminContext(c, 1, 1, "admin")
+	h.Commit(c)
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+
+	var weights []int
+	require.NoError(t, db.Model(&model.ProviderModel{}).Order("id").Pluck("weight", &weights).Error)
+	assert.Equal(t, []int{100, 0}, weights, "omitted = the default share; an explicit 0 is kept")
+}
+
 // TestIsDuplicateNameErr_Locales guards the duplicate-name detection against
 // Postgres locale variants. Production reported a zh_CN regression where
 // "重复键违反唯一约束" was not recognized and the handler returned 500 instead
@@ -796,6 +871,11 @@ func TestOnboarding_Commit_ValidationErrors(t *testing.T) {
 		{"negative price", gin.H{
 			"provider": gin.H{"name": "p", "display_name": "x", "adapter_type": "openai_compatible", "base_url": "https://api.openai.com/v1"},
 			"models":   []gin.H{{"model_name": "m", "provider_model": "m", "input_price": -1}},
+			"key":      gin.H{"name": "k"},
+		}, http.StatusBadRequest},
+		{"negative weight", gin.H{
+			"provider": gin.H{"name": "p", "display_name": "x", "adapter_type": "openai_compatible", "base_url": "https://api.openai.com/v1"},
+			"models":   []gin.H{{"model_name": "m", "provider_model": "m", "weight": -1}},
 			"key":      gin.H{"name": "k"},
 		}, http.StatusBadRequest},
 		{"bad routing strategy", gin.H{
