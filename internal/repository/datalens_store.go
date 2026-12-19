@@ -145,7 +145,8 @@ type MetricsStore interface {
 	// QueryDrillDown translates a drill-down path into filters and delegates to Query.
 	QueryDrillDown(ctx context.Context, params DrillDownParams) (*QueryResult, error)
 
-	// GetTimeRange returns the earliest and latest data timestamps for an org.
+	// GetTimeRange returns the earliest and latest data timestamps for an org;
+	// both are zero while it has no aggregated rows.
 	GetTimeRange(ctx context.Context, orgID int64) (start, end time.Time, err error)
 
 	// GetAggStatus returns aggregation health for all levels.
@@ -800,10 +801,13 @@ func drillQueryParams(params DrillDownParams) QueryParams {
 	return qp
 }
 
-// GetTimeRange returns the earliest and latest data timestamps for an org.
+// GetTimeRange returns the earliest and latest data timestamps for an org,
+// or zero times while it has no aggregated rows — a fresh deployment before
+// the first aggregation run, or an organization without traffic. MIN and MAX
+// over no rows are NULL, which does not scan into time.Time.
 // orgID == 0 (super admin) scans all orgs.
 func (s *PgMetricsStore) GetTimeRange(ctx context.Context, orgID int64) (start, end time.Time, err error) {
-	var minVal, maxVal time.Time
+	var minVal, maxVal sql.NullTime
 	query := "SELECT MIN(hour_bucket), MAX(hour_bucket) FROM datalens_hourly_metrics"
 	var row *sql.Row
 	if orgID > 0 {
@@ -814,7 +818,7 @@ func (s *PgMetricsStore) GetTimeRange(ctx context.Context, orgID int64) (start, 
 	if err := row.Scan(&minVal, &maxVal); err != nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("scan time range: %w", err)
 	}
-	return minVal, maxVal, nil
+	return minVal.Time, maxVal.Time, nil
 }
 
 // GetAggStatus returns aggregation health for all levels.
