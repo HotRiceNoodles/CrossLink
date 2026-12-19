@@ -371,8 +371,12 @@ func TestRecorder_SummaryAggregatesDays(t *testing.T) {
 	now = today
 	rec.Record(row("context_management", 3, 3))
 	rec.Record(row("speed", 1, 0))
+	// Each Record lands on its own goroutine: wait for all three, not only the last call.
 	eventually(t, func() bool {
-		return hgetAll(t, rdb, countsKey("20261210"))["seen|param:speed"] == "1"
+		yesterdayCounts := hgetAll(t, rdb, countsKey("20261209"))
+		todayCounts := hgetAll(t, rdb, countsKey("20261210"))
+		return yesterdayCounts["seen|param:context_management"] == "2" &&
+			todayCounts["seen|param:context_management"] == "3" && todayCounts["seen|param:speed"] == "1"
 	})
 
 	got, err := rec.Summary(context.Background(), 7)
@@ -531,8 +535,10 @@ func TestRecorder_RefusalsAndRejectionBreakdown(t *testing.T) {
 	rec.Record([]Item{refused, rejected("an-legacy", "glm-5")})
 	rec.Record([]Item{rejected("an-legacy", "glm-5"), rejected("bedrock", "claude")})
 
+	// Two asynchronous records: the second one landing says nothing about the first.
 	eventually(t, func() bool {
-		return hgetAll(t, rdb, rejectionsKey("20261210"))["param:context_management|bedrock|claude"] == "1"
+		return hgetAll(t, rdb, rejectionsKey("20261210"))["param:context_management|bedrock|claude"] == "1" &&
+			hgetAll(t, rdb, countsKey("20261210"))["refused|param:web_search_options"] == "1"
 	})
 	counts := hgetAll(t, rdb, countsKey("20261210"))
 	assert.Equal(t, "1", counts["refused|param:web_search_options"])

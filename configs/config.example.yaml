@@ -168,7 +168,7 @@ crypto:
 #   port: 587
 #   username: ""
 #   password: ""
-#   from: noreply@example.com
+#   from: noreply@example.com   # Sender for every mail; DataLens reports use this address when datalens.from_address is not set
 
 # API Key IP binding (Pro/Enterprise only). Community ignores this section.
 ip_binding:
@@ -270,7 +270,8 @@ mcp:
 #     lookback: 3h                 # Re-aggregate window each run (late arrivals)
 #     backfill_days: 7             # Days to backfill on first start
 #   from_name: "CrossLink DataLens"   # Sender name for DataLens email reports
-#   # from_address: "noreply@example.com"  # Sender address (required for reports)
+#   # from_address: "noreply@example.com"  # Sender address for report emails. Falls back to the address in smtp.from;
+#                                          # a report is not sent (and says so in its delivery history) when neither is set
 
 # Entity behavior baseline & anomaly detection (Pro; observe-only).
 # 默认关闭。推荐在管理页热切换（系统设置 → 运行时配置 → 行为基线学习），立即

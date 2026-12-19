@@ -220,6 +220,7 @@ var auditReasonCatalog = []string{
 	"own_team_keys_only",
 	"own_team_only",
 	"owner_lookup_failed",
+	"owner_unavailable",
 	"password_mismatch",
 	"password_not_set",
 	"password_too_long",
@@ -360,6 +361,7 @@ var auditReasonDirs = []string{".", "../mcp"}
 // fails the test until it is looked at.
 var auditReasonUnreadable = map[string]int{
 	"keys.go":              2,  // internal_error, or the code filingRejection reads off the error
+	"keys_filing_batch.go": 1,  // the commercial overlay's refused() closure: the same filing code read off the error, or internal_error
 	"provider_accounts.go": 2,  // resolvePoolCredential's reason
 	"rag_admin.go":         11, // err.Error() and validation messages are written as the reason
 }
