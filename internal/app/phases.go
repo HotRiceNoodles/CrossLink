@@ -273,9 +273,14 @@ func backfillOrgID(db *gorm.DB, defaultOrgID int64, adminUserID int64) {
 	db.Model(&model.Role{}).Where("is_system = false AND org_id IS NULL AND deleted_at IS NULL").Update("org_id", defaultOrgID)
 	// Non-admin users get org_id
 	db.Model(&model.User{}).Where("org_id IS NULL AND id != ? AND deleted_at IS NULL", adminUserID).Update("org_id", defaultOrgID)
-	// Register all non-admin users as org members
+	// Register as org members the non-admin users that belong to no other
+	// organization. It used to be all of them, on every start: a restart then
+	// made the members of every other organization members of the default one
+	// as well, and "user already belongs to another organization" — read off
+	// any membership — refused every account that belonged to none.
 	var users []model.User
-	db.Where("id != ? AND deleted_at IS NULL", adminUserID).Find(&users)
+	db.Where("id != ? AND deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM organization_members om WHERE om.user_id = users.id AND om.org_id <> ? AND om.deleted_at IS NULL)",
+		adminUserID, defaultOrgID).Find(&users)
 	for _, u := range users {
 		db.FirstOrCreate(&model.OrgMember{}, model.OrgMember{OrgID: defaultOrgID, UserID: u.ID})
 	}

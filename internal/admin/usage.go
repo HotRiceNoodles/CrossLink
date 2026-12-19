@@ -143,16 +143,17 @@ func excludeSyntheticTraffic(query *gorm.DB, column string) *gorm.DB {
 }
 
 // applyTeamScope restricts the query to the caller's rows: everyone's for the
-// platform admin, the organization's for an org admin or a summary viewer, the
-// team's for a team member, none for a member outside every team. The
-// organization is part of it — a query scoped by this alone (the fallback and
-// retry statistics) must not hand an org admin the whole instance;
+// platform admin, the organization's for an org admin, a summary viewer or —
+// on a route gated by an aggregate action — a caller who reads aggregates and
+// no rows, the team's for a team member, none for a member outside every
+// team. The organization is part of it — a query scoped by this alone (the
+// fallback and retry statistics) must not hand an org admin the whole instance;
 // applyOrgScope repeats the same condition where it is chained after it.
 func applyTeamScope(query *gorm.DB, c *gin.Context) *gorm.DB {
 	switch {
 	case IsAdmin(c):
 		return query
-	case IsOrgAdmin(c) || IsSummaryViewer(c):
+	case readsOwnWholeOrg(c):
 		if orgID := GetOrgID(c); orgID > 0 {
 			return query.Where("org_id = ?", orgID)
 		}

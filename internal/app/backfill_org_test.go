@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
@@ -163,5 +164,62 @@ func TestBootBackfill_ReplayedRowsKeepNullOrgAcrossRestarts(t *testing.T) {
 	}
 	if after.OrgID != nil {
 		t.Fatalf("replayed NULL-org event flipped to org %d by restart backfill — attribution must be stable across restarts", *after.OrgID)
+	}
+}
+
+// One account, one organization. The boot backfill used to register every
+// non-admin account as a member of the default organization, on every start.
+// A restart then made the members of every other organization members of the
+// default one as well, and an account that belonged to none could not be put
+// into one any more: it "already belonged to another organization".
+func TestBootBackfill_DefaultTakesOnlyTheAccountsOfNoOrganization(t *testing.T) {
+	db := setupBackfillDB(t)
+	adminRole := model.Role{Name: model.RoleAdmin, DisplayName: "Admin"}
+	memberRole := model.Role{Name: model.RoleMember, DisplayName: "Member"}
+	for _, role := range []*model.Role{&adminRole, &memberRole} {
+		if err := db.Create(role).Error; err != nil {
+			t.Fatalf("seed role %s: %v", role.Name, err)
+		}
+	}
+	admin := model.User{Username: "admin", PasswordHash: "x", DisplayName: "admin", RoleID: adminRole.ID, Status: 1}
+	loose := model.User{Username: "loose", PasswordHash: "x", DisplayName: "loose", RoleID: memberRole.ID, Status: 1}
+	placed := model.User{Username: "placed", PasswordHash: "x", DisplayName: "placed", RoleID: memberRole.ID, Status: 1}
+	for _, u := range []*model.User{&admin, &loose, &placed} {
+		if err := db.Create(u).Error; err != nil {
+			t.Fatalf("seed user %s: %v", u.Username, err)
+		}
+	}
+	/* an account put into an organization while the server was up */
+	other := model.Organization{Name: "other", DisplayName: "Other", Status: 1}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatalf("seed organization: %v", err)
+	}
+	if err := db.Create(&model.OrgMember{OrgID: other.ID, UserID: placed.ID, Role: model.RoleMember, JoinedAt: time.Now()}).Error; err != nil {
+		t.Fatalf("seed membership: %v", err)
+	}
+
+	ensureDefaultOrganization(db) // a restart
+	ensureDefaultOrganization(db) // and another one
+
+	var def model.Organization
+	db.Where("name = ?", "default").First(&def)
+	for _, tc := range []struct {
+		user model.User
+		want int64
+	}{{loose, 1}, {placed, 0}, {admin, 0}} {
+		var rows int64
+		db.Model(&model.OrgMember{}).Where("org_id = ? AND user_id = ?", def.ID, tc.user.ID).Count(&rows)
+		if rows != tc.want {
+			t.Fatalf("%s: %d rows of membership in the default organization after a restart, want %d", tc.user.Username, rows, tc.want)
+		}
+	}
+	/* and each is answered with the organization it belongs to */
+	orgs := repository.NewOrgRepo(db)
+	m, err := orgs.GetMemberByUserID(context.Background(), placed.ID)
+	if err != nil || m == nil || m.OrgID != other.ID {
+		t.Fatalf("an account of another organization is answered with a membership of org %v after a restart, err %v", m, err)
+	}
+	if m, err = orgs.GetMemberByUserID(context.Background(), loose.ID); err != nil || m == nil || m.OrgID != def.ID {
+		t.Fatalf("an account of no organization is not a member of the default one after a restart: err %v", err)
 	}
 }

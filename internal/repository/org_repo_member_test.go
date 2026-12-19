@@ -73,3 +73,60 @@ func TestOrgRepo_AddMember_NewMemberIsCreated(t *testing.T) {
 	/* adding an active member a second time is the handler's to refuse; the index is what answers here */
 	assert.Error(t, repo.AddMember(ctx, &model.OrgMember{OrgID: org.ID, UserID: 7, Role: model.RoleMember, JoinedAt: time.Now()}))
 }
+
+// Start-up used to make every account a member of the default organization at
+// every start — those rows are in every database that has been restarted —
+// and still makes one of an account that belongs to no other. The membership
+// that says where an account belongs is any other one. The oldest row used to
+// answer, so an account that joined an organization after a restart — its row
+// of the default organization older — was taken for a member of the default
+// one: it logged in there, and the organization's being disabled no longer
+// kept it out.
+func TestOrgRepo_GetMemberByUserID_AnswersTheOrganizationOfItsOwn(t *testing.T) {
+	db := newOrgMemberDB(t)
+	repo := NewOrgRepo(db)
+	ctx := context.Background()
+	def := &model.Organization{Name: DefaultOrgName, DisplayName: "Default Organization", Status: 1}
+	orgA := &model.Organization{Name: "org-a", DisplayName: "A", Status: 1}
+	for _, org := range []*model.Organization{def, orgA} {
+		require.NoError(t, db.Create(org).Error)
+	}
+	member := func(org *model.Organization, user int64) {
+		t.Helper()
+		require.NoError(t, db.Create(&model.OrgMember{OrgID: org.ID, UserID: user, Role: model.RoleMember, JoinedAt: time.Now()}).Error)
+	}
+	member(def, 42) // the row every account is given at start-up
+	member(orgA, 42)
+	member(orgA, 43)
+	member(def, 43)
+	member(def, 44)
+	member(orgA, 45)
+	member(def, 45)
+	require.NoError(t, repo.RemoveMember(ctx, orgA.ID, 45))
+
+	for _, tc := range []struct {
+		name string
+		user int64
+		want *model.Organization
+	}{
+		{"its row of the default organization came first", 42, orgA},
+		{"its row of the default organization came last", 43, orgA},
+		{"the default organization is all it holds", 44, def},
+		{"removed from the organization it joined", 45, def},
+	} {
+		m, err := repo.GetMemberByUserID(ctx, tc.user)
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.want.ID, m.OrgID, tc.name)
+	}
+	_, err := repo.GetMemberByUserID(ctx, 46)
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound, "a member of nothing")
+
+	/* a database with no default organization, as before the first start */
+	bare := newOrgMemberDB(t)
+	require.NoError(t, bare.Create(&model.Organization{Name: "org-b", DisplayName: "B", Status: 1}).Error)
+	require.NoError(t, bare.Create(&model.OrgMember{OrgID: 1, UserID: 7, Role: model.RoleAdmin, JoinedAt: time.Now()}).Error)
+	m, err := NewOrgRepo(bare).GetMemberByUserID(ctx, 7)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), m.OrgID)
+	assert.Equal(t, model.RoleAdmin, m.Role)
+}

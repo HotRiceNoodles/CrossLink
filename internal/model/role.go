@@ -222,6 +222,32 @@ var AdminExclusiveActions = map[string]bool{
 	"debug:clear": true,
 }
 
+// AggregateActions read sums over usage rows — statistics, trends,
+// distributions, DataLens reports, routing statistics — where usage:list reads
+// the rows themselves. A route gated by one of them is an aggregate route.
+var AggregateActions = map[string]bool{
+	"usage:stats":   true,
+	"datalens:view": true,
+	"routing:stats": true,
+}
+
+// ReadsAggregatesOnly reports whether a caller reads aggregates and no rows:
+// it holds one of the AggregateActions and not usage:list. Such a caller reads
+// the whole organization on an aggregate route — the line the built-in
+// summary viewer has always had, drawn by what a role holds rather than by
+// its name (middleware.NoteAggregateRoute).
+func ReadsAggregatesOnly(has func(action string) bool) bool {
+	if has("usage:list") {
+		return false
+	}
+	for action := range AggregateActions {
+		if has(action) {
+			return true
+		}
+	}
+	return false
+}
+
 func IsValidAction(action string) bool {
 	return ValidActions[action]
 }

@@ -27,6 +27,28 @@ func AuthPermDegraded(c *gin.Context) bool {
 	return ok && b
 }
 
+// ctxAggregateReader marks a request that passed the gate of an aggregate
+// route for a caller who reads aggregates and no rows (NoteAggregateRoute).
+const ctxAggregateReader = "aggregate_reader"
+
+// NoteAggregateRoute is called by the action gates once a request is through,
+// with the action its route reads through and a way to ask about the caller's
+// other actions. A caller who reads aggregates and no rows
+// (model.ReadsAggregatesOnly) — the custom role holding usage:stats without
+// usage:list, as the built-in summary viewer does — reads the whole
+// organization on that route instead of one team's share. A route that reads
+// rows never marks the request, so the row scope (keys, usage rows, budgets)
+// is unchanged for that caller. The scope predicates act on the mark only for
+// a caller with an organization; a single-tenant instance has none.
+func NoteAggregateRoute(c *gin.Context, action string, has func(string) bool) {
+	if model.AggregateActions[action] && model.ReadsAggregatesOnly(has) {
+		c.Set(ctxAggregateReader, true)
+	}
+}
+
+// AggregateReader reports whether NoteAggregateRoute marked this request.
+func AggregateReader(c *gin.Context) bool { return c.GetBool(ctxAggregateReader) }
+
 func getRoleID(c *gin.Context) int64 {
 	id, _ := c.Get("role_id")
 	if v, ok := id.(int64); ok {
@@ -73,7 +95,8 @@ func RequireAction(cache *PermissionCache, action string) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if !cache.HasPermission(getRoleID(c), action) {
+		roleID := getRoleID(c)
+		if !cache.HasPermission(roleID, action) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "insufficient permissions"})
 			c.Abort()
 			return
@@ -97,6 +120,7 @@ func RequireAction(cache *PermissionCache, action string) gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		NoteAggregateRoute(c, action, func(a string) bool { return cache.HasPermission(roleID, a) })
 		c.Next()
 	}
 }
@@ -138,6 +162,7 @@ func RequireAnyAction(cache *PermissionCache, actions ...string) gin.HandlerFunc
 				}
 				continue
 			}
+			NoteAggregateRoute(c, action, func(a string) bool { return cache.HasPermission(roleID, a) })
 			c.Next()
 			return
 		}

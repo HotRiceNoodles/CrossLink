@@ -42,6 +42,7 @@ type loginResult struct {
 	OrgID       int64
 	OrgName     string
 	OrgRole     string
+	UsageScope  string
 	Permissions []string
 	Tier        string
 }
@@ -113,6 +114,7 @@ func resolveLoginResponse(c *gin.Context, user *model.User,
 		OrgID:       orgID,
 		OrgName:     orgName,
 		OrgRole:     orgRole,
+		UsageScope:  UsageScopeOf(roleName, orgID, teamID, heldActions(dbActions)),
 		Permissions: perms,
 		Tier:        license.G().CurrentTier(),
 	}, nil
@@ -596,6 +598,7 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 					"org_role":              result.OrgRole,
 					"team_id":               result.TeamID,
 					"team_name":             result.TeamName,
+					"usage_scope":           result.UsageScope,
 					"force_password_change": user.ForcePasswordChange,
 				},
 				"permissions":  result.Permissions,
@@ -731,21 +734,65 @@ func IsSummaryViewer(c *gin.Context) bool {
 
 // SeesWholeOrg returns true for a caller who is not held to one team's rows:
 // the org admin and the summary viewer, who read every row of their
-// organization, and the platform admin, who reads every organization's. It is
+// organization, and the platform admin, who reads every organization's. On a
+// route gated by an aggregate action it also covers a caller who reads
+// aggregates and no rows (middleware.NoteAggregateRoute). It is
 // about which rows are read. Which costs are read is IsAdmin alone — an org
 // admin reads the whole org on the customer-billable basis.
 func SeesWholeOrg(c *gin.Context) bool {
-	return IsAdmin(c) || IsOrgAdmin(c) || IsSummaryViewer(c)
+	return IsAdmin(c) || readsOwnWholeOrg(c)
+}
+
+// readsOwnWholeOrg is the part of the whole-org scope that needs an
+// organization to read across: the org admin and the summary viewer read
+// across theirs whenever they have one, and so does — on a route gated by an
+// aggregate action — a caller who reads aggregates and no rows
+// (middleware.NoteAggregateRoute). An aggregate reader with no organization is
+// held to the team like any member: a single-tenant instance has none, and
+// there the team's share is all a role without usage:list ever read.
+func readsOwnWholeOrg(c *gin.Context) bool {
+	if IsOrgAdmin(c) || IsSummaryViewer(c) {
+		return true
+	}
+	return middleware.AggregateReader(c) && GetOrgID(c) > 0
 }
 
 // ReadsWholeOrg reports whether the caller reads across a whole organization
 // on a surface that scopes by GetOrgID itself, without applyTeamScope: the
-// platform admin everywhere, an org admin or a summary viewer inside their own
-// organization. One with no organization has no rows to scope to, so they read
-// none here — the caller must then take its own empty branch, never an
-// unscoped query.
+// platform admin everywhere, an org admin, a summary viewer or an aggregate
+// reader inside their own organization. One with no organization has no rows
+// to scope to, so they read none here — the caller must then take its own
+// empty branch, never an unscoped query.
 func ReadsWholeOrg(c *gin.Context) bool {
-	return IsAdmin(c) || ((IsOrgAdmin(c) || IsSummaryViewer(c)) && GetOrgID(c) > 0)
+	return IsAdmin(c) || (readsOwnWholeOrg(c) && GetOrgID(c) > 0)
+}
+
+// Usage scopes, as /auth/permissions reports them to the console.
+const (
+	UsageScopeAll  = "all"  // the platform admin: every organization
+	UsageScopeOrg  = "org"  // the whole of the caller's organization
+	UsageScopeTeam = "team" // the caller's team
+	UsageScopeNone = "none" // in no team: nothing to read
+)
+
+// UsageScopeOf names the usage a caller reads on the aggregate routes: the
+// platform admin's is every organization's; an org admin's, the summary
+// viewer's and an aggregate-only reader's is the whole organization; anyone
+// else's is the team's, or nothing when in no team. An org admin or a summary
+// viewer with no organization reads nothing, as on every route. It is the
+// scope of the aggregates only — a route that reads rows (keys, usage rows)
+// keeps scoping an aggregate-only reader to the team.
+func UsageScopeOf(roleName string, orgID, teamID int64, has func(action string) bool) string {
+	orgWide := roleName == model.RoleOrgAdmin || roleName == model.RoleSummaryViewer
+	switch {
+	case roleName == model.RoleAdmin:
+		return UsageScopeAll
+	case orgID > 0 && (orgWide || model.ReadsAggregatesOnly(has)):
+		return UsageScopeOrg
+	case !orgWide && teamID > 0:
+		return UsageScopeTeam
+	}
+	return UsageScopeNone
 }
 
 // isAdminUser checks if a user has the admin role by preloaded Role relation.
@@ -813,9 +860,21 @@ func GetPermissionsHandlerWith(roleRepo *repository.RoleRepo, readiness *Readine
 				"team_name":             teamName,
 				"org_id":                orgID,
 				"org_name":              orgName,
+				"usage_scope":           UsageScopeOf(GetRoleName(c), orgID, teamID, heldActions(dbActions)),
 			},
 		})
 	}
+}
+
+// heldActions reads a role's own action list the way the action gates do
+// (middleware.NoteAggregateRoute): the usage scope is computed off it, not
+// off the list the edition filters.
+func heldActions(actions []string) func(string) bool {
+	held := make(map[string]bool, len(actions))
+	for _, a := range actions {
+		held[a] = true
+	}
+	return func(a string) bool { return held[a] }
 }
 
 func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService, rdb *redis.Client) gin.HandlerFunc {
@@ -1054,6 +1113,7 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 					"org_role":     result.OrgRole,
 					"team_id":      result.TeamID,
 					"team_name":    result.TeamName,
+					"usage_scope":  result.UsageScope,
 				},
 				"permissions":           result.Permissions,
 				"tier":                  result.Tier,

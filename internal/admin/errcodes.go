@@ -41,6 +41,8 @@ const (
 	ErrProjectInUse           = "project_in_use"
 	ErrApplicationInUse       = "application_in_use"
 	ErrFilingMismatch         = "filing_mismatch"
+	// A project's owner must be an active user of its organization.
+	ErrOwnerUnavailable = "owner_unavailable"
 
 	// Budget
 	ErrAlertNotFound         = "alert_not_found"

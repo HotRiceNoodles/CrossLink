@@ -10,6 +10,12 @@ import (
 
 var ErrOrgNotFound = errors.New("organization not found")
 
+// DefaultOrgName names the organization start-up makes an account a member of
+// when it belongs to no other (app.ensureDefaultOrganization) — every account
+// was made one, at every start, until that was narrowed. To a rule asking
+// where an account belongs, it is never "another organization".
+const DefaultOrgName = "default"
+
 type OrgRepo struct {
 	db *gorm.DB
 }
@@ -104,11 +110,20 @@ func (r *OrgRepo) GetMember(ctx context.Context, orgID, userID int64) (*model.Or
 	return &m, nil
 }
 
+// GetMemberByUserID answers the organization an account belongs to — the one
+// its requests run in. A membership of any organization but the default one is
+// that answer; the default one is answered only when the account holds no
+// other, since that is where an account that belongs to none is put. Of
+// several, the oldest.
 func (r *OrgRepo) GetMemberByUserID(ctx context.Context, userID int64) (*model.OrgMember, error) {
 	var m model.OrgMember
 	err := r.db.WithContext(ctx).
-		Where("user_id = ?", userID).
+		Where("user_id = ? AND org_id NOT IN (?)", userID,
+			r.db.WithContext(ctx).Model(&model.Organization{}).Select("id").Where("name = ?", DefaultOrgName)).
 		First(&m).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		err = r.db.WithContext(ctx).Where("user_id = ?", userID).First(&m).Error
+	}
 	if err != nil {
 		return nil, err
 	}
