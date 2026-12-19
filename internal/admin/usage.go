@@ -115,6 +115,9 @@ func applyUsageFiltersSince(query *gorm.DB, c *gin.Context, defaultStart string)
 			query = query.Where("usage_logs.status_code >= 500")
 		case "429":
 			query = query.Where("usage_logs.status_code = 429")
+		case "error":
+			// Dashboard health-band drill-down: every failed row, 4xx and 5xx alike.
+			query = query.Where("usage_logs.status_code >= 400")
 		}
 	}
 	if rt := c.Query("route_type"); rt != "" {

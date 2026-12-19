@@ -276,6 +276,32 @@ func TestUsageList_AllFiltersTogether(t *testing.T) {
 	}
 }
 
+// status=error (dashboard health-band drill-down) matches every failed row,
+// 4xx and 5xx alike — the single-value alternative to switching 4xx/5xx by hand.
+func TestUsageList_StatusErrorFilter(t *testing.T) {
+	t.Parallel()
+	db := setupUsagePricingDB(t)
+	h := NewUsageHandler(db, "", nil)
+	now := time.Now()
+	row := func(status int) model.UsageLog {
+		return model.UsageLog{RouteType: "api", ModelRequested: "m", ModelUsed: "m",
+			InputTokens: 10, OutputTokens: 2, Cost: 0.01, BillableCost: 0.01,
+			Currency: "CNY", StatusCode: status, CreatedAt: now}
+	}
+	rows := []model.UsageLog{row(200), row(400), row(429), row(502)}
+	require.NoError(t, db.Create(&rows).Error)
+
+	w := doGet(t, "/admin/api/usage?status=error", h.List)
+	var resp struct {
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, 3)
+	for _, r := range resp.Data {
+		assert.GreaterOrEqual(t, r["status_code"].(float64), 400.0)
+	}
+}
+
 // A failing aggregate must surface as an error, not as a zeroed report that reads
 // like "no traffic" — the unchecked scans used to answer 200 with zeros or [].
 func TestUsageAggregates_QueryFailure_Is500NotEmptySuccess(t *testing.T) {
