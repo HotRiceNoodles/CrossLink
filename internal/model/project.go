@@ -24,12 +24,18 @@ type Project struct {
 	BudgetPeriod string  `gorm:"size:16;not null;default:'monthly'" json:"budget_period"`
 	// TokenQuotaLimit caps the tokens (input + output) the project may use in
 	// one TokenQuotaPeriod; 0 means no cap. Independent of the money budget.
-	TokenQuotaLimit  int64          `gorm:"not null;default:0" json:"token_quota_limit"`
-	TokenQuotaPeriod string         `gorm:"size:16;not null;default:'monthly'" json:"token_quota_period"`
-	CreatedByID      int64          `gorm:"not null" json:"created_by_id"`
-	CreatedAt        time.Time      `gorm:"not null" json:"created_at"`
-	UpdatedAt        time.Time      `gorm:"not null" json:"updated_at"`
-	DeletedAt        gorm.DeletedAt `json:"-" gorm:"index"`
+	TokenQuotaLimit  int64  `gorm:"not null;default:0" json:"token_quota_limit"`
+	TokenQuotaPeriod string `gorm:"size:16;not null;default:'monthly'" json:"token_quota_period"`
+	// OwnerUserID is the user responsible for the project: a register entry
+	// the console shows and nothing more. It takes no part in authorization,
+	// attribution or quotas. On write the owner must be an active user of the
+	// project's organization; an account disabled or deleted afterwards leaves
+	// the id in place, and the list still names it. NULL = no owner named.
+	OwnerUserID *int64         `gorm:"index:idx_projects_owner,where:owner_user_id IS NOT NULL" json:"owner_user_id"`
+	CreatedByID int64          `gorm:"not null" json:"created_by_id"`
+	CreatedAt   time.Time      `gorm:"not null" json:"created_at"`
+	UpdatedAt   time.Time      `gorm:"not null" json:"updated_at"`
+	DeletedAt   gorm.DeletedAt `json:"-" gorm:"index"`
 }
 
 func (Project) TableName() string { return "projects" }
