@@ -379,6 +379,34 @@ func fetchSubstituteDollar(q string) string {
 	return b.String()
 }
 
+// invariantNoise is the drift migrateOrCheckInvariant tolerates before it
+// reports budget != settled + resv + shadow.
+const invariantNoise = 0.01
+
+// counterAheadOfParts returns by how much the enforcement counter exceeds
+// settled + resv + shadow. Every F1' script moves the counter together with
+// its parts, so a positive excess beyond the invariant's noise can only come
+// from a writer that raises the counter alone (see calibrateTarget). The four
+// keys are read in ONE command: a torn read across a live settle would
+// mistake (cost - estimate) for an external raise.
+func (s *BudgetCalibrationService) counterAheadOfParts(ctx context.Context, scope, tid, pk string) (float64, error) {
+	vals, err := s.rdb.MGet(ctx,
+		fmt.Sprintf("budget:%s:%s:%s", scope, tid, pk),
+		budgetSettledKey(scope, tid, pk),
+		budgetResvKey(scope, tid, pk),
+		budgetShadowKey(scope, tid, pk),
+	).Result()
+	if err != nil {
+		return 0, err
+	}
+	num := func(i int) float64 {
+		v, _ := vals[i].(string)
+		f, _ := strconv.ParseFloat(v, 64)
+		return f
+	}
+	return num(0) - num(1) - num(2) - num(3), nil
+}
+
 // calibrateTarget calibrates ONE (scope,id,pk) with a consistent per-page
 // snapshot and crash-atomic apply (v3 review):
 //   - pages of rows (keyset by id, 5000/page, NO total limit) come from ONE
@@ -463,6 +491,34 @@ func (s *BudgetCalibrationService) calibrateTarget(ctx context.Context, token, s
 		// budgetset is the evidence key: reserves never write it, every
 		// settle/convergence does.
 		b3Class = s.rdb.Exists(ctx, budgetSettledKey(scope, tid, pk)).Val() == 1
+	}
+	if !b3Class {
+		// Raised outside this service — the commercial overlay's
+		// single-target calibration and budget-request approval move the
+		// enforcement counter up to the ledger SUM and write nothing else
+		// (overlay/admin/budget.go budgetRaiseOnlyScript); the legacy
+		// budget-only writers (ReportUsage / AdjustBudget: playground, video
+		// tasks) leave the same footprint. The counter already carries rows
+		// that hold no proof, so the near pass would re-claim them — or the
+		// far increment would count them — ON TOP of the raise (seen live
+		// 2026-12-17: budget 580 against a 540 ledger, INVARIANT DRIFT, never
+		// healed because every write is raise-only). Every F1' script moves
+		// the counter together with its parts (budget == settled + resv +
+		// shadow after each atomic step), so a counter AHEAD of its parts by
+		// more than the invariant's noise is exactly that footprint. Such a
+		// round takes the absolute path: settled rises to the round's SUM,
+		// budget only ever rises (to SUM + resv + shadow — the external raise
+		// ignores live reservations), and the rows inside the ceiling get
+		// their proofs, so the next normal round finds nothing to re-claim.
+		ahead, aerr := s.counterAheadOfParts(ctx, scope, tid, pk)
+		if aerr != nil {
+			return 0, fmt.Errorf("counter check: %w", aerr)
+		}
+		if ahead > invariantNoise {
+			b3Class = true
+			slog.Warn("budget calibration: enforcement counter ahead of settled+resv+shadow — absolute round (raised outside the calibration)",
+				"scope", scope, "id", id, "ahead", ahead)
+		}
 	}
 	if b3Class {
 		qc, qcc := context.WithTimeout(ctx, 30*time.Second)
@@ -1207,7 +1263,7 @@ func (s *BudgetCalibrationService) migrateOrCheckInvariant(ctx context.Context, 
 	if drift < 0 {
 		drift = -drift
 	}
-	if drift > 0.01 {
+	if drift > invariantNoise {
 		slog.Warn("budget calibration: INVARIANT DRIFT budget != settled+resv+shadow (corruption signal; settled-vs-DB audit applies; replay-repair per decision-packages §A.2-impl)",
 			"key", bKey, "budget", b, "settled", st, "resv", rv, "shadow", sh, "drift", drift)
 	}
