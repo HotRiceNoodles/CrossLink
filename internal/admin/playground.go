@@ -354,6 +354,8 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 				// prompt-cache and reasoning counters the row is settled on (subsets of input / output)
 				"cache_read_tokens": cacheRead, "cache_creation_tokens": cacheCreation,
 				"reasoning_tokens": chatExtra.ReasoningTokens,
+				// Same priced cost the usage row / org budget is settled on
+				"cost": cc.Cost,
 			},
 			"latency_ms": latencyMs,
 			"fallback":   playgroundFallback(result),
@@ -608,8 +610,15 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	if outputTokens == 0 && outputEstimate > 0 {
 		outputTokens = outputEstimate
 	}
-	// Send usage metadata before [DONE]
 	latencyMs := time.Since(start).Milliseconds()
+	// Price before the usage event so the console shows the same number the
+	// usage row / org budget is settled on (cache discounts included).
+	cc := playgroundCacheCostWithTTL(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h)
+	// The budget middleware charges this number, so the org budget and the
+	// usage row agree (it would otherwise price the tokens at list).
+	c.Set("cost", cc.Cost)
+
+	// Send usage metadata before [DONE]
 	usageData, _ := json.Marshal(map[string]any{
 		"type": "usage",
 		"data": map[string]any{
@@ -622,6 +631,8 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			"cache_read_tokens":     cacheRead,
 			"cache_creation_tokens": cacheCreation,
 			"reasoning_tokens":      reasoningTokens,
+			// Same priced cost the usage row / org budget is settled on
+			"cost": cc.Cost,
 		},
 	})
 	fmt.Fprintf(c.Writer, "data: %s\n\n", usageData)
@@ -633,10 +644,6 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 
 	c.Set("input_tokens", inputTokens)
 	c.Set("output_tokens", outputTokens)
-	cc := playgroundCacheCostWithTTL(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h)
-	// The budget middleware charges this number, so the org budget and the
-	// usage row agree (it would otherwise price the tokens at list).
-	c.Set("cost", cc.Cost)
 
 	sessionID := c.GetHeader("X-Session-ID")
 	teamID := c.GetInt64("team_id")
