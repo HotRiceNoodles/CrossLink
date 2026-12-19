@@ -701,11 +701,22 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 // once per cycle — two separate statements would zero each other's columns.
 // Idempotent whole-window replacement (replaceWindow), same 3-day self-heal
 // window as aggregateDaily.
+//
+// Unlike the usage fold, the window takes today's partial day as well: a
+// day-granularity usage query reads the current day from the hourly table
+// (repository.preAggSource), and the tool rollup has no hourly table — a
+// call made today would stay invisible until tomorrow. The partial day is
+// rewritten on every cycle and comes out whole the next day, while it is
+// still inside the look-back.
 func (s *DataLensAggregatorService) aggregateToolDaily(ctx context.Context) error {
 	now := time.Now().UTC()
-	dayEnd := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	const toolLookbackDays = 3
-	dayStart := dayEnd.Add(-toolLookbackDays * 24 * time.Hour)
+	dayStart := today.Add(-toolLookbackDays * 24 * time.Hour)
+	// A bound a day ahead falls in tomorrow in whatever session time zone the
+	// days are cut in, and dayWindow selects the days before the day of its
+	// end bound — today included.
+	dayEnd := now.Add(24 * time.Hour)
 
 	sql, args := s.buildToolDailySQL(dayStart, dayEnd)
 	t0 := time.Now()

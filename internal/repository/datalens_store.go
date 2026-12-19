@@ -439,6 +439,37 @@ var toolMetricDefs = map[string]metricDef{
 	},
 }
 
+// toolMetricOrder is the order the catalog lists the tool metrics in: the
+// call counters first, then the tool-lifecycle counters.
+var toolMetricOrder = []string{
+	"mcp_calls", "mcp_errors", "mcp_blocked", "mcp_avg_duration",
+	"tool_first_seen", "tool_changed", "tool_disappeared",
+}
+
+// ToolMetricInfo is one line of the tool-metric catalog: the key a query asks
+// for, and how a client shows the column.
+type ToolMetricInfo struct {
+	Key    string `json:"key"`
+	Label  string `json:"label"`
+	Format string `json:"format,omitempty"`
+}
+
+// ToolMetricCatalog lists the metrics the tool rollup answers to, in a fixed
+// order. It is what GET /admin/api/datalens/dimensions hands out under
+// tool_metrics: the tool dimension carries this registry of its own, and the
+// usage metrics listed beside it are rejected with it.
+func ToolMetricCatalog() []ToolMetricInfo {
+	out := make([]ToolMetricInfo, 0, len(toolMetricOrder))
+	for _, k := range toolMetricOrder {
+		d, ok := toolMetricDefs[k]
+		if !ok {
+			continue
+		}
+		out = append(out, ToolMetricInfo{Key: k, Label: d.Label, Format: d.Format})
+	}
+	return out
+}
+
 // isToolQuery reports whether the query touches the tool rollup table:
 // a "tool" dimension/filter, or any tool metric.
 func isToolQuery(p *QueryParams) bool {

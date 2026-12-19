@@ -22,8 +22,9 @@ func TestAggregatorToolDailyRollup(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	// Seed inside a COMPLETE day: the rollup window is [today-3d 00:00, today
-	// 00:00) — today's partial day is excluded, same semantics as daily_metrics.
+	// Seed inside a COMPLETE day, yesterday: the rollup window is [today-3d,
+	// today) for whole days, and takes today's partial day as well (checked at
+	// the end of this test).
 	seedTime := time.Now().UTC().AddDate(0, 0, -1)
 
 	// Clean stale test data (also covers the rollup + both source tables).
@@ -119,6 +120,21 @@ func TestAggregatorToolDailyRollup(t *testing.T) {
 			assert.Equal(t, int64(2), r.McpCalls)
 		}
 	}
+
+	// Today's partial day is in the window as well: a usage query reads the
+	// current day from the hourly table, the tool rollup has none, so a call
+	// made now has to be in the rollup now. The day is the database's own
+	// (date_trunc in the session time zone), like the rollup cuts it.
+	require.NoError(t, db.Exec(`
+		INSERT INTO mcp_tool_call_logs (org_id, request_id, server_id, server_name, tool_name, method,
+		                                input_size, output_size, duration, status, api_key_id, team_id, created_at)
+		VALUES (?, 'r-today', 1, 'fs', 'today_only', 'tools/call', 0, 0, 10, 1, 42, 0, now())`, testOrgID).Error)
+	require.NoError(t, svc.AggregateOnce(ctx))
+	var todayCalls int64
+	require.NoError(t, db.Raw(`
+		SELECT mcp_calls FROM datalens_tool_daily_metrics
+		WHERE org_id = ? AND tool_name = 'mcp/fs/today_only' AND day_bucket = date_trunc('day', now())`, testOrgID).Scan(&todayCalls).Error)
+	assert.Equal(t, int64(1), todayCalls, "a call made today is rolled up the same day")
 }
 
 // insertMCPLogs seeds mcp_tool_call_logs (partitioned table, raw SQL) at the
