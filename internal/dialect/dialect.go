@@ -2,9 +2,11 @@ package dialect
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -100,8 +102,8 @@ type DBConfig struct {
 //   - PrepareStmt: the hot paths (usage-log insert, budget/rate-limit reads,
 //     aggregator SQL) run a bounded set of fixed-shape statements; caching
 //     their prepared statements removes a parse/plan round trip each.
-//   - Logger: GORM's default, except that a "record not found" answer is not
-//     an error line — see newGormLogger.
+//   - Logger: GORM's default, except that a "record not found" answer or a
+//     write a unique index refuses is not an error line — see newGormLogger.
 //
 // PrepareStmt safety: migrations run through golang-migrate's own connection,
 // not this handle, so they never populate or invalidate the statement cache.
@@ -120,20 +122,62 @@ func gormRuntimeConfig() *gorm.Config {
 }
 
 // newGormLogger is GORM's default logger — failed statements and queries slower
-// than 200ms go to the writer, nothing below warn — with one difference: a
-// statement that answers "record not found" is not logged as an error. Lookups
-// that are allowed to come back empty are routine here (the outbound allowlist
-// that was never configured, a member without a team, the rotation watcher's
-// key row) and each miss wrote an error line; on a walked two-replica instance
-// all 359 database error lines were such misses. A slow miss is still reported
-// as a slow query.
+// than 200ms go to the writer, nothing below warn — with two differences: a
+// statement that answers "record not found" is not logged as an error, and
+// neither is a write a unique index refuses.
+//
+// Lookups that are allowed to come back empty are routine here (the outbound
+// allowlist that was never configured, a member without a team, the rotation
+// watcher's key row) and each miss wrote an error line; on a walked two-replica
+// instance all 359 database error lines were such misses. A slow miss is still
+// reported as a slow query.
+//
+// A refused duplicate is how a 409 is made — the channel or user of a name
+// that is taken, a member added twice — and the handler answers it without
+// another word; on a walked instance four such answers were the only error
+// lines left. A duplicate nobody asked for is still reported: by the handler
+// that could not answer it, with what it was doing.
 func newGormLogger(w io.Writer) gormlogger.Interface {
-	return gormlogger.New(log.New(w, "\r\n", log.LstdFlags), gormlogger.Config{
+	return quietOnDuplicate{gormlogger.New(log.New(w, "\r\n", log.LstdFlags), gormlogger.Config{
 		SlowThreshold:             200 * time.Millisecond,
 		LogLevel:                  gormlogger.Warn,
 		IgnoreRecordNotFoundError: true,
 		Colorful:                  true,
-	})
+	})}
+}
+
+// quietOnDuplicate traces everything as the logger under it does, except a
+// statement refused by a unique index: that one is traced as if it had not
+// failed, so a slow duplicate is still reported as a slow query.
+type quietOnDuplicate struct {
+	gormlogger.Interface
+}
+
+func (l quietOnDuplicate) LogMode(level gormlogger.LogLevel) gormlogger.Interface {
+	return quietOnDuplicate{Interface: l.Interface.LogMode(level)}
+}
+
+func (l quietOnDuplicate) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	if isDuplicateKey(err) {
+		err = nil
+	}
+	l.Interface.Trace(ctx, begin, fc, err)
+}
+
+// isDuplicateKey reports a write a unique index refused, recognised the way
+// the handlers recognise it (admin.isDuplicateNameErr, which this package
+// cannot import): PostgreSQL and KingbaseES end the message with
+// "(SQLSTATE 23505)" in every locale, SQLite — the tests — says
+// "UNIQUE constraint failed".
+func isDuplicateKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "23505") || strings.Contains(msg, "UNIQUE constraint")
 }
 
 // applyPoolOverrides copies non-zero config pool settings over the dialect's
