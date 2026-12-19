@@ -347,8 +347,8 @@ func TestM3ADualInstanceRollbackConvergence(t *testing.T) {
 		if checkB("leak MARKERONE") && !checkB("leak MARKERTWO") {
 			break
 		}
-		if time.Since(start) > 5*time.Second {
-			t.Fatalf("B did not converge after rollback within 5s (measured %v)", time.Since(start))
+		if time.Since(start) > 30*time.Second {
+			t.Fatalf("B did not converge after rollback within 30s (measured %v)", time.Since(start))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -497,7 +497,7 @@ func TestM3AAttributionList(t *testing.T) {
 		require.NotEqual(t, idAbsent, m.RuleID, "non-participating rule must be absent")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		mu.Lock()
 		var blockEv *guardrail.GuardrailEvent

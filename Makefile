@@ -15,13 +15,14 @@ build:
 run:
 	go run ./cmd/server
 
-# 测试分层（2026-11-20 提速）：默认 `make test` 只跑单元层——重型验收件由
-# env 门控自动跳过（BEHAVIOR_G0_EVAL / BEHAVIOR_PERF_TEST / KB_POISON_*）。
-# CI（.github/workflows/test.yml）= test-ci + test-e2e，master 另跑 test-g0-eval。
+# 与 CI（.github/workflows/ci.yml 的 Test job）保持同一条命令：coverage atomic
+# 插桩会拖慢执行、放大时序敏感测试的负载，本地必须用相同口径验证，
+# "本地过 = CI 过" 才成立。重型验收件由 env 门控自动跳过
+# （BEHAVIOR_G0_EVAL / BEHAVIOR_PERF_TEST / KB_POISON_*）。
 test:
-	go test ./...
+	go test ./... -coverprofile=coverage.out -covermode=atomic
 
-# CI 口径：禁缓存 + 乱序（失败日志带 -shuffle=<seed> 复现种子）。
+# 更严的本地口径：禁缓存 + 乱序（失败日志带 -shuffle=<seed> 复现种子）。
 test-ci:
 	go test -count=1 -shuffle=on -timeout 25m ./internal/... ./pkg/... ./cmd/...
 

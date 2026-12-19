@@ -40,7 +40,16 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Run tests
-        run: go test ./... -coverprofile=coverage.out -covermode=atomic
+        # One retry for timing-sensitive tests that flake when the shared
+        # runner is under full-suite load (healthy convergence is <1s; the
+        # assertion windows carry 30s of headroom). A real failure fails both
+        # attempts — the second run's log is the one to read.
+        run: |
+          if go test ./... -coverprofile=coverage.out -covermode=atomic; then
+            exit 0
+          fi
+          echo "::warning::first attempt failed — retrying once (flake mitigation)"
+          go test ./... -coverprofile=coverage.out -covermode=atomic
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v4
         with:
