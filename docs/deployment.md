@@ -59,6 +59,32 @@ Without caps the kernel OOM-killer chooses its own victim when the box
 fills — usually postgres. Benchmark reference (2C/1.6GB): the gateway
 peaked at 306MiB while holding 3000 concurrent streams.
 
+### Frontend image: prerendered public pages
+
+The frontend image prerenders `/home` and `/login` at build time, so search
+engines and AI crawlers that do not execute JavaScript still read the landing
+page and the project's brand facts.
+
+- The build stage installs Chromium from the Debian archive and always runs on
+  the build machine's native architecture; `dist/` is architecture-neutral, so
+  arm64 images reuse it.
+- If no browser is available (`pnpm build` on a machine without Chrome), the
+  build prints `[prerender] skipped` and still succeeds — the two pages are then
+  served as the plain SPA shell. Point `PRERENDER_BROWSER_PATH` at a browser
+  executable to opt back in. Building the frontend from source needs Node 22.12+
+  for the prerender step.
+- If a public page comes out not indexable, the build **fails** with
+  `[prerender] rejected`. That is a code regression, not an environment problem.
+- nginx answers `/home` and `/login` with a 301 to `/home/` and `/login/`
+  (`try_files $uri $uri/ /index.html`). That is expected; those are the canonical
+  URLs. The redirect carries a relative `Location` (`absolute_redirect off` in
+  `frontend-proxy.conf`), so the browser keeps the scheme and host it used. The
+  container listens on plain :80; with nginx's default absolute redirect it would
+  send visitors to `http://…` even on an HTTPS deployment.
+- `--platform=$BUILDPLATFORM` needs BuildKit, the default since Docker 23.
+- Check a deployment with `curl -sL https://<host>/home | grep -c data-prerendered`
+  — the output should be `1`.
+
 ### Backups
 
 All state lives in two places: the `pgdata` volume (users, keys, providers,

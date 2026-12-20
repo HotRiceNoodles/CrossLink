@@ -1,5 +1,12 @@
-FROM node:24-slim AS build
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+# The build stage always runs on the build machine's native architecture
+# (--platform=$BUILDPLATFORM): dist/ is architecture-neutral, so arm64 images
+# reuse it instead of launching a browser under QEMU emulation.
+FROM --platform=$BUILDPLATFORM node:24-slim AS build
+# chromium: headless browser for prerendering the public pages at build time.
+# Installed from the Debian archive on purpose — no download from Google's
+# storage, which is unreachable on restricted networks.
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates chromium && rm -rf /var/lib/apt/lists/*
+ENV PRERENDER_BROWSER_PATH=/usr/bin/chromium
 ARG FRONTEND_REPO_REF=main
 RUN git clone --depth 1 --branch ${FRONTEND_REPO_REF} \
     https://github.com/HotRiceNoodles/CrossLink-UI-Standard.git /app
