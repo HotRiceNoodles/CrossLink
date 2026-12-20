@@ -7,6 +7,10 @@ FROM --platform=$BUILDPLATFORM node:24-slim AS build
 # storage, which is unreachable on restricted networks.
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates chromium && rm -rf /var/lib/apt/lists/*
 ENV PRERENDER_BROWSER_PATH=/usr/bin/chromium
+# This image is expected to ship the prerendered pages, so a skipped prerender
+# (browser crash, page never rendered) fails the build instead of silently
+# producing an image whose landing page is an empty shell.
+ENV PRERENDER_STRICT=1
 ARG FRONTEND_REPO_REF=main
 RUN git clone --depth 1 --branch ${FRONTEND_REPO_REF} \
     https://github.com/HotRiceNoodles/CrossLink-UI-Standard.git /app

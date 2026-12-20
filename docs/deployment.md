@@ -189,6 +189,10 @@ page and the project's brand facts.
   for the prerender step.
 - If a public page comes out not indexable, the build **fails** with
   `[prerender] rejected`. That is a code regression, not an environment problem.
+- The frontend image sets `PRERENDER_STRICT=1`, so inside its Docker build a
+  skipped prerender fails the build too: the image is expected to carry the
+  prerendered pages, and a browser crash would otherwise ship an empty landing
+  page unnoticed. Builds from source keep the lenient behaviour above.
 - nginx answers `/home` and `/login` with a 301 to `/home/` and `/login/`
   (`try_files $uri $uri/ /index.html`). That is expected; those are the canonical
   URLs. The redirect carries a relative `Location` (`absolute_redirect off` in
