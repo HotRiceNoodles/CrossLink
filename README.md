@@ -1,327 +1,208 @@
 <div align="center">
 
-<img src="imgs/CrossLinkBanner.png" alt="CrossLink Banner">
+<img src="imgs/crosslink.svg" alt="CrossLink" width="100%">
 
-<br/>
+[English](README.md) · [中文](README_zh.md) · [한국어](README_ko.md) · [العربية](README_ar.md)
 
-<img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go Version">
-<img src="https://goreportcard.com/badge/github.com/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Go Report Card">
-<img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge" alt="License">
-<img src="https://img.shields.io/badge/PRs-Welcome-brightgreen?style=for-the-badge" alt="PRs Welcome">
+[![CI](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg)](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink)](https://github.com/HotRiceNoodles/CrossLink/releases)
+[![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
 
-<br/>
+# CrossLink · Self-hosted AI gateway
 
-<img src="https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg?style=for-the-badge" alt="CI">
-<img src="https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Latest Release">
-<img src="https://img.shields.io/github/stars/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Stars">
-<img src="https://img.shields.io/github/discussions/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Discussions">
+Keep your OpenAI or Anthropic SDK when you switch providers. CrossLink translates requests and handles failover. Manage API keys, usage and MCP tool permissions from one dashboard.
 
-<br/>
-<br/>
-
-# CrossLink
-
-### One Gateway. Every Model. Zero Lock-in.
-
-**OpenAI & Anthropic Compatible LLM API Gateway**
-
-[English](README.md) | [中文](README_zh.md) | [العربية](README_ar.md) | [한국어](README_ko.md)
-
-A unified proxy with bidirectional protocol translation, error-classified
-failover, an MCP gateway with per-tool RBAC, pluggable guardrails, and a built-in
-admin dashboard, for OpenAI, Anthropic, Azure, DeepSeek, Qwen, Ollama, and any
-OpenAI-compatible provider.
-
-[Get Started](#quick-start) · [Migrate](#migrate-in-minutes) · [Why CrossLink](#why-crosslink) · [Highlights](#highlights) · [Performance](#performance) · [Docs](docs/README.md) · [Sponsor](#sponsors)
+**[Quick start](#quick-start) · [Local demo](#local-demo) · [Connect a provider](#connect-a-provider) · [Migrate an SDK](#migrate-an-sdk) · [Docs](docs/README.md)**
 
 </div>
 
----
+## Why CrossLink
 
-## Quick Start
+| What you need | How CrossLink handles it |
+|---|---|
+| Call DeepSeek from the Anthropic SDK | Translate between OpenAI Chat Completions and Anthropic Messages in both directions, including streams and tool calls. |
+| Keep serving requests during a rate limit | Map several providers to one model. Rate limits and exhausted quotas trigger different cooldowns. Response headers show when the gateway switched providers. |
+| Give teams different sets of tools | Allow or deny individual MCP tools by key, team or role and audit calls. |
+| Catch credentials in prompts | Configure guardrails per model to block, mask or log matches. |
+| Track spend and latency | Inspect request volume, token usage, cost, time to first token and error rate in the dashboard. |
 
-### One Script, One Gateway (Docker Compose)
+Connect OpenAI, Anthropic, Azure OpenAI, DeepSeek, Qwen, Ollama and other OpenAI-compatible services.
+
+<p align="center">
+  <img src="imgs/Dashboard.png" alt="CrossLink dashboard with usage, cost and latency metrics" width="840">
+</p>
+
+## Quick start
+
+Use a local Linux terminal with Git, Bash, curl, Docker Engine 23+ and Docker Compose v2. Check that `docker info` works and **port 80 is free**. Compose runs PostgreSQL and Redis for you.
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
 bash scripts/install.sh
+curl -fsS http://localhost/health
 ```
 
-The script runs the environment checks, builds/pulls the images, performs the
-one-time init, and brings up the gateway, dashboard, PostgreSQL, and Redis.
-When it finishes, everything is served from one entry point at
-`http://localhost` (port 80).
+Accept the default `docker` deployment and set database and Redis passwords. Leave the admin password blank to generate one. Expect `{"status":"ok"}` from the health check. Sign in to the [dashboard](http://localhost) as `admin` with `ADMIN_PASSWORD` from the repository’s `.env` and change the password when prompted.
 
-**Prerequisites:** Docker and Docker Compose (non-root users: `sudo usermod -aG
-docker $USER` then re-login, or prefix the commands with `sudo`), **or** Go 1.22+
-to build from source. PostgreSQL 14+ (or KingbaseES) and Redis 7+ are only
-needed when running outside Compose.
+> Back up `.env` securely. A lost `ENCRYPTION_KEY` cannot be recovered. The stack publishes HTTP on host port 80. Use a trusted environment and [configure HTTPS](docs/deployment.md#reverse-proxy) before opening access.
 
-> **Database support:** PostgreSQL 14+ and KingbaseES are first-class, fully
-> migrated backends. MySQL and SQLite are **experimental** — their migration
-> sets stop at the initial schema and are suitable for evaluation only.
+**Choose one path below**, then [send your first request](#send-your-first-request). Run all commands in the same Bash session from the repository root.
 
-> **No provider key yet?** Enable zero-cost demo mode (mock providers + a demo
-> key drive the public `/demo` page) — see [Demo mode](#demo-mode).
+### Local demo
 
-<p align="center">
-  <img src="imgs/Dashboard.png" alt="Admin dashboard overview" width="720">
-</p>
-<p align="center"><em>The admin dashboard: request volume, cost, token usage, latency, error rate, and model distribution at a glance.</em></p>
-
-### Make Your First Request
-
-Create an API key in the admin dashboard (`http://localhost`), then:
+No provider account required. Run this once on a fresh install. OpenSSL generates a demo key restricted to `mock-gpt4` and `mock-sonnet`. Requests go through the gateway without calling a paid upstream.
 
 ```bash
-curl http://localhost/v1/chat/completions \
-  -H "Authorization: Bearer cl-your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-chat",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
+export CROSSLINK_MODEL=mock-gpt4
+demo_token=$(openssl rand -hex 24) &&
+export CROSSLINK_API_KEY="cl-demo-$demo_token" &&
+printf '\nDEMO_ENABLED=true\nDEMO_API_KEY=%s\n' "$CROSSLINK_API_KEY" >> .env &&
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --wait
 ```
 
-**OpenAI SDK (Python)**
+If these settings already exist in `.env`, reuse them instead of appending duplicates. Once ready, [send a request](#send-your-first-request) or open the [demo page](http://localhost/demo).
+
+### Connect a provider
+
+1. In the [dashboard](http://localhost), open **Providers**.
+2. Add or edit a provider. For DeepSeek, choose `OpenAI Compatible`, enter `https://api.deepseek.com/v1` and the key issued by DeepSeek, then enable the provider.
+3. Add a model under that provider. Set **Model Name** to `team-chat`, the name your app will use. Set **Provider Model** to a model ID available to your account, such as `deepseek-chat`. Save and enable the model.
+4. Under **API Keys**, create and copy a gateway key. If you restrict access, allow `team-chat` and OpenAI. Allow Anthropic too if you plan to try both SDKs.
+
+<details>
+<summary>View the model mapping form</summary>
+
+![View the model mapping form](imgs/Provider.png)
+
+</details>
+
+Paste your **gateway key** at the prompt. Input stays hidden. Keep the provider key in the dashboard. Live requests may incur charges.
+
+```bash
+export CROSSLINK_MODEL=team-chat
+export CROSSLINK_API_KEY
+read -rs -p 'CrossLink API key: ' CROSSLINK_API_KEY && echo
+```
+
+### Send your first request
+
+```bash
+curl -sS http://localhost/v1/chat/completions \
+  -H "Authorization: Bearer $CROSSLINK_API_KEY" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<JSON
+{
+  "model": "$CROSSLINK_MODEL",
+  "messages": [{"role": "user", "content": "Hello!"}]
+}
+JSON
+```
+
+Look for a reply in `choices[0].message.content`. The default demo returns this text.
+
+```text
+[Mock] Model: mock-gpt4. Received 1 messages. This is a simulated response.
+```
+
+<details>
+<summary>Troubleshoot the first request</summary>
+
+- **Connection failed** — check for a port 80 conflict, inspect the services and logs below, then retry `/health`.
+- **401 or 403** — check the gateway key in this terminal and its model and protocol permissions.
+- **Model unavailable or upstream error** — match `CROSSLINK_MODEL` to the public model name, then check the upstream ID, credentials and quota.
+- **Login failed** — `ADMIN_PASSWORD` seeds the first login only. After a password change the database is authoritative. Editing `.env` will not reset it.
+
+```bash
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml ps
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --tail=80 gateway
+```
+
+</details>
+
+## Migrate an SDK
+
+Both examples reuse the environment variables above. Try calling the same DeepSeek-backed `team-chat` model from each SDK to see protocol translation in action.
+
+| SDK | `base_url` | HTTP |
+|---|---|---|
+| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
+| Anthropic | `http://localhost` | `POST /v1/messages` |
+
+<details>
+<summary>OpenAI · Python</summary>
+
+```bash
+python -m pip install openai
+```
 
 ```python
+import os
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost/v1",
-    api_key="cl-your-api-key"
-)
-
+client = OpenAI(base_url="http://localhost/v1", api_key=os.environ["CROSSLINK_API_KEY"])
 response = client.chat.completions.create(
-    model="deepseek-chat",
-    messages=[{"role": "user", "content": "Hello!"}]
+    model=os.environ["CROSSLINK_MODEL"],
+    messages=[{"role": "user", "content": "Hello!"}],
 )
 print(response.choices[0].message.content)
 ```
 
-**Anthropic SDK (Python)** — note the `deepseek-chat` model on the Anthropic endpoint:
-that's CrossLink translating Anthropic → OpenAI → DeepSeek behind the scenes.
+</details>
+
+<details>
+<summary>Anthropic · Python</summary>
+
+```bash
+python -m pip install anthropic
+```
 
 ```python
-import anthropic
+import os
+from anthropic import Anthropic
 
-client = anthropic.Anthropic(
-    base_url="http://localhost",
-    api_key="cl-your-api-key"
+client = Anthropic(base_url="http://localhost", api_key=os.environ["CROSSLINK_API_KEY"])
+response = client.messages.create(
+    model=os.environ["CROSSLINK_MODEL"],
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Hello!"}],
 )
-
-message = client.messages.create(
-    model="deepseek-chat",
-    max_tokens=1024,
-    messages=[{"role": "user", "content": "Hello!"}]
-)
-print(message.content[0].text)
-```
-
-**Claude Code** — point the CLI at CrossLink with two environment variables, and
-every routed model speaks the Anthropic protocol. No Anthropic account required:
-DeepSeek, Qwen, Ollama, or OpenAI models answer `/v1/messages` like native
-Claude models.
-
-```bash
-export ANTHROPIC_BASE_URL=http://localhost
-export ANTHROPIC_AUTH_TOKEN=cl-your-api-key
-claude
-```
-
-### Other Ways to Start
-
-<details>
-<summary><b>Manual Docker Compose install</b> — the three steps the script does for you</summary>
-
-A one-time `crosslink init` generates every secret (admin password, JWT secret,
-encryption key, gateway auth key) into a `.env` the compose file reads — the
-gateway refuses to boot on default credentials, so don't skip it:
-
-```bash
-# 1. Build the gateway image
-docker build -f deployments/docker/Dockerfile -t crosslink:local .
-
-# 2. One-time init: interactive; writes .env, prints the generated secrets.
-docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env
-
-# 3. Start everything (builds the frontend on first run)
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-Back up `.env`: it holds the master encryption key, which is **unrecoverable
-if lost**.
-
-</details>
-
-<details>
-<summary><b>China network</b> — accelerator clone and CN Dockerfiles</summary>
-
-Clone through an accelerator
-(`git clone https://gh-proxy.com/https://github.com/HotRiceNoodles/CrossLink.git`)
-and build with the CN Dockerfiles (Go/npm mirrors pre-configured):
-
-```bash
-docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
-# then steps 2 and 3 as above, with the CN frontend Dockerfile for step 3:
-export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-If pulls of base images (`golang`, `node`, `postgres`, ...) time out, configure
-a registry mirror in `/etc/docker/daemon.json` first. Full notes in
-[Deployment](docs/deployment.md).
-
-</details>
-
-<a id="demo-mode"></a>
-<details>
-<summary><b>Demo mode</b> — try CrossLink with zero upstream spend</summary>
-
-Mock providers (models `mock-sonnet` / `mock-gpt4`) and an embedded demo key
-power a public `/demo` try page:
-
-```bash
-echo "DEMO_ENABLED=true" >> .env
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-The demo API key is generated automatically and logged at startup
-(`docker compose logs gateway | grep 'demo api key'`); set `DEMO_API_KEY`
-in `.env` to pin your own.
-
-</details>
-
-<details>
-<summary><b>Developer quick start</b> — build from the checkout</summary>
-
-The dev variant builds straight from the checkout with no `.env` — but the
-gateway then still requires real credentials via environment (see above):
-
-```bash
-docker compose -f deployments/docker-compose.dev.yaml up --build
+print(response.content[0].text)
 ```
 
 </details>
 
+**Keeping existing clients?** Map their existing model names first. To preserve client keys, import up to 100 at a time in the dashboard and scope them by model and protocol. Switch `base_url` on one client, verify a request, then migrate the remaining traffic.
+
+## Explore CrossLink
+
+- [Routing and failover](docs/routing-and-failover.md) · Compare weighted, round-robin, latency and cost strategies. Trace provider switches with `x-crosslink-fallback-*` headers.
+- [Model mapping](docs/model-mapping.md) · Change upstreams while keeping model names stable for your apps.
+- [MCP gateway](docs/mcp-gateway.md) · Register servers, discover tools, assign permissions and audit calls.
+- [API reference](docs/api-reference.md) · Inspect request formats, errors and the [local OpenAPI spec](http://localhost/openapi.json). Community includes Responses in the Playground. The public `/v1/responses` route requires a commercial edition.
+- [Deployment](docs/deployment.md) · Manual installation, mirrors, native builds (Go 1.26.2+), GM cryptography and scaling. See also [architecture](docs/architecture.md) and the [changelog](CHANGELOG.md).
+
 <details>
-<summary><b>Build from source</b></summary>
+<summary>View the MCP dashboard and gateway architecture</summary>
 
-```bash
-git clone https://github.com/HotRiceNoodles/CrossLink.git
-cd CrossLink
-cp configs/config.example.yaml configs/config.yaml
-# Edit config.yaml with your database and Redis settings
-make build
-./bin/crosslink
-```
+![MCP](imgs/MCP.png)
 
-Running from source, the gateway listens on `:8080` — swap
-`http://localhost:8080` into the examples above.
+![CrossLink](imgs/Architecture.png)
 
 </details>
-
----
-
-## Migrate in Minutes
-
-Switching to a gateway usually means re-issuing keys and touching every client
-config. CrossLink doesn't:
-
-- **Import your existing keys as-is** — paste your current OpenAI / Anthropic /
-  Gemini / Azure keys into the admin dashboard (batch import, up to 100 per
-  run); the key strings stay byte-identical, no re-issue, no forced rotation
-- **Clients change one line** — point `base_url` at CrossLink and you're done
-- **Re-runnable by design** — duplicate detection across active, disabled, and
-  rotated keys means re-running the import never creates chaos
-- **Revoke on your schedule** — each imported key remembers its vendor, so
-  after cutover you know exactly which old-platform key to revoke; imported
-  keys are never force-rotated meanwhile
-- **Scoped from day one** — optional per-key model allowlists and protocol
-  restriction (OpenAI-only / Anthropic-only) applied during import, so an
-  imported key is never over-privileged
-
-Migrating from a raw-key setup or another gateway, the path is the same: bring
-the provider keys over unchanged, switch the client `base_url`, and clean up
-the old platform when convenient.
-
----
-
-## Why CrossLink?
-
-Every LLM provider has a different API format, auth mechanism, and feature set.
-Adapting your code for each one is tedious, error-prone, and locks you in.
-
-CrossLink is a **universal adapter** between your application and any LLM provider:
-
-- **One endpoint**: Your code talks to a single API in either OpenAI or Anthropic format
-- **Any provider**: Requests are routed to OpenAI, Anthropic, Azure, DeepSeek, Qwen,
-  Ollama, or any OpenAI-compatible service
-- **Bidirectional translation**: Full streaming SSE conversion between OpenAI,
-  Anthropic, and the OpenAI Responses API, including tool use and extended thinking
-- **Resilient by classification**: Failover isn't blind retry. Errors are classified as
-  persistent (quota/billing — one strike, long cooldown) or transient (rate limit —
-  threshold-based), so retries go where they can actually succeed
-- **Observable routing**: Every response carries `x-crosslink-fallback-*` headers, and a
-  routing-stats API shows configured-vs-actual traffic distribution so you can see drift
-
-**Typical use cases:**
-
-- Unify many providers behind one endpoint and one set of client credentials
-- Run Anthropic-protocol clients (Claude Code, the Anthropic SDKs) against any
-  model — including non-Anthropic ones
-- Migrate off a raw-key or existing-gateway setup without touching clients
-  ([Migrate in Minutes](#migrate-in-minutes))
-- Centralize MCP tool access with per-tool RBAC and audit logs
-- Deploy fully offline / in 信创 environments (GM national cryptography, no
-  external captcha or telemetry dependencies)
-
-**How it compares to a typical OpenAI-compatible gateway:**
-
-| | CrossLink | Typical gateways |
-|---|---|---|
-| Streaming translation, OpenAI ↔ Anthropic ↔ Responses | ✅ all directions, state machine | OpenAI format in/out only |
-| Failover | Error-classified + circuit breakers | Blind retry / HTTP-code based |
-| MCP gateway with per-tool RBAC | ✅ | Rare |
-| Migration with existing keys | ✅ import as-is, clients change only `base_url` | Re-issue gateway keys |
-| GM national crypto (SM2/SM3/SM4) + air-gapped | ✅ incl. HMAC-SM3 JWT | — |
-| Built-in admin dashboard + playground | ✅ | Varies |
-
----
-
-## Highlights
-
-- **Bidirectional streaming translation** — OpenAI ↔ Anthropic ↔ Responses API via a real
-  state machine (not request-level rewrites): thinking blocks, partial-JSON tool args,
-  token counting mid-stream. → [Architecture](docs/architecture.md)
-- **Zero-key migration** — import existing provider keys unchanged; clients only switch
-  `base_url`. → [Migrate in Minutes](#migrate-in-minutes)
-- **Error-classified failover** — DB-backed rule table distinguishes persistent vs.
-  transient failures; half-open single-flight probing prevents stampedes when a flaky
-  provider returns. → [Routing & Failover](docs/routing-and-failover.md)
-- **MCP gateway with per-tool RBAC** — transport abstraction, tool discovery with
-  singleflight caching, encrypted credentials, allow/deny lists scoped by key, team, or
-  role. → [MCP Gateway](docs/mcp-gateway.md)
-- **Guardrails as a plugin registry** — any engine (regex, external API, future ML) via
-  `RegisterEngine`; block / log / mask actions, per-model config, fail-open or
-  fail-closed. → [Architecture](docs/architecture.md)
-- **Routing transparency & self-healing counters** — `x-crosslink-fallback-*` headers,
-  a routing-distribution API, and per-(provider, model) concurrency/RPM limits via
-  Redis Lua with a TTL heartbeat — a crashed process can't leave a provider stuck "busy".
-- **GM national crypto + air-gapped ready** — SM2/SM3/SM4 mode (including HMAC-SM3 JWT
-  signing) and a self-hosted slider CAPTCHA. No reCAPTCHA/hCaptcha dependency — deploys
-  fully offline for 信创 compliance. → [Deployment](docs/deployment.md)
-
----
 
 ## Performance
+
+On a 2 vCPU, 1.6 GB host with tuned Nginx settings, the stack recorded **100% success at 3,000 concurrent streaming users** and 97.9% at 5,000. These counts measure concurrent users, not requests per second.
+
+<details>
+<summary>View both configurations and peak resource usage</summary>
 
 Measured on a real deployment (2026-12; 2 vCPU / 1.6GB cloud box running the
 full Docker Compose stack — gateway, nginx, PostgreSQL, Redis):
 
-**Default config** (nginx `worker_connections=1024`):
+**Baseline** (nginx `worker_connections=1024`):
 
 | Simultaneous streaming users | Success | Gateway peak |
 |---|---|---|
@@ -337,168 +218,60 @@ full Docker Compose stack — gateway, nginx, PostgreSQL, Redis):
 | 3000 | 100% | 95% of one core / 306MiB |
 | 5000 | 97.9% | ceiling: gateway auth layer (Redis/DB lookups) |
 
-\* Latency figures at high levels include the load generator itself (thousands
-of threads over the public internet) — treat them as relative only.
+</details>
 
----
+## Upgrading
 
-## Features
+One script updates an existing install. It backs up the configuration before a
+backend change, switches the image, waits for health, and puts the previous
+version back if the new one fails to start:
 
-### Core Gateway
+| Command | Action |
+|---|---|
+| `bash scripts/upgrade.sh --check` | is there a newer commit? (no changes) |
+| `bash scripts/upgrade.sh --status` | what is installed, what is recorded |
+| `bash scripts/upgrade.sh` | frontend + backend |
+| `bash scripts/upgrade.sh --frontend` | dashboard only |
+| `bash scripts/upgrade.sh --backend` | gateway only |
+| `bash scripts/upgrade.sh --rollback` | back to the previous versions |
+| `bash scripts/upgrade.sh --recover-env` | rebuild a damaged `.env` from the running containers |
 
-- **Dual Protocol**: `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) with
-  automatic bidirectional translation, streaming included
-- **Multi-Provider**: OpenAI, Anthropic, Azure OpenAI, DeepSeek, Qwen, Moonshot, Ollama,
-  and any OpenAI-compatible provider
-- **Intelligent Routing**: 6 strategies: weighted random, round-robin, least latency,
-  least cost, least busy, and canary deployment
-- **Automatic Failover**: Multi-provider fallback chains with circuit breakers, configurable
-  retry policies (exponential/fixed/linear backoff), and error classification
-- **Response Caching**: Redis-based caching with per-model TTL, gzip compression, and
-  cache key isolation per user
-- **Video Generation**: `POST /v1/videos` with status polling and content download,
-  routed through the same fallback chain as chat
-- **Prompt Templates**: Curated template catalog managed at `/admin/api/templates`;
-  key holders discover them via `GET /v1/templates` (metadata + ready-to-use curl examples)
+<details>
+<summary>Exit codes, backups and rollback</summary>
 
-<p align="center">
-  <img src="imgs/Provider.png" alt="Provider and model configuration" width="720">
-</p>
-<p align="center"><em>Provider & model configuration: weight, priority, pricing, and routing strategy per model.</em></p>
+- **Check first:** `--check` compares the deployed commit with upstream's
+  head in about a second and builds nothing. Exit codes: `0` up to date,
+  `10` update available, `2` cannot tell. When there is nothing new, a plain
+  upgrade returns immediately — no build, no restart.
+- **Fetch the code before upgrading.** A local build compiles what is on
+  disk; if the tree is behind upstream the script stops (exit `3`) and tells
+  you to `git pull` instead of rebuilding the old code as a "new" version.
+- **Nothing else changes.** An upgrade replaces images only — passwords,
+  API keys, `.env` and the data volumes are left as they are.
+- **`.env` is checked first.** It is the one file that cannot be regenerated
+  (lose `ENCRYPTION_KEY` and stored provider secrets are undecipherable), so
+  every command verifies it is complete and the key is well-formed, and
+  refuses — changing nothing — if it is not. If it was damaged by a bad
+  edit or an interrupted write, `--recover-env` rebuilds it from the running
+  containers, which still hold the last good values; it never prints them.
+- **Downtime:** the frontend is swapped with a brief connection blip. The
+  backend is a single replica, so its restart is a short outage (in-flight
+  streams are drained first). If it does not become healthy, the previous
+  image is restored automatically and the failed start is saved to
+  `backups/` so the cause can be read afterwards.
+- **Backups** are written to `backups/` before a backend switch (newest five
+  are kept), because a new version may run database migrations at startup.
+  The dump holds every table's structure and the data of all configuration
+  tables (users, providers, keys, rules), but not the data of high-volume
+  tables such as `usage_logs` — so its time and size stay the same however
+  much traffic the gateway has served. Restoring it recovers configuration;
+  keep a scheduled full dump for history. `CROSSLINK_BACKUP_MODE=full` takes
+  a complete dump instead, and `CROSSLINK_NO_BACKUP=1` skips the backup.
+- **One install per host.** Two stacks would share the image tags and
+  switch each other's images; the script detects this and refuses.
 
-### Security & Control
-
-- **Rate Limiting**: Per-key RPM/TPM limits with global concurrency control (2000)
-- **RBAC**: Role-based access control for providers, models, API keys, and MCP
-- **Budget Enforcement**: Per-key and per-team budget limits enforced at the gateway with
-  automatic circuit breaking (budget management console: Enterprise)
-- **Guardrails**: Built-in engines (keyword filter, content length, credential-leak
-  detection with an auto-seeded default rule) plus a pluggable `RegisterEngine` registry;
-  block / log / mask actions, admin CRUD, per-model config
-- **Scoped PATs**: Personal access tokens for CI / machine access with read-only usage,
-  budget, and health APIs
-- **SSRF Protection**: Dialer- and redirect-level guards on outbound provider calls
-- **Crypto Flexibility**: Standard (SHA-256/RSA/AES) or Chinese national cryptography (SM3/SM2/SM4)
-
-### Observability
-
-- **Usage Analytics**: Token usage, cost tracking (including tiered image pricing and
-  per-key price multipliers), latency metrics, cache hit rates, and fallback/retry counts
-  per request
-- **Prometheus Metrics**: Built-in metrics endpoint for monitoring
-- **OpenTelemetry**: Distributed tracing support
-- **Structured Logging**: JSON logging with request context
-- **Bundled OpenAPI Spec**: `/openapi.json` served out of the box for Postman import and
-  SDK codegen
-
-### MCP Gateway
-
-- **Model Context Protocol**: HTTP/SSE transport, tool discovery with caching, health checks
-- **Permission Management**: Per-principal tool access control (allow/deny by key, team, or role)
-- **Call Logging**: Comprehensive tool call logging with monthly partitioning and auto-cleanup
-
-<p align="center">
-  <img src="imgs/MCP.png" alt="MCP server management" width="720">
-</p>
-<p align="center"><em>MCP server management: registry with transport types (HTTP/SSE/stdio), health status, and per-server configuration.</em></p>
-
-### Operations
-
-- **Vue 3 Admin Dashboard**: Built-in web UI for providers, models, keys, usage, and MCP
-  management ([CrossLink-UI-Standard](https://github.com/HotRiceNoodles/CrossLink-UI-Standard))
-- **Admin Playground**: Test chat, streaming, image generation, TTS / transcription,
-  video, and the Responses API from the dashboard, through the real fallback chain
-- **Zero-Cost Demo Mode**: Optional mock provider + embedded demo key power a public
-  `/demo` try page with no upstream spend
-- **Multi-Instance**: Redis Pub/Sub for provider registry sync and distributed round-robin
-- **Graceful Shutdown**: 5-phase drain: in-flight SSE streams → HTTP shutdown → worker flush →
-  background goroutine cancellation → DB cleanup
-- **One-Command Deploy**: Docker Compose spins up gateway, frontend, PostgreSQL, and Redis in one command
-
----
-
-## Architecture
-
-<p align="center">
-  <img src="imgs/Architecture.png" alt="CrossLink Architecture" width="720">
-</p>
-
-```
-Client → Auth/RBAC/RateLimit → Route Resolver → FallbackEngine → Provider Adapter → Upstream LLM
-```
-
-See [Architecture](docs/architecture.md) for the request flow, the streaming translator
-state machine, the fallback engine's timeout budgeting, and the 5-phase graceful shutdown.
-
----
-
-## API
-
-The gateway exposes OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and
-Anthropic-compatible (`/v1/messages`) endpoints, video generation at
-`/v1/videos`, and the MCP gateway at `/mcp/:server`. A bundled, importable
-OpenAPI spec is served at `/openapi.json` — import it into Postman or generate
-an SDK from it. The full reference, including request/response shapes, error
-codes, and the `x-crosslink-fallback-*` response headers, is in
-[docs/api-reference.md](docs/api-reference.md).
-
----
-
-## Configuration
-
-All configuration lives in `configs/config.yaml` (see
-[`configs/config.example.yaml`](configs/config.example.yaml) for every key).
-Every value can be overridden with environment variables using the `CL_` prefix
-(e.g., `CL_DATABASE_HOST`, `CL_REDIS_PORT`). The essentials:
-
-```yaml
-database:            # PostgreSQL / KingbaseES
-  host: localhost
-  port: 5432
-  user: crosslink
-  password: crosslink
-  dbname: crosslink
-
-redis:
-  host: localhost
-  port: 6379
-
-admin:
-  username: admin
-  password: changeme
-  jwt_secret: "change-me-to-a-random-secret"
-
-crypto:
-  mode: standard    # standard (SHA-256/RSA/AES) or gm (SM3/SM2/SM4)
-```
-
-Providers are seeded from `configs/providers.yaml` on first run:
-
-```yaml
-providers:
-  - name: deepseek
-    adapter_type: openai_compatible
-    base_url: https://api.deepseek.com/v1
-    api_key: ${DEEPSEEK_API_KEY}
-    models:
-      - name: deepseek-chat
-        provider_model: deepseek-chat
-```
-
----
-
-## Deployment
-
-First-time deployments go through the quick-start init flow (see above);
-subsequent updates:
-
-```bash
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --build   # Production
-```
-
-On China networks, build the gateway image with `deployments/docker/Dockerfile.cn`
-and export `FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn`
-(Go/npm mirrors pre-configured).
+On China networks the images are built with the CN Dockerfiles by default
+(Go/npm mirrors pre-configured); `CROSSLINK_CN=0` selects the standard ones.
 
 Also included: production-ready Nginx config (TLS, security headers, SSE streaming)
 at `deployments/nginx/`, a Caddyfile for automatic HTTPS, a systemd unit, and a
@@ -506,34 +279,10 @@ dedicated GM (SM2/SM3/SM4) deployment with GmSSL/Nginx + TLCP at `deployments/gm
 
 → See [Deployment](docs/deployment.md) for all options and multi-instance scaling notes.
 
----
-
-## Documentation
-
-- [Architecture](docs/architecture.md) — request flow, translator state machine, fallback engine
-- [Routing & Failover](docs/routing-and-failover.md) — strategies, circuit breaker, error classification
-- [MCP Gateway](docs/mcp-gateway.md) — transport, per-tool RBAC, encrypted credentials
-- [API Reference](docs/api-reference.md) — full endpoint reference
-- [Deployment](docs/deployment.md) — all deployment variants
-- [Changelog](CHANGELOG.md) — release history
-
----
+</details>
 
 ## Roadmap
 
-CrossLink is under active development. Current focus:
-
-- [x] Provider guardrails with health-aware routing
-- [x] Routing-distribution observability (`/admin/api/routing/stats`)
-- [x] Self-healing concurrency counters (TTL heartbeat)
-- [x] OpenAI Responses API translation (stream + non-stream) — engine + playground in
-  Community; the public `/v1/responses` route ships with commercial editions
-- [x] Self-hosted slider CAPTCHA (air-gapped ready)
-- [x] Community guardrail engines (keyword / length / credential detection) with admin CRUD
-- [x] Built-in admin playground (chat, image, audio, video, Responses)
-- [x] Zero-cost demo mode (mock provider + public `/demo` page)
-- [x] Bundled OpenAPI spec at `/openapi.json`
-- [x] Zero-key migration: import existing provider keys as-is
 - [ ] Provider guard alert rules (Enterprise) — in progress
 - [ ] Expanded guardrail engine ecosystem (ML-based classifiers)
 - [ ] Multi-team budgets and audit (Enterprise)

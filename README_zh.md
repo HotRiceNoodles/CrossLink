@@ -1,311 +1,208 @@
 <div align="center">
 
-<img src="imgs/CrossLinkBanner_zh.png" alt="CrossLink 横幅">
+<img src="imgs/crosslink.svg" alt="CrossLink" width="100%">
 
-<br/>
+[English](README.md) · [中文](README_zh.md) · [한국어](README_ko.md) · [العربية](README_ar.md)
 
-<img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go 版本">
-<img src="https://goreportcard.com/badge/github.com/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Go Report Card">
-<img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge" alt="许可证">
-<img src="https://img.shields.io/badge/PRs-Welcome-brightgreen?style=for-the-badge" alt="欢迎 PR">
+[![CI](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg)](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink)](https://github.com/HotRiceNoodles/CrossLink/releases)
+[![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
 
-<br/>
+# CrossLink · 自托管 AI 网关
 
-<img src="https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg?style=for-the-badge" alt="CI">
-<img src="https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink?style=for-the-badge" alt="最新版本">
-<img src="https://img.shields.io/github/stars/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Stars">
-<img src="https://img.shields.io/github/discussions/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Discussions">
+用现有的 OpenAI 或 Anthropic SDK 调用不同供应商的模型。CrossLink 负责协议转换和故障转移，你可以在同一个后台管理 API 密钥、用量和 MCP 工具权限。
 
-<br/>
-<br/>
-
-# CrossLink 搭桥
-
-### 一个网关，调度全球最强模型，零厂商锁定
-
-**OpenAI & Anthropic 兼容 LLM API 网关**
-
-[English](README.md) | [中文](README_zh.md) | [العربية](README_ar.md) | [한국어](README_ko.md)
-
-真·双向协议翻译、错误分类容灾、带 per-tool RBAC 的 MCP 网关、可插拔护栏、内置
-管理后台——覆盖 OpenAI、Anthropic、Azure、DeepSeek、通义千问、Ollama 及任意
-OpenAI 兼容供应商。
-
-[快速开始](#快速开始) · [分钟级迁移](#分钟级迁移) · [为什么选择](#为什么选择-crosslink) · [核心亮点](#核心亮点) · [性能](#性能) · [文档](docs/README.md) · [赞助](#赞助)
+**[快速开始](#快速开始) · [本地 Demo](#本地-demo) · [接入真实模型](#接入真实模型) · [SDK 迁移](#sdk-迁移) · [文档](docs/README.md)**
 
 </div>
 
----
+## 为什么选择 CrossLink
+
+| 你想做什么 | CrossLink 如何处理 |
+|---|---|
+| 用 Anthropic SDK 调用 DeepSeek | 在 OpenAI Chat Completions 和 Anthropic Messages 之间双向转换，包括流式输出和工具调用。 |
+| 上游限流时继续服务 | 为同一个模型配置多个供应商。临时限流和额度耗尽采用不同的冷却策略，客户端可以从响应头查看切换结果。 |
+| 让不同团队使用不同工具 | 按密钥、团队或角色设置 MCP 工具白名单和黑名单，保留调用记录。 |
+| 防止误发密钥 | 为模型配置内容护栏，检测请求中的凭据，按规则拦截、脱敏或记录。 |
+| 了解费用和延迟来自哪里 | 在管理后台查看请求量、Token 消耗、费用、首 Token 延迟和错误率。 |
+
+支持 OpenAI、Anthropic、Azure OpenAI、DeepSeek、通义千问、Ollama 和其他兼容 OpenAI 的服务。
+
+<p align="center">
+  <img src="imgs/Dashboard_zh.png" alt="CrossLink 管理后台的用量、费用和延迟概览" width="840">
+</p>
 
 ## 快速开始
 
-### 一条脚本，启动整个网关（Docker Compose）
+在本机 Linux 终端准备好 Git、Bash、curl、Docker Engine 23+ 和 Docker Compose v2。确认 `docker info` 可用且 **80 端口空闲**。Compose 会一起启动 PostgreSQL 和 Redis。
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
 bash scripts/install.sh
+curl -fsS http://localhost/health
 ```
 
-脚本会完成环境检查、镜像构建/拉取、一次性初始化，并启动网关、管理后台、
-PostgreSQL 和 Redis。启动完成后，所有服务统一入口：`http://localhost`
-（端口 80）。
+安装时选择默认的 `docker`，设置数据库和 Redis 密码，管理员密码留空可自动生成。看到 `{"status":"ok"}` 表示网关已就绪。打开 [管理后台](http://localhost)，首次登录使用 `admin` 和仓库根目录 `.env` 中的 `ADMIN_PASSWORD`，按提示修改密码。
 
-**前置要求**：Docker 与 Docker Compose（非 root 用户先 `sudo usermod -aG docker
-$USER` 并重新登录，或命令前加 `sudo`）；或 Go 1.22+ 源码编译。Compose 之外
-运行时才需要 PostgreSQL 14+（或 KingbaseES）与 Redis 7+。
+> 妥善备份 `.env`，其中的 `ENCRYPTION_KEY` 丢失后无法恢复。默认入口使用 HTTP 并发布到主机的 80 端口。请在受信任的环境中试用，对外开放前配置 [HTTPS](docs/deployment.md#reverse-proxy)。
 
-> **数据库支持等级**：PostgreSQL 14+ 与 KingbaseES 为一级支持（迁移完整）。
-> MySQL 和 SQLite 为**实验性**支持——迁移只到初始 schema，仅供评估使用。
+**下面两条路径任选其一**，然后在同一个 Bash 终端[发起第一次请求](#发起第一次请求)。以下命令都在仓库根目录执行。
 
-> **还没有供应商 Key？** 开启零成本 Demo 模式（mock 供应商 + Demo Key 驱动
-> 公开的 `/demo` 体验页）——见 [Demo 模式](#demo-模式)。
+### 本地 Demo
 
-<p align="center">
-  <img src="imgs/Dashboard_zh.png" alt="管理总览" width="720">
-</p>
-<p align="center"><em>管理总览：请求量、成本、Token 用量、延迟、错误率与模型分布一目了然。</em></p>
+没有供应商密钥也能试用。在全新安装上执行一次以下命令，用 OpenSSL 生成仅允许访问 `mock-gpt4` 和 `mock-sonnet` 的 Demo 密钥。模拟请求经过网关，不调用付费上游。
+
+```bash
+export CROSSLINK_MODEL=mock-gpt4
+demo_token=$(openssl rand -hex 24) &&
+export CROSSLINK_API_KEY="cl-demo-$demo_token" &&
+printf '\nDEMO_ENABLED=true\nDEMO_API_KEY=%s\n' "$CROSSLINK_API_KEY" >> .env &&
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --wait
+```
+
+如果 `.env` 已有这两项，请沿用已有配置，避免重复追加。服务就绪后直接[发送请求](#发起第一次请求)，也可打开 [Demo 页面](http://localhost/demo)。
+
+### 接入真实模型
+
+1. 登录 [管理后台](http://localhost)，进入 **供应商管理**。
+2. 新增或编辑一个供应商。例如，选择 `OpenAI Compatible`，将 DeepSeek 的 API 地址设为 `https://api.deepseek.com/v1`，填入供应商签发的密钥并启用。
+3. 在该供应商下新增模型。**模型名称**填 `team-chat`，这是应用调用的名称。**供应商模型**填账号可用的上游模型 ID，例如 `deepseek-chat`。保存并启用模型。
+4. 进入 **API 密钥**，创建网关密钥并复制。若限制了模型和协议，请允许 `team-chat` 和 OpenAI。要试用下方两个 SDK，请同时允许 Anthropic。
+
+<details>
+<summary>查看后台的模型映射表单</summary>
+
+![查看后台的模型映射表单](imgs/Provider_zh.png)
+
+</details>
+
+在终端运行以下命令，提示时粘贴刚创建的**网关密钥**，输入时不会回显。供应商密钥只填在后台。真实请求可能产生费用。
+
+```bash
+export CROSSLINK_MODEL=team-chat
+export CROSSLINK_API_KEY
+read -rs -p 'CrossLink API key: ' CROSSLINK_API_KEY && echo
+```
 
 ### 发起第一次请求
 
-在管理后台（`http://localhost`）创建 API Key，然后：
-
 ```bash
-curl http://localhost/v1/chat/completions \
-  -H "Authorization: Bearer cl-your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-chat",
-    "messages": [{"role": "user", "content": "你好！"}]
-  }'
+curl -sS http://localhost/v1/chat/completions \
+  -H "Authorization: Bearer $CROSSLINK_API_KEY" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<JSON
+{
+  "model": "$CROSSLINK_MODEL",
+  "messages": [{"role": "user", "content": "Hello!"}]
+}
+JSON
 ```
 
-**OpenAI SDK（Python）**
+成功时，JSON 的 `choices[0].message.content` 中会有回复。使用 Demo 时，默认内容如下。
+
+```text
+[Mock] Model: mock-gpt4. Received 1 messages. This is a simulated response.
+```
+
+<details>
+<summary>没有收到回复？按现象排查</summary>
+
+- **无法连接**：确认端口 80 没有被占用，检查下方服务状态和日志，再请求 `/health`。
+- **401 或 403**：确认当前终端已设置网关密钥，且密钥允许所选模型和协议。
+- **找不到模型或上游报错**：检查 `CROSSLINK_MODEL` 是否与后台的模型名称一致，再核对供应商模型 ID、密钥和余额。
+- **登录失败**：`ADMIN_PASSWORD` 仅用于初始化。改密后以数据库为准，修改 `.env` 不会重置密码。
+
+```bash
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml ps
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --tail=80 gateway
+```
+
+</details>
+
+## SDK 迁移
+
+两个示例都复用上一步的环境变量。试着用 Anthropic SDK 请求映射到 DeepSeek 的 `team-chat`，观察同一个模型如何用两种协议返回结果。
+
+| SDK | `base_url` | HTTP |
+|---|---|---|
+| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
+| Anthropic | `http://localhost` | `POST /v1/messages` |
+
+<details>
+<summary>OpenAI · Python</summary>
+
+```bash
+python -m pip install openai
+```
 
 ```python
+import os
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost/v1",
-    api_key="cl-your-api-key"
-)
-
+client = OpenAI(base_url="http://localhost/v1", api_key=os.environ["CROSSLINK_API_KEY"])
 response = client.chat.completions.create(
-    model="deepseek-chat",
-    messages=[{"role": "user", "content": "你好！"}]
+    model=os.environ["CROSSLINK_MODEL"],
+    messages=[{"role": "user", "content": "Hello!"}],
 )
 print(response.choices[0].message.content)
 ```
 
-**Anthropic SDK（Python）**——注意这里在 Anthropic 端点上用了 `deepseek-chat`：
-CrossLink 在背后完成了 Anthropic → OpenAI → DeepSeek 的翻译链路。
+</details>
+
+<details>
+<summary>Anthropic · Python</summary>
+
+```bash
+python -m pip install anthropic
+```
 
 ```python
-import anthropic
+import os
+from anthropic import Anthropic
 
-client = anthropic.Anthropic(
-    base_url="http://localhost",
-    api_key="cl-your-api-key"
+client = Anthropic(base_url="http://localhost", api_key=os.environ["CROSSLINK_API_KEY"])
+response = client.messages.create(
+    model=os.environ["CROSSLINK_MODEL"],
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Hello!"}],
 )
-
-message = client.messages.create(
-    model="deepseek-chat",
-    max_tokens=1024,
-    messages=[{"role": "user", "content": "你好！"}]
-)
-print(message.content[0].text)
-```
-
-**Claude Code**——两个环境变量把 CLI 指向 CrossLink，之后所有路由模型都说
-Anthropic 协议。无需 Anthropic 账号：DeepSeek、通义千问、Ollama、OpenAI 的
-模型都能像原生 Claude 模型一样应答 `/v1/messages`。
-
-```bash
-export ANTHROPIC_BASE_URL=http://localhost
-export ANTHROPIC_AUTH_TOKEN=cl-your-api-key
-claude
-```
-
-### 其它启动方式
-
-<details>
-<summary><b>手动 Docker Compose 部署</b>——脚本替你做的那三步</summary>
-
-首次部署先跑一次 `crosslink init`：交互式生成全部密钥（管理员密码、JWT
-secret、加密主钥、gateway auth key）写入 `.env`，compose 会自动读取——网关
-检测到默认凭据会拒绝启动，这一步不能省：
-
-```bash
-# 1. 构建 gateway 镜像
-docker build -f deployments/docker/Dockerfile -t crosslink:local .
-
-# 2. 一次性初始化：交互式问答，生成 .env 并打印密钥
-docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env
-
-# 3. 启动全部服务（首次会构建前端）
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-**务必备份 `.env`**：里面的加密主钥（ENCRYPTION_KEY）**一旦丢失无法恢复**。
-
-</details>
-
-<details>
-<summary><b>国内网络</b>——加速 clone 与 CN 版 Dockerfile</summary>
-
-clone 走加速镜像
-（`git clone https://gh-proxy.com/https://github.com/HotRiceNoodles/CrossLink.git`），
-并使用 CN 版 Dockerfile 构建（预配置 Go/npm 国内镜像）：
-
-```bash
-docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
-# 之后同上面第 2、3 步，第 3 步换用 CN 前端 Dockerfile：
-export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-若拉取基础镜像（`golang`、`node`、`postgres` 等）超时，先在
-`/etc/docker/daemon.json` 配置 registry mirror。完整说明见
-[部署文档](docs/deployment.md)。
-
-</details>
-
-<a id="demo-模式"></a>
-<details>
-<summary><b>Demo 模式</b>——零上游开销体验 CrossLink</summary>
-
-Mock 供应商（模型 `mock-sonnet` / `mock-gpt4`）+ 内置 Demo Key，驱动公开的
-`/demo` 体验页：
-
-```bash
-echo "DEMO_ENABLED=true" >> .env
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-Demo API Key 会自动生成并在启动日志中打印
-（`docker compose logs gateway | grep 'demo api key'`）；也可在 `.env` 里
-设置 `DEMO_API_KEY` 固定为自己的值。
-
-</details>
-
-<details>
-<summary><b>开发者快速开始</b>——从当前检出直接构建</summary>
-
-dev 变体直接从仓库检出构建、无需 `.env`——但网关仍需通过环境变量提供
-真实凭据（见上文）：
-
-```bash
-docker compose -f deployments/docker-compose.dev.yaml up --build
+print(response.content[0].text)
 ```
 
 </details>
 
+**迁移已有应用**时，先把应用原有的模型名映射到上游，再切换 `base_url`。如需保留客户端密钥，可在后台批量导入现有密钥（每次最多 100 条），限制可用模型和协议。先验证一条请求，再逐步切换流量。
+
+## 深入了解
+
+- [路由与容灾](docs/routing-and-failover.md) · 比较加权随机、轮询、最低延迟、最低成本等策略，使用 `x-crosslink-fallback-*` 响应头排查切换。
+- [模型映射](docs/model-mapping.md) · 为应用保留稳定的模型名，在网关侧切换或增加上游。
+- [MCP 网关](docs/mcp-gateway.md) · 注册服务、发现工具、配置调用权限和审计。
+- [API 参考](docs/api-reference.md) · 查看请求格式、错误码及[本机 OpenAPI 定义](http://localhost/openapi.json)。社区版可在 Playground 体验 Responses，公开的 `/v1/responses` 路由属于商业版。
+- [部署与配置](docs/deployment.md) · 手动安装、国内镜像、源码构建（Go 1.26.2+）、国密及多实例部署。另见[架构设计](docs/architecture.md)和[更新日志](CHANGELOG.md)。
+
 <details>
-<summary><b>源码编译</b></summary>
+<summary>查看 MCP 管理后台和网关架构图</summary>
 
-```bash
-git clone https://github.com/HotRiceNoodles/CrossLink.git
-cd CrossLink
-cp configs/config.example.yaml configs/config.yaml
-# 编辑 config.yaml，填入数据库和 Redis 连接信息
-make build
-./bin/crosslink
-```
+![MCP](imgs/MCP_zh.png)
 
-源码运行时网关监听 `:8080`——请把下文示例中的地址换成 `http://localhost:8080`。
+![CrossLink](imgs/Architecture_zh.png)
 
 </details>
-
----
-
-## 分钟级迁移
-
-上网关通常意味着重新签发一批密钥、改一遍所有客户端配置。CrossLink 不用：
-
-- **现有密钥原样导入**——把现有的 OpenAI / Anthropic / Gemini / Azure 密钥粘贴
-  到管理后台（批量导入，单次最多 100 条）；密钥字符串逐字节不变，不重签、
-  不强制轮换
-- **客户端只改一行**——把 `base_url` 指向 CrossLink 即可
-- **天生可重跑**——对活跃、被禁用、已轮换的密钥全程查重，重跑导入向导
-  永远不会制造混乱
-- **旧平台想什么时候吊销就什么时候吊销**——每把导入密钥都记住了自己的
-  厂商来源，切换完成后该去哪吊销一目了然；在此之前导入密钥永不被强制轮换
-- **导入即收敛权限**——导入时可选按 Key 的模型白名单与协议限制（仅 OpenAI /
-  仅 Anthropic），导入的密钥从一开始就不会权限过大
-
-无论从裸密钥直连还是从其它网关迁移，路径都一样：把供应商密钥原样搬过来、
-切换客户端 `base_url`，旧平台等方便时再清理。
-
----
-
-## 为什么选择 CrossLink？
-
-每家 LLM 供应商的 API 格式、认证方式、功能特性各不相同。
-每接入一个新模型，就要重写一遍适配代码——既繁琐又容易出错，还让你被厂商牢牢锁死。
-
-CrossLink 充当你应用与任意 LLM 供应商之间的**万能转接头**：
-
-- **统一入口** — 你的代码只需对接一个 API，OpenAI 或 Anthropic 格式任选
-- **任意供应商** — 请求被智能路由到 OpenAI、Anthropic、Azure、DeepSeek、通义千问、
-  Ollama 或任何 OpenAI 兼容服务
-- **真·双向翻译** — OpenAI、Anthropic、OpenAI Responses API 三者之间完整的流式
-  SSE 转换，覆盖 Tool Use 与 Extended Thinking
-- **按错误分类容灾** — 故障转移不是盲目重试。错误被分为持久性（配额/计费——一票
-  出局、长冷却）与瞬时性（限流——阈值触发），重试只花在能成功的地方
-- **路由可观测** — 每个响应都带 `x-crosslink-fallback-*` 头，路由统计 API 展示
-  配置权重与实际流量的偏差，漂移一眼可见
-
-**典型使用场景：**
-
-- 把多家供应商统一到一个入口、一套客户端凭据之后
-- 让 Anthropic 协议客户端（Claude Code、Anthropic SDK）跑任意模型——包括
-  非 Anthropic 模型
-- 从裸密钥或现有网关迁移，客户端零改动（[分钟级迁移](#分钟级迁移)）
-- 用 per-tool RBAC 和审计日志集中管控 MCP 工具访问
-- 完全离线 / 信创环境部署（国密算法，无外部验证码或遥测依赖）
-
-**与典型 OpenAI 兼容网关的对比：**
-
-| | CrossLink | 典型网关 |
-|---|---|---|
-| 流式翻译 OpenAI ↔ Anthropic ↔ Responses | ✅ 全方向，状态机实现 | 通常仅 OpenAI 格式进出 |
-| 容灾 | 错误分类 + 熔断器 | 盲目重试 / 按 HTTP 状态码 |
-| 带 per-tool RBAC 的 MCP 网关 | ✅ | 少见 |
-| 用现有密钥迁移 | ✅ 原样导入，客户端只改 `base_url` | 重新签发网关密钥 |
-| 国密（SM2/SM3/SM4）+ 可离线 | ✅ 含 HMAC-SM3 JWT | — |
-| 内置管理后台 + Playground | ✅ | 视项目而定 |
-
----
-
-## 核心亮点
-
-- **双向流式翻译** — OpenAI ↔ Anthropic ↔ Responses API 三个方向，由真正的状态
-  机实现（非请求级重写）。处理 thinking 块、流式 JSON 工具参数、token 计数。
-  → [架构](docs/architecture.md)
-- **零改动迁移** — 现有供应商密钥原样导入，客户端只改 `base_url`。
-  → [分钟级迁移](#分钟级迁移)
-- **错误分类容灾** — DB 规则表区分持久性 vs 瞬时性失败；半开单飞探测
-  （half-open single-flight）防止供应商恢复时的惊群。→ [路由与容灾](docs/routing-and-failover.md)
-- **带 per-tool RBAC 的 MCP 网关** — 传输抽象、singleflight 缓存的工具发现、
-  加密凭据、按 Key/团队/角色的 allow/deny 名单。→ [MCP 网关](docs/mcp-gateway.md)
-- **护栏即插件注册表** — 通过 `RegisterEngine` 接入任意引擎（正则、外部 API、
-  未来 ML 引擎）。动作：block / log / mask。按模型配置，可 fail-open 或 fail-closed。
-  → [架构](docs/architecture.md)
-- **路由透明 + 自愈计数器** — `x-crosslink-fallback-*` 响应头、路由分布 API，
-  加上按 (供应商, 模型) 基于 Redis Lua + TTL 心跳的并发/RPM 限制——进程崩溃
-  不会让某个供应商永久卡在"忙碌"状态。
-- **国密 + 可离线部署** — SM2/SM3/SM4 模式（含 HMAC-SM3 JWT 签名）与自托管滑块
-  验证码。无 reCAPTCHA/hCaptcha 依赖——可完全离线部署，满足信创合规。
-  → [部署](docs/deployment.md)
-
----
 
 ## 性能
+
+在 2 vCPU、1.6 GB 内存的云主机上，调优后的 Nginx 配置在 **3,000 个并发流式用户**下测得 100% 成功率，5,000 个用户时降至 97.9%。这里统计的是同时连接的用户数，不能直接换算为每秒请求数。
+
+<details>
+<summary>查看两组配置和资源峰值</summary>
 
 真实部署实测(2026-12,2 vCPU / 1.6 GB 云主机,Docker Compose 全家桶:
 gateway + nginx + PostgreSQL + Redis):
 
-**默认配置**(nginx `worker_connections=1024`):
+**基线配置**(nginx `worker_connections=1024`):
 
 | 同时流式用户 | 成功率 | 网关资源峰值 |
 |---|---|---|
@@ -321,152 +218,49 @@ gateway + nginx + PostgreSQL + Redis):
 | 3000 | 100% | 单核 95% / 306MiB |
 | 5000 | 97.9% | 瓶颈:网关认证层(Redis/DB 认证查询) |
 
-\* 高并发档的时延含压测客户端(数千线程 + 公网)自身开销,仅作相对参考。
+</details>
 
----
+## 升级
 
-## 功能特性
+一条脚本即可更新已有安装：后端变更前先备份配置，切换镜像后等待健康检查，
+新版本起不来时自动换回上一个版本：
 
-### 核心网关
+| 命令 | 用途 |
+|---|---|
+| `bash scripts/upgrade.sh --check` | 上游有没有新提交？（不做任何改动） |
+| `bash scripts/upgrade.sh --status` | 当前运行的版本与记录 |
+| `bash scripts/upgrade.sh` | 前端 + 后端 |
+| `bash scripts/upgrade.sh --frontend` | 仅管理后台 |
+| `bash scripts/upgrade.sh --backend` | 仅网关 |
+| `bash scripts/upgrade.sh --rollback` | 回到升级前的版本 |
+| `bash scripts/upgrade.sh --recover-env` | 从运行中的容器重建损坏的 `.env` |
 
-- **双协议** — 同时暴露 `/v1/chat/completions`（OpenAI）和 `/v1/messages`（Anthropic）
-  端点，自动双向协议转换，含流式
-- **多供应商** — 路由到 OpenAI、Anthropic、Azure OpenAI、DeepSeek、通义千问、Moonshot、
-  Ollama 及任意 OpenAI 兼容供应商
-- **智能路由** — 6 种策略：加权随机、轮询、最低延迟、最低成本、最空闲、金丝雀发布
-- **自动容灾** — 多供应商故障转移链，配合熔断器、可配置重试策略（指数/固定/线性退避）
-  和错误分类
-- **响应缓存** — 基于 Redis 的缓存，按模型设置 TTL、gzip 压缩、按用户隔离缓存键
-- **视频生成** — `POST /v1/videos` 提交任务、轮询状态、下载结果，与对话共用同一条容灾链
-- **Prompt 模板** — 在 `/admin/api/templates` 维护模板目录；Key 持有者可通过
-  `GET /v1/templates` 获取（含元数据与可直接复制的 curl 示例）
+<details>
+<summary>查看退出码、备份策略和回滚说明</summary>
 
-<p align="center">
-  <img src="imgs/Provider_zh.png" alt="供应商与模型配置" width="720">
-</p>
-<p align="center"><em>供应商与模型配置：按模型设置权重、优先级、定价与路由策略。</em></p>
+- **先检查：** `--check` 用约一秒比较已部署的提交与上游最新提交，不构建任何东西。
+  退出码：`0` 已是最新，`10` 有更新，`2` 无法判断。没有新版本时直接运行升级会立即
+  返回——不构建、不重启。
+- **升级前先拉取代码。** 本地构建编译的是磁盘上的代码；如果代码落后于上游，脚本会
+  停下（退出码 `3`）并提示先 `git pull`，而不是把旧代码重新构建成一个"新版本"。
+- **其它一律不变。** 升级只替换镜像——密码、API Key、`.env` 和数据卷都保持原样。
+- **先校验 `.env`。** 它是整个安装里唯一无法再生的文件（丢了 `ENCRYPTION_KEY`，
+  已存的供应商密钥就解不开）。因此每条命令都会先确认它完整、密钥格式正确，不通过
+  就拒绝执行，不做任何改动。如果是误编辑或写入中断造成的损坏，用 `--recover-env`
+  从运行中的容器重建——容器里还保留着最后一次正确的值，重建过程不会把它们打印出来。
+- **中断时间：** 前端切换时连接会短暂中断。后端是单副本，重启期间有短暂不可用
+  （在途流会先排空）。如果新版本未能就绪，会自动恢复上一个镜像，并把失败的启动
+  日志保存到 `backups/`，事后可以查看原因。
+- **备份**在后端切换前写入 `backups/`（保留最近 5 份），因为新版本启动时可能执行
+  数据库迁移。备份包含所有表的结构，以及全部配置表的数据（用户、供应商、Key、
+  规则），但不包含 `usage_logs` 这类高增长表的数据——所以无论网关跑了多少流量，
+  备份的耗时和大小都不变。恢复它能找回配置；历史数据请另行安排完整备份。
+  `CROSSLINK_BACKUP_MODE=full` 改为完整备份，`CROSSLINK_NO_BACKUP=1` 跳过备份。
+- **一台机器只装一套。** 两套安装会共用镜像标签，互相切换对方的镜像；脚本检测到
+  这种情况会拒绝执行。
 
-### 安全与管控
-
-- **限流** — 按 API Key 设置 RPM/TPM 限制，全局并发控制（2000）
-- **RBAC 权限** — 基于角色的访问控制，覆盖供应商、模型、API Key 和 MCP
-- **预算执行** — 按 Key 和按团队的预算上限在网关侧强制执行，超支自动熔断（预算管理控制台为 Enterprise 功能）
-- **内容防护** — 内置引擎（关键词过滤、长度限制、凭据泄露检测——启动时自动种子默认规则），配合可插拔的 `RegisterEngine` 注册表；支持 block / log / mask 动作、管理端 CRUD 与按模型配置
-- **作用域 PAT** — 面向 CI / 机器接入的个人访问令牌，附带只读的用量、预算与健康 API
-- **SSRF 防护** — 出站供应商请求在拨号与重定向两层做防护
-- **国密支持** — 支持国际标准（SHA-256/RSA/AES）和国密算法（SM3/SM2/SM4）
-
-### 可观测性
-
-- **用量分析** — 每次请求自动记录 Token 用量、成本（含图像分层计价与按 Key 价格系数）、延迟、缓存命中率和故障转移/重试次数
-- **Prometheus 指标** — 内置 metrics 端点
-- **OpenTelemetry** — 分布式链路追踪
-- **结构化日志** — 带请求上下文的 JSON 日志
-- **内置 OpenAPI 文档** — 开箱即用提供 `/openapi.json`，可直接导入 Postman 或生成 SDK
-
-### MCP 网关
-
-- **Model Context Protocol** — HTTP/SSE 传输、工具发现与缓存、健康检查
-- **权限管理** — 按主体（Key / 团队 / 角色）的工具访问控制
-- **调用日志** — 完整的工具调用日志，按月分区，自动清理
-
-<p align="center">
-  <img src="imgs/MCP_zh.png" alt="MCP 服务管理" width="720">
-</p>
-<p align="center"><em>MCP 服务管理：注册表、传输类型（HTTP/SSE/stdio）、健康状态与按服务配置。</em></p>
-
-### 运维管理
-
-- **Vue 3 管理后台** — 内置 Web 管理界面，供应商、模型、Key、用量、MCP 一站式管理
-  （[CrossLink-UI-Standard](https://github.com/HotRiceNoodles/CrossLink-UI-Standard)）
-- **管理端 Playground** — 在后台直接测试对话、流式、图像生成、TTS / 转写、视频与
-  Responses API，走的正是真实的容灾链路
-- **零成本 Demo 模式** — 可选的 mock 供应商 + 内置 Demo Key，驱动公开的 `/demo`
-  体验页，不产生任何上游开销
-- **多实例部署** — Redis Pub/Sub 供应商注册同步、分布式轮询
-- **优雅关闭** — 5 阶段排空：SSE 流排空 → HTTP 关闭 → Worker 刷盘 → 后台协程取消 →
-  DB 清理
-- **一键部署** — Docker Compose 一键启动网关、前端、PostgreSQL、Redis
-
----
-
-## 架构
-
-<p align="center">
-  <img src="imgs/Architecture_zh.png" alt="CrossLink 架构" width="720">
-</p>
-
-```
-客户端 → 认证/RBAC/限流 → 路由解析 → FallbackEngine → Provider 适配器 → 上游 LLM
-```
-
-请求流、流式翻译状态机、FallbackEngine 超时预算与 5 阶段优雅退出，详见
-[架构文档](docs/architecture.md)。
-
----
-
-## API
-
-网关暴露 OpenAI 兼容端点（`/v1/chat/completions`、`/v1/models`）、Anthropic 兼容
-端点（`/v1/messages`）、视频生成（`/v1/videos`）与 MCP 网关（`/mcp/:server`），
-并开箱即用提供可导入的 OpenAPI 文档（`/openapi.json`）——可直接导入 Postman
-或生成 SDK。完整 API 参考——含请求/响应结构、错误码与
-`x-crosslink-fallback-*` 响应头——见 [docs/api-reference.md](docs/api-reference.md)。
-
----
-
-## 配置
-
-所有配置位于 `configs/config.yaml`（全部配置项见
-[`configs/config.example.yaml`](configs/config.example.yaml)），每项均可通过 `CL_`
-前缀的环境变量覆盖（如 `CL_DATABASE_HOST`、`CL_REDIS_PORT`）。核心项：
-
-```yaml
-database:            # PostgreSQL / KingbaseES
-  host: localhost
-  port: 5432
-  user: crosslink
-  password: crosslink
-  dbname: crosslink
-
-redis:
-  host: localhost
-  port: 6379
-
-admin:
-  username: admin
-  password: changeme
-  jwt_secret: "change-me-to-a-random-secret"
-
-crypto:
-  mode: standard    # standard (SHA-256/RSA/AES) 或 gm (SM3/SM2/SM4)
-```
-
-首次启动时从 `configs/providers.yaml` 加载供应商配置：
-
-```yaml
-providers:
-  - name: deepseek
-    adapter_type: openai_compatible
-    base_url: https://api.deepseek.com/v1
-    api_key: ${DEEPSEEK_API_KEY}
-    models:
-      - name: deepseek-chat
-        provider_model: deepseek-chat
-```
-
----
-
-## 部署
-
-首次部署走快速开始的 init 流程（见上文）；此后更新：
-
-```bash
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --build   # 生产环境
-```
-
-国内网络构建时导出 `FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn`
-并用 `deployments/docker/Dockerfile.cn` 构建 gateway 镜像（Go/npm 国内镜像预配置）。
+国内网络默认使用 CN 版 Dockerfile 构建镜像（预配置 Go/npm 国内镜像）；
+`CROSSLINK_CN=0` 改用标准版。
 
 同时内置：生产就绪的 Nginx 配置（TLS、安全头、SSE 流式支持）位于
 `deployments/nginx/`，Caddyfile 提供 HTTPS 自动签发，systemd unit 用于裸机部署，
@@ -474,33 +268,10 @@ docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --b
 
 → 全部部署方式与多实例扩展说明见 [部署文档](docs/deployment.md)。
 
----
-
-## 文档
-
-- [架构](docs/architecture.md) — 请求流、翻译器状态机、FallbackEngine
-- [路由与容灾](docs/routing-and-failover.md) — 路由策略、熔断器、错误分类
-- [MCP 网关](docs/mcp-gateway.md) — 传输、per-tool RBAC、加密凭据
-- [API 参考](docs/api-reference.md) — 完整端点参考
-- [部署](docs/deployment.md) — 全部部署变体
-- [更新日志](CHANGELOG.md) — 版本发布历史
-
----
+</details>
 
 ## 路线图
 
-CrossLink 正在快速迭代，当前重点：
-
-- [x] Provider guardrails 与健康感知路由
-- [x] 路由分布可观测（`/admin/api/routing/stats`）
-- [x] 自愈并发计数器（TTL 心跳）
-- [x] OpenAI Responses API 翻译（流式 + 非流式）— 引擎与 Playground 入口在 Community；公开 `/v1/responses` 路由随商业版发布
-- [x] 自托管滑块验证码（可离线部署）
-- [x] 社区版护栏引擎（关键词 / 长度 / 凭据检测）+ 管理端 CRUD
-- [x] 内置管理端 Playground（对话、图像、音频、视频、Responses）
-- [x] 零成本 Demo 模式（mock 供应商 + 公开 `/demo` 页）
-- [x] 内置 OpenAPI 文档（`/openapi.json`）
-- [x] 零改动迁移：现有供应商密钥原样导入
 - [ ] Provider guard 告警规则（Enterprise）— 进行中
 - [ ] 扩展护栏引擎生态（ML 分类器）
 - [ ] 多团队预算与审计（Enterprise）

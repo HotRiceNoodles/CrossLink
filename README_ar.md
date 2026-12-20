@@ -1,332 +1,250 @@
 <div align="center">
 
-<img src="imgs/CrossLinkBanner.png" alt="CrossLink Banner">
+<img src="imgs/crosslink.svg" alt="CrossLink" width="100%">
 
-<br/>
+[English](README.md) · [中文](README_zh.md) · [한국어](README_ko.md) · [العربية](README_ar.md)
 
-<img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go Version">
-<img src="https://goreportcard.com/badge/github.com/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Go Report Card">
-<img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge" alt="License">
-<img src="https://img.shields.io/badge/PRs-Welcome-brightgreen?style=for-the-badge" alt="PRs Welcome">
+[![CI](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg)](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink)](https://github.com/HotRiceNoodles/CrossLink/releases)
+[![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
 
-<br/>
+# CrossLink · بوابة ذكاء اصطناعي تستضيفها بنفسك
 
-<img src="https://img.shields.io/github/stars/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Stars">
-<img src="https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg?style=for-the-badge" alt="CI">
-<img src="https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Latest Release">
-<img src="https://img.shields.io/github/discussions/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Discussions">
+استخدم مكتبة OpenAI أو Anthropic الموجودة في تطبيقك للتعامل مع نماذج من مزوّدين مختلفين. تتولى CrossLink تحويل البروتوكولات والانتقال إلى مزوّد بديل عند التعطل. ومن لوحة واحدة تدير مفاتيح API والاستخدام وصلاحيات أدوات MCP.
 
-<br/>
-<br/>
-
-# CrossLink
-
-### بوابة واحدة. كل النماذج. صفر قيد.
-
-**بوابة واجهة برمجة تطبيقات متوافقة مع OpenAI و Anthropic**
-
-[English](README.md) | [中文](README_zh.md) | [العربية](README_ar.md) | [한국어](README_ko.md)
-
-وكيل (Proxy) موحّد بترجمة حقيقية ثنائية الاتجاه بين البروتوكولات، و failover
-يصنّف الأخطاء، وبوابة MCP بتحكم وصول لكل أداة، وحواجز وقائية (guardrails) قابلة
-للإضافة، ولوحة تحكم مدمجة — لـ OpenAI و Anthropic و Azure و DeepSeek و Qwen و
-Ollama وأي مزوّد متوافق مع OpenAI.
-
-[البدء السريع](#البدء-السريع) · [الترحيل في دقائق](#الترحيل-في-دقائق) · [لماذا CrossLink؟](#لماذا-crosslink) · [أبرز المزايا](#أبرز-المزايا) · [الأداء](#الأداء) · [التوثيق](docs/README.md)
+**[البدء السريع](#البدء-السريع) · [تجربة محلية](#تجربة-محلية) · [ربط نموذج حقيقي](#ربط-نموذج-حقيقي) · [نقل التطبيقات](#نقل-التطبيقات) · [التوثيق](docs/README.md)**
 
 </div>
 
----
-
 <div dir="rtl">
+
+## لماذا CrossLink
+
+| ما تحتاج إليه | كيف تعمل البوابة |
+|---|---|
+| استدعاء DeepSeek عبر مكتبة Anthropic | تحويل ثنائي الاتجاه بين OpenAI Chat Completions وAnthropic Messages يشمل البث واستدعاء الأدوات. |
+| استمرار الخدمة عند تقييد الطلبات | اربط عدة مزوّدين بنموذج واحد. تختلف فترات الانتظار عند بلوغ حد الطلبات وعند نفاد الحصة، وتعرض ترويسات الرد تفاصيل التحويل. |
+| تخصيص الأدوات لكل فريق | السماح بأدوات MCP أو حظرها حسب المفتاح أو الفريق أو الدور مع تسجيل الاستدعاءات. |
+| اكتشاف بيانات الاعتماد داخل الطلبات | اضبط قواعد كل نموذج لحظر الطلب أو إخفاء البيانات الحساسة أو تسجيل المطابقة. |
+| متابعة التكلفة والسرعة | راقب الطلبات واستهلاك الرموز والتكلفة وزمن وصول أول رمز ونسبة الأخطاء. |
+
+اربط OpenAI وAnthropic وAzure OpenAI وDeepSeek وQwen وOllama وغيرها من الخدمات المتوافقة مع OpenAI.
+
+<p align="center">
+  <img src="imgs/Dashboard.png" alt="لوحة الاستخدام والتكلفة وزمن الاستجابة" width="840">
+</p>
 
 ## البدء السريع
 
-### أمر واحد يُشغّل البوابة كاملة (Docker Compose)
+استخدم طرفية Linux محلية فيها Git وBash وcurl وDocker Engine 23 أو أحدث وDocker Compose v2. تأكد من نجاح `docker info` ومن أن **المنفذ 80 متاح**. يشغّل Compose كلاً من PostgreSQL وRedis.
+
+<div dir="ltr">
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
 bash scripts/install.sh
+curl -fsS http://localhost/health
 ```
 
-يقوم السكربت بفحوص البيئة، وبناء/سحب الصور، والتهيئة الأولى لمرة واحدة، ثم يشغّل
-البوابة ولوحة التحكم و PostgreSQL و Redis. عند انتهائه تكون كل الخدمات متاحة من
-نقطة دخول واحدة: `http://localhost` (المنفذ 80).
+</div>
 
-**المتطلبات المسبقة:** Docker و Docker Compose (للمستخدمين غير الجذر: `sudo
-usermod -aG docker $USER` ثم أعد تسجيل الدخول، أو اسبق الأوامر بـ `sudo`)، **أو**
-Go 1.22+ للبناء من المصدر. لا تحتاج PostgreSQL 14+ و Redis 7+ إلا عند التشغيل
-خارج Compose.
+اختر وضع `docker` الافتراضي واتبع تعليمات كلمات المرور. تشير النتيجة `{"status":"ok"}` إلى جاهزية البوابة. سجّل دخولك إلى [لوحة التحكم](http://localhost) باسم `admin` وكلمة المرور `ADMIN_PASSWORD` من ملف `.env` في جذر المستودع، ثم غيّرها عند الطلب.
 
-> **دعم قواعد البيانات:** PostgreSQL 14+ و KingbaseES خلفيات من الدرجة الأولى
-> بهجرات كاملة. أما MySQL و SQLite فـ**تجريبيان** — تتوقف مجموعات هجراتهما عند
-> المخطط الأولي وتصلحان للتقييم فقط.
+> احفظ نسخة آمنة من `.env`. لا يمكن استعادة `ENCRYPTION_KEY` إذا فقدته. تستخدم الخدمة HTTP على منفذ المضيف 80. جرّبها في بيئة موثوقة وأعدّ [HTTPS](docs/deployment.md#reverse-proxy) قبل إتاحتها للخارج.
 
-> **لا تملك مفتاح مزوّد بعد؟** فعّل الوضع التجريبي بلا تكلفة (مزوّدات وهمية +
-> مفتاح تجريبي يشغّل صفحة `/demo` العامة) — طالع [الوضع التجريبي](#الوضع-التجريبي).
+**اختر مساراً واحداً** ثم [أرسل أول طلب](#إرسال-أول-طلب). نفّذ الأوامر في جلسة Bash نفسها من جذر المستودع.
 
-<p align="center">
-  <img src="imgs/Dashboard.png" alt="نظرة عامة على لوحة التحكم" width="720">
-</p>
-<p align="center"><em>لوحة التحكم: حجم الطلبات والتكلفة واستخدام التوكنات والكمون ومعدل الخطأ وتوزيع النماذج بنظرة واحدة.</em></p>
+### تجربة محلية
 
-### أرسل أول طلب
+لا تحتاج إلى حساب لدى مزوّد. نفّذ الأوامر مرة واحدة بعد التثبيت الجديد لتوليد مفتاح تجريبي عبر OpenSSL يقتصر على `mock-gpt4` و`mock-sonnet`. تمر الطلبات عبر البوابة دون استدعاء خدمة مدفوعة.
 
-أنشئ مفتاح API عبر لوحة التحكم (`http://localhost`)، ثم أرسل أول طلب:
+<div dir="ltr">
 
 ```bash
-curl http://localhost/v1/chat/completions \
-  -H "Authorization: Bearer cl-your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-chat",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
+export CROSSLINK_MODEL=mock-gpt4
+demo_token=$(openssl rand -hex 24) &&
+export CROSSLINK_API_KEY="cl-demo-$demo_token" &&
+printf '\nDEMO_ENABLED=true\nDEMO_API_KEY=%s\n' "$CROSSLINK_API_KEY" >> .env &&
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --wait
 ```
 
-**OpenAI SDK (Python)**
+</div>
+
+إذا كانت هذه الإعدادات موجودة في `.env` فاستخدم قيمها دون تكرارها. بعد التشغيل [أرسل طلباً](#إرسال-أول-طلب) أو افتح [صفحة التجربة](http://localhost/demo).
+
+### ربط نموذج حقيقي
+
+1. افتح **Providers** في [لوحة التحكم](http://localhost).
+2. أضف مزوّداً أو عدّل إعداداته. لاستخدام DeepSeek اختر `OpenAI Compatible` وأدخل `https://api.deepseek.com/v1` ومفتاح المزوّد ثم فعّله.
+3. أضف نموذجاً لدى المزوّد. أدخل `team-chat` في **Model Name** ليستخدمه تطبيقك، وفي **Provider Model** أدخل معرّف نموذج متاح لحسابك مثل `deepseek-chat`. احفظ النموذج وفعّله.
+4. أنشئ مفتاح البوابة وانسخه من **API Keys**. إذا قيّدت الصلاحيات، اسمح باستخدام `team-chat` وOpenAI. أضف Anthropic لتجربة المكتبتين.
+
+<details>
+<summary>عرض نموذج إعداد الربط</summary>
+
+![عرض نموذج إعداد الربط](imgs/Provider.png)
+
+</details>
+
+الصق **مفتاح البوابة** عند الطلب. لن يظهر النص أثناء الإدخال. احتفظ بمفتاح المزوّد في لوحة التحكم فقط. قد تترتب رسوم على الطلبات الفعلية.
+
+<div dir="ltr">
+
+```bash
+export CROSSLINK_MODEL=team-chat
+export CROSSLINK_API_KEY
+read -rs -p 'CrossLink API key: ' CROSSLINK_API_KEY && echo
+```
+
+</div>
+
+### إرسال أول طلب
+
+<div dir="ltr">
+
+```bash
+curl -sS http://localhost/v1/chat/completions \
+  -H "Authorization: Bearer $CROSSLINK_API_KEY" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<JSON
+{
+  "model": "$CROSSLINK_MODEL",
+  "messages": [{"role": "user", "content": "Hello!"}]
+}
+JSON
+```
+
+</div>
+
+ابحث عن الرد في `choices[0].message.content`. هذا هو النص الافتراضي في التجربة المحلية.
+
+<div dir="ltr">
+
+```text
+[Mock] Model: mock-gpt4. Received 1 messages. This is a simulated response.
+```
+
+</div>
+
+<details>
+<summary>حل مشكلات الطلب الأول</summary>
+
+- **تعذّر الاتصال** — تحقق من المنفذ 80 ومن حالة الخدمات والسجلات أدناه ثم أعد طلب `/health`.
+- **401 أو 403** — راجع مفتاح البوابة في الجلسة الحالية وصلاحيات النموذج والبروتوكول.
+- **خطأ في النموذج أو المزوّد** — طابق `CROSSLINK_MODEL` مع الاسم المعلن للتطبيق ثم تحقق من معرّف النموذج والمفتاح والحصة لدى المزوّد.
+- **تعذّر الدخول** — قيمة `ADMIN_PASSWORD` للتهيئة فقط. بعد التغيير تعتمد البوابة على قاعدة البيانات ولا يؤدي تعديل `.env` إلى إعادة تعيين كلمة المرور.
+
+<div dir="ltr">
+
+```bash
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml ps
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --tail=80 gateway
+```
+
+</div>
+
+</details>
+
+## نقل التطبيقات
+
+يستخدم المثالان متغيرات البيئة السابقة. جرّب طلب النموذج `team-chat` المرتبط بـ DeepSeek من كل مكتبة لمشاهدة تحويل البروتوكولات.
+
+| SDK | `base_url` | HTTP |
+|---|---|---|
+| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
+| Anthropic | `http://localhost` | `POST /v1/messages` |
+
+<details>
+<summary>OpenAI · Python</summary>
+
+<div dir="ltr">
+
+```bash
+python -m pip install openai
+```
+
+</div>
+
+<div dir="ltr">
 
 ```python
+import os
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost/v1",
-    api_key="cl-your-api-key"
-)
-
+client = OpenAI(base_url="http://localhost/v1", api_key=os.environ["CROSSLINK_API_KEY"])
 response = client.chat.completions.create(
-    model="deepseek-chat",
-    messages=[{"role": "user", "content": "Hello!"}]
+    model=os.environ["CROSSLINK_MODEL"],
+    messages=[{"role": "user", "content": "Hello!"}],
 )
 print(response.choices[0].message.content)
 ```
 
-**Anthropic SDK (Python)** — لاحظ استخدام `deepseek-chat` على نقطة نهاية
-Anthropic: تقوم CrossLink بالترجمة خلف الكواليس (Anthropic → OpenAI → DeepSeek).
+</div>
+
+</details>
+
+<details>
+<summary>Anthropic · Python</summary>
+
+<div dir="ltr">
+
+```bash
+python -m pip install anthropic
+```
+
+</div>
+
+<div dir="ltr">
 
 ```python
-import anthropic
+import os
+from anthropic import Anthropic
 
-client = anthropic.Anthropic(
-    base_url="http://localhost",
-    api_key="cl-your-api-key"
+client = Anthropic(base_url="http://localhost", api_key=os.environ["CROSSLINK_API_KEY"])
+response = client.messages.create(
+    model=os.environ["CROSSLINK_MODEL"],
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Hello!"}],
 )
-
-message = client.messages.create(
-    model="deepseek-chat",
-    max_tokens=1024,
-    messages=[{"role": "user", "content": "Hello!"}]
-)
-print(message.content[0].text)
+print(response.content[0].text)
 ```
 
-**Claude Code** — وجّه الواجهة السطرية إلى CrossLink بمتغيّري بيئة، فيتحدث كل
-نموذج مُوجَّه ببروتوكول Anthropic. لا حاجة لحساب Anthropic: نماذج DeepSeek و Qwen
-و Ollama و OpenAI تجيب `/v1/messages` كما تفعل نماذج Claude الأصلية.
-
-```bash
-export ANTHROPIC_BASE_URL=http://localhost
-export ANTHROPIC_AUTH_TOKEN=cl-your-api-key
-claude
-```
-
-### طرق بدء أخرى
-
-<details>
-<summary><b>تثبيت Docker Compose يدوياً</b> — الخطوات الثلاث التي يقوم بها السكربت</summary>
-
-تهيئة لمرة واحدة عبر `crosslink init` تُولّد كل الأسرار (كلمة مرور المشرف، سرّ JWT،
-مفتاح التشفير، مفتاح مصادقة البوابة) في ملف `.env` تقرأه ملفات Compose — ترفض
-البوابة الإقلاع باعتمادات افتراضية، فلا تتخطى هذه الخطوة:
-
-```bash
-# 1. بناء صورة البوابة
-docker build -f deployments/docker/Dockerfile -t crosslink:local .
-
-# 2. تهيئة لمرة واحدة: تفاعلية؛ تكتب .env وتطبع الأسرار المُولّدة.
-docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env
-
-# 3. تشغيل كل شيء (يبني الواجهة الأمامية في أول تشغيل)
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-انسخ `.env` احتياطياً: يحتوي مفتاح التشفير الرئيسي وهو **غير قابل للاسترداد عند
-فقدانه**.
+</div>
 
 </details>
 
-<details>
-<summary><b>شبكة الصين</b> — استنساخ عبر مُسرّع و Dockerfiles صينية</summary>
+لنقل تطبيق قائم، اربط أسماء نماذجه أولاً. يمكنك استيراد المفاتيح الحالية على دفعات تصل إلى 100 مفتاح وتقييدها بالنموذج والبروتوكول. غيّر `base_url` في تطبيق واحد وتحقق من نجاح الطلب قبل نقل بقية التطبيقات.
 
-استنسخ عبر مُسرّع
-(`git clone https://gh-proxy.com/https://github.com/HotRiceNoodles/CrossLink.git`)
-وابنِ باستخدام Dockerfiles النسخة الصينية (مرايا Go/npm مُهيّأة مسبقاً):
+## المزيد عن CrossLink
 
-```bash
-docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
-# ثم الخطوتان 2 و 3 كما أعلاه، مع Dockerfile الواجهة الصينية في الخطوة 3:
-export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-إذا انتهت مهلة سحب الصور الأساسية (`golang` و `node` و `postgres` ...)، فاضبط
-مرآة registry في `/etc/docker/daemon.json` أولاً. الملاحظات الكاملة في
-[النشر](docs/deployment.md).
-
-</details>
-
-<a id="الوضع-التجريبي"></a>
-<details>
-<summary><b>الوضع التجريبي</b> — جرّب CrossLink دون أي إنفاق upstream</summary>
-
-مزوّدات وهمية (النموذجان `mock-sonnet` / `mock-gpt4`) ومفتاح تجريبي مدمج يشغّلان
-صفحة تجربة عامة `/demo`:
-
-```bash
-echo "DEMO_ENABLED=true" >> .env
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-يُولَّد مفتاح الـ API التجريبي تلقائياً ويُطبع في سجل الإقلاع
-(`docker compose logs gateway | grep 'demo api key'`)؛ واضبط `DEMO_API_KEY`
-في `.env` لتثبيت قيمتك الخاصة.
-
-</details>
+- [التوجيه والتحويل عند التعطّل](docs/routing-and-failover.md) · قارن استراتيجيات التوزيع حسب الوزن والدور والسرعة والتكلفة وتتبع التحويل عبر `x-crosslink-fallback-*`.
+- [ربط النماذج](docs/model-mapping.md) · تغيير المزوّد مع الاحتفاظ باسم النموذج في التطبيق.
+- [بوابة MCP](docs/mcp-gateway.md) · تسجيل الخوادم واكتشاف الأدوات والصلاحيات والتدقيق.
+- [مرجع API](docs/api-reference.md) · صيغ الطلبات والأخطاء و[مواصفة OpenAPI المحلية](http://localhost/openapi.json). تتوفر Responses في Playground للنسخة المجتمعية، أما المسار العام `/v1/responses` فيتطلب نسخة تجارية.
+- [النشر](docs/deployment.md) · التثبيت اليدوي والمرايا والبناء من المصدر باستخدام Go 1.26.2 أو أحدث وتشفير GM والتوسع. راجع [البنية](docs/architecture.md) و[سجل التغييرات](CHANGELOG.md).
 
 <details>
-<summary><b>بدء سريع للمطوّرين</b> — بناء من نسخة المستودع مباشرة</summary>
+<summary>عرض لوحة MCP ومخطط البنية</summary>
 
-نسخة التطوير تُبنى مباشرة من المستودع دون `.env` — لكن البوابة تظل تتطلب
-اعتمادات حقيقية عبر البيئة (طالع أعلاه):
+![MCP](imgs/MCP.png)
 
-```bash
-docker compose -f deployments/docker-compose.dev.yaml up --build
-```
+![CrossLink](imgs/Architecture.png)
 
 </details>
-
-<details>
-<summary><b>البناء من المصدر</b></summary>
-
-```bash
-git clone https://github.com/HotRiceNoodles/CrossLink.git
-cd CrossLink
-cp configs/config.example.yaml configs/config.yaml
-# عدّل config.yaml بإعدادات قاعدة البيانات و Redis
-make build
-./bin/crosslink
-```
-
-عند التشغيل من المصدر، تستمع البوابة على `:8080` — استبدل العنوان في الأمثلة
-أعلاه بـ `http://localhost:8080`.
-
-</details>
-
----
-
-## الترحيل في دقائق
-
-الانتقال إلى بوابة يعني عادة إعادة إصدار المفاتيح وتعديل إعدادات كل عميل.
-CrossLink لا تفعل ذلك:
-
-- **استورد مفاتيحك الحالية كما هي** — الصق مفاتيح OpenAI / Anthropic / Gemini /
-  Azure الحالية في لوحة التحكم (استيراد دفعي، حتى 100 مفتاح في المرة الواحدة)؛
-  تبقى سلاسل المفاتيح متطابقة بايتاً ببايت، دون إعادة إصدار أو تدوير قسري
-- **العميل يغيّر سطراً واحداً** — وجّه `base_url` إلى CrossLink وانتهى الأمر
-- **قابل لإعادة التشغيل بالتصميم** — كشف التكرار يشمل المفاتيح النشطة والمعطّلة
-  والمُدوّرة، فإعادة تشغيل معالج الاستيراد لا تُحدث فوضى أبداً
-- **أبطِل المفاتيح القديمة وقتما تشاء** — كل مفتاح مستورد يتذكر مزوّده، فبعد
-  الانتقال تعرف بالضبط أي مفتاح في المنصة القديمة يجب إبطاله؛ والمفاتيح المستوردة
-  لا تُدوَّر قسرياً في تلك الأثناء
-- **صلاحيات محدودة منذ اليوم الأول** — قوائم سماح نماذج اختيارية لكل مفتاح
-  وتقييد بروتوكول (OpenAI فقط / Anthropic فقط) يُطبَّقان أثناء الاستيراد، فلا يحمل
-  المفتاح المستورد صلاحيات زائدة أبداً
-
-سواء كنت قادماً من إعداد بمفاتيح مباشرة أو من بوابة أخرى، فالمسار واحد: انقل
-مفاتيح المزوّدين دون تغيير، بدّل `base_url` لدى العميل، ونظّف المنصة القديمة وقتما
-يناسبك.
-
----
-
-## لماذا CrossLink؟
-
-لكل مزوّد نماذج لغوية (LLM) صيغة API مختلفة، وآلية مصادقة مختلفة، ومجموعة ميزات
-مختلفة. تعديل كودك ليتوافق مع كل واحد منها مُملّ، عرضة للأخطاء، ويُقيّدك لدى المزوّد.
-
-CrossLink هو **محوّل عام** بين تطبيقك وأي مزوّد نماذج لغوية:
-
-- **نقطة نهاية واحدة** — يتحدث كودك إلى واجهة واحدة بصيغة OpenAI أو Anthropic
-- **أي مزوّد** — تُوجَّه الطلبات إلى OpenAI أو Anthropic أو Azure أو DeepSeek أو Qwen أو
-  Ollama أو أي خدمة متوافقة مع OpenAI
-- **ترجمة ثنائية الاتجاه حقيقية** — تحويل كامل لتدفق SSE بين OpenAI و Anthropic و
-  Responses API، يشمل استدعاء الأدوات (tool use) والتفكير الممتد (extended thinking)
-- **مرونة قائمة على التصنيف** — Failover ليس إعادة محاولة عمياء. تُصنَّف الأخطاء إلى
-  دائمة (حصة/فوترة — ضربة واحدة وفتحة طويلة) أو عابرة (حد المعدل — قائمة على عتبة)،
-  فتذهب إعادة المحاولة حيث يمكنها أن تنجح فعلاً
-- **توجيه قابل للملاحظة** — كل استجابة تحمل ترويسات `x-crosslink-fallback-*`، وواجهة
-  إحصاءات تُظهر التوزيع الفعلي مقابل المُهيّأ لترى الانحراف
-
-**حالات الاستخدام النموذجية:**
-
-- توحيد مزوّدين عديدين خلف نقطة دخول واحدة ومجموعة اعتمادات واحدة للعميل
-- تشغيل عملاء ببروتوكول Anthropic (Claude Code، حزم Anthropic SDK) على أي نموذج —
-  بما فيها النماذج غير التابعة لـ Anthropic
-- الانتقال من مفاتيح مباشرة أو بوابة قائمة دون لمس العملاء
-  ([الترحيل في دقائق](#الترحيل-في-دقائق))
-- مركزية الوصول إلى أدوات MCP مع تحكم وصول لكل أداة وسجلات تدقيق
-- نشر معزول بالكامل / بيئات 信创 (تشفير وطني صيني، دون اعتماد على captcha أو
-  تتبّع خارجي)
-
-**المقارنة مع بوابة نموذجية متوافقة مع OpenAI:**
-
-| | CrossLink | البوابات النموذجية |
-|---|---|---|
-| ترجمة التدفق OpenAI ↔ Anthropic ↔ Responses | ✅ كل الاتجاهات، آلة حالة | صيغة OpenAI دخولاً وخروجاً فقط |
-| Failover | مصنّف الأخطاء + قواطع دوائر | إعادة محاولة عمياء / حسب أكواد HTTP |
-| بوابة MCP بتحكم لكل أداة | ✅ | نادر |
-| الترحيل بالمفاتيح الحالية | ✅ استيراد كما هي، العميل يغيّر `base_url` فقط | إعادة إصدار مفاتيح البوابة |
-| تشفير وطني صيني (SM2/SM3/SM4) + عزل | ✅ يشمل HMAC-SM3 JWT | — |
-| لوحة تحكم + Playground مدمجان | ✅ | متفاوت |
-
----
-
-## أبرز المزايا
-
-- **ترجمة تدفق ثنائية الاتجاه** — OpenAI ↔ Anthropic ↔ Responses API في الاتجاهات
-  الثلاثة، عبر آلة حالة حقيقية (لا إعادة كتابة على مستوى الطلب). تتعامل مع كتل التفكير،
-  ووسائط الأدوات بـ JSON الجزئي، وعدّ التوكنات أثناء التدفق. → [البنية](docs/architecture.md)
-- **ترحيل بلا تغيير مفاتيح** — استورد مفاتيح المزوّدين الحالية دون تعديل؛ العميل يبدّل
-  `base_url` فقط. → [الترحيل في دقائق](#الترحيل-في-دقائق)
-- **Failover مصنّف للأخطاء** — جدول قواعد في قاعدة البيانات يميّز الأخطاء الدائمة عن
-  العابرة؛ فحص half-open أحادي (single-flight) يمنع الاندفاع عند عودة مزوّد غير مستقر.
-  → [التوجيه و Failover](docs/routing-and-failover.md)
-- **بوابة MCP بتحكم وصول لكل أداة** — تجريد نقل، واكتشاف أدوات مع تخزين مؤقت
-  singleflight، وبيانات اعتماد مُشفّرة، وقوائم سماح/منع لكل مفتاح أو فريق أو دور.
-  → [بوابة MCP](docs/mcp-gateway.md)
-- **حواجز وقائية كسجلّ إضافات** — أضف أي محرّك (تعبيرات منتظمة، API خارجي، ML مستقبلاً)
-  عبر `RegisterEngine`. الإجراءات: block / log / mask. إعداد لكل نموذج، fail-open أو
-  fail-closed. → [البنية](docs/architecture.md)
-- **شفافية التوجيه وعدّادات ذاتية الاستشفاء** — ترويسات `x-crosslink-fallback-*`،
-  وواجهة توزيع التوجيه، وحدود تزامن/RPM لكل (مزوّد، نموذج) عبر Redis Lua مع نبضة
-  TTL — عملية تحطّمة لا يمكنها ترك مزوّد عالقاً في حالة "مشغول".
-- **تشفير صيني وطني (GM) وجاهز للعزل** — وضع SM2/SM3/SM4 (يشمل توقيع JWT بـ HMAC-SM3)
-  و CAPTCHA منزلق مُستضاف ذاتياً. بلا اعتماد على reCAPTCHA/hCaptcha — يُنشر دون اتصال
-  بالكامل لتوافق 信创 (الابتكار التكنولوجي المحلي الصيني). → [النشر](docs/deployment.md)
-- **نواة مفتوحة المصدر سخيّة** — إصدار Community (Apache 2.0) يضم 47 إجراءً يشمل MCP
-  و RBAC وإحصاءات التوجيه وقواعد الأخطاء، وإدارة قواعد الحواجز (كلمات مفتاحية / طول /
-  كشف بيانات الاعتماد)، و Playground التفاعلي، وقوالب الأوامر، ورموز PAT محددة النطاق.
-  Pro يضيف إدارة الأسرار وتنبيهات الحواجز وإعادة تشغيل التصحيح و DataLens ودرع الوكيل؛
-  Enterprise يضيف متعدد المؤسسات والتدقيق وإدارة الميزانيات.
-
----
 
 ## الأداء
+
+على خادم بنواتين افتراضيتين وذاكرة 1.6 GB، بلغ معدل النجاح بعد ضبط Nginx **100% مع 3,000 مستخدم متزامن للبث** و97.9% مع 5,000. تقيس هذه الأعداد التزامن، لا عدد الطلبات في الثانية.
+
+<details>
+<summary>عرض الإعدادات وذروة استهلاك الموارد</summary>
 
 قياسات من نشر حقيقي (2026-12؛ جهاز سحابي بمعالجين vCPU وذاكرة 1.6GB يشغّل
 حزمة Docker Compose الكاملة — البوابة، nginx، PostgreSQL، Redis):
 
-**الإعداد الافتراضي** (nginx بـ `worker_connections=1024`):
+**الإعداد المرجعي** (nginx بـ `worker_connections=1024`):
 
 | مستخدمو التدفق المتزامن | النجاح | ذروة موارد البوابة |
 |---|---|---|
@@ -342,167 +260,53 @@ CrossLink هو **محوّل عام** بين تطبيقك وأي مزوّد نم�
 | 3000 | 100% | 95% من نواة واحدة / 306MiB |
 | 5000 | 97.9% | السقف: طبقة المصادقة (استعلامات Redis/DB) |
 
-\* أرقام الكمون عند المستويات العالية تتضمن أداة التحميل نفسها (آلاف
-الخيوط عبر الإنترنت العام) — تعامل معها كنسبيّة فقط.
+</details>
 
----
+## الترقية
 
-## الميزات
+سكربت واحد يحدّث تثبيتاً قائماً: ينسخ الإعدادات احتياطياً قبل أي تغيير في
+الخلفية، ويبدّل الصورة، وينتظر فحص الصحة، ويعيد الإصدار السابق تلقائياً إذا لم
+يبدأ الإصدار الجديد:
 
-### البوابة الأساسية
+<div dir="ltr">
 
-- **بروتوكول مزدوج** — `/v1/chat/completions` (OpenAI) و `/v1/messages` (Anthropic) مع
-  ترجمة ثنائية الاتجاه تلقائية، تشمل التدفق
-- **متعدد المزوّدين** — OpenAI و Anthropic و Azure OpenAI و DeepSeek و Qwen و Moonshot و
-  Ollama وأي مزوّد متوافق مع OpenAI
-- **توجيه ذكي** — 6 استراتيجيات: عشوائي موزون، دوروربين، أقل كمون، أقل تكلفة، أقل ازدحام،
-  ونشر الكناري
-- **Failover تلقائي** — سلاسل تراجع متعددة المزوّدين مع قواطع دوائر، وسياسات إعادة محاولة
-  قابلة للإعداد (تراجع أسي/ثابت/خطي)، وتصنيف أخطاء
-- **تخزين مؤقت للاستجابات** — تخزين عبر Redis مع TTL لكل نموذج، وضغط gzip، وعزل مفتاح
-  التخزين لكل مستخدم
-- **توليد الفيديو** — `POST /v1/videos` مع استعلام الحالة وتنزيل المحتوى، عبر نفس
-  سلسلة التراجع المستخدمة للمحادثة
-- **قوالب الأوامر (Prompt)** — كتالوج قوالب يُدار عبر `/admin/api/templates`؛ يكتشفه
-  حاملو المفاتيح عبر `GET /v1/templates` (بيانات وصفية + أمثلة curl جاهزة)
+| الأمر | الوظيفة |
+|---|---|
+| `bash scripts/upgrade.sh --check` | هل يوجد commit أحدث؟ (دون أي تغيير) |
+| `bash scripts/upgrade.sh --status` | ما المثبّت الآن |
+| `bash scripts/upgrade.sh` | الواجهة + الخلفية |
+| `bash scripts/upgrade.sh --frontend` | الواجهة فقط |
+| `bash scripts/upgrade.sh --backend` | الخلفية فقط |
+| `bash scripts/upgrade.sh --rollback` | العودة إلى الإصدار السابق |
+| `bash scripts/upgrade.sh --recover-env` | إعادة بناء ملف `.env` التالف |
 
-<p align="center">
-  <img src="imgs/Provider.png" alt="إعداد المزوّدين والنماذج" width="720">
-</p>
-<p align="center"><em>إعداد المزوّدين والنماذج: الوزن والأولوية والتسعير واستراتيجية التوجيه لكل نموذج.</em></p>
+</div>
 
-### الأمان والتحكم
+<details>
+<summary>رموز الخروج والنسخ الاحتياطي والتراجع</summary>
 
-- **تحديد المعدل** — حدود RPM/TPM لكل مفتاح مع تحكم تزامن عام (2000)
-- **RBAC** — تحكم وصول قائم على الأدوار للمزوّدين والنماذج ومفاتيح API و MCP
-- **إنفاذ الميزانيات** — حدود ميزانية لكل مفتاح ولكل فريق تُنفَّذ عند البوابة مع قاطع
-  دائرة تلقائي (وحدة تحكم إدارة الميزانيات: Enterprise)
-- **حواجز وقائية** — محرّكات مدمجة (تصفية كلمات مفتاحية، طول المحتوى، كشف تسريب بيانات
-  الاعتماد مع قاعدة افتراضية تُزرع تلقائياً) بالإضافة إلى سجلّ `RegisterEngine` قابل
-  للإضافة؛ إجراءات block / log / mask مع إدارة CRUD وإعداد لكل نموذج
-- **رموز PAT محددة النطاق** — رموز وصول شخصية لـ CI / الوصول الآلي مع واجهات قراءة فقط
-  للاستخدام والميزانية والصحة
-- **حماية SSRF** — حماية على مستوى الاتصال وإعادة التوجيه للطلبات الصادرة للمزوّدين
-- **مرونة تشفير** — معيارية (SHA-256/RSA/AES) أو تشفير صيني وطني (SM3/SM2/SM4)
+- **تحقّق أولاً:** يقارن `--check` الـ commit المُشغَّل بأحدث commit في المستودع
+  خلال ثانية تقريباً دون بناء أي شيء. رموز الخروج: `0` محدّث، `10` يوجد تحديث،
+  `2` تعذّر التحديد.
+- **اجلب الكود قبل الترقية.** البناء المحلي يجمّع ما هو على القرص؛ إذا كان الكود
+  أقدم من المستودع يتوقف السكربت (رمز `3`) ويطلب `git pull` أولاً.
+- **لا يتغيّر شيء آخر.** الترقية تستبدل الصور فقط — كلمات المرور ومفاتيح API
+  وملف `.env` وأحجام البيانات تبقى كما هي.
+- **`ADMIN_PASSWORD` هي كلمة المرور الأولية فقط.** بعد تغييرها من لوحة التحكم
+  تصبح قاعدة البيانات هي المرجع الوحيد.
+- **يُفحص `.env` أولاً.** هو الملف الوحيد الذي لا يمكن إعادة إنشائه (بدون
+  `ENCRYPTION_KEY` لا فك تشفير للمفاتيح المحفوظة)، لذا يتحقق كل أمر من اكتماله
+  ومن صحة المفتاح، ويرفض التنفيذ دون أي تغيير إن كان تالفاً. لاستعادته:
+  `--recover-env` يعيد بناءه من الحاوية التي تعمل.
+- **النسخ الاحتياطي** يُكتب في `backups/` قبل تبديل الخلفية (يُحتفظ بأحدث خمسة)،
+  لأن الإصدار الجديد قد ينفّذ ترحيلات لقاعدة البيانات عند البدء. يحتوي على بنية
+  كل الجداول وبيانات جداول الإعدادات فقط، دون بيانات الجداول الكبيرة مثل
+  `usage_logs` — لذا لا يتأثر وقته وحجمه بحجم قاعدة البيانات. للنسخ الكامل:
+  `CROSSLINK_BACKUP_MODE=full`.
+- **تثبيت واحد لكل خادم.** تثبيتان يتشاركان أسماء الصور؛ يكتشف السكربت ذلك ويرفض.
 
-### القابلية للملاحظة
-
-- **تحليلات الاستخدام** — استخدام التوكنات، وتتبّع التكلفة (يشمل تسعير الصور المتدرّج
-  ومعاملات السعر لكل مفتاح)، ومقاييس الكمون، ومعدّلات أصابة التخزين المؤقت، وعدّادات
-  التراجع/إعادة المحاولة لكل طلب
-- **مقاييس Prometheus** — نقطة نهاية مقاييس مدمجة للمراقبة
-- **OpenTelemetry** — دعم تتبّع موزّع
-- **تسجيل منظّم** — تسجيل JSON بسياق الطلب
-- **مواصفة OpenAPI مدمجة** — `/openapi.json` جاهزة للاستيراد في Postman وتوليد SDK
-
-### بوابة MCP
-
-- **Model Context Protocol** — نقل HTTP/SSE، واكتشاف أدوات مع تخزين مؤقت، وفحوص صحة
-- **إدارة الصلاحيات** — تحكم وصول للأدوات لكل مبدأ (سماح/منع لكل مفتاح أو فريق أو دور)
-- **تسجيل الاستدعاءات** — تسجيل شامل لاستدعاءات الأدوات مع تقسيم شهري وتنظيف تلقائي
-
-<p align="center">
-  <img src="imgs/MCP.png" alt="إدارة خوادم MCP" width="720">
-</p>
-<p align="center"><em>إدارة خوادم MCP: السجلّ بأنواع النقل (HTTP/SSE/stdio) وحالة الصحة وإعداد لكل خادم.</em></p>
-
-### العمليات
-
-- **لوحة تحكم Vue 3** — واجهة ويب مدمجة لإدارة المزوّدين والنماذج والمفاتيح والاستخدام و
-  MCP ([CrossLink-UI-Standard](https://github.com/HotRiceNoodles/CrossLink-UI-Standard))
-- **Playground للإدارة** — اختبر المحادثة والتدفق وتوليد الصور و TTS / التفريغ النصي
-  والفيديو و Responses API من لوحة التحكم، عبر سلسلة التراجع الحقيقية
-- **وضع تجريبي بلا تكلفة** — مزوّد وهمي اختياري + مفتاح تجريبي مدمج يشغّل صفحة تجربة
-  عامة `/demo` دون أي إنفاق على المزوّدين
-- **متعدد النسخ** — Redis Pub/Sub لمزامنة سجلّ المزوّدين ودوروربين موزّع
-- **إيقاف سلس** — تصريف من 5 مراحل: تدفقات SSE الجارية → إيقاف HTTP → تصريف العمال →
-  إلغاء goroutines الخلفية → تنظيف قاعدة البيانات
-- **نشر بأمر واحد** — Docker Compose يُقوم البوابة والواجهة الأمامية و PostgreSQL و Redis
-  بأمر واحد
-
----
-
-## البنية
-
-<p align="center">
-  <img src="imgs/Architecture.png" alt="بنية CrossLink" width="720">
-</p>
-
-```
-العميل → مصادقة/RBAC/تحديد المعدل → محلّل المسار → FallbackEngine → مهايئ المزوّد → LLM المصدر
-```
-
-طالع [البنية](docs/architecture.md) لتدفّق الطلبات، وآلة حالة المترجم، وميزانية مهلة
-محرك التراجع، والإيقاف السلس من 5 مراحل.
-
----
-
-## API
-
-تُعرّض البوابة نقاط نهاية متوافقة مع OpenAI (`/v1/chat/completions` و `/v1/models`)
-وأخرى متوافقة مع Anthropic (`/v1/messages`)، وتوليد فيديو على `/v1/videos`، وبوابة MCP
-على `/mcp/:server`. كما تُقدَّم مواصفة OpenAPI قابلة للاستيراد على `/openapi.json` —
-استوردها في Postman أو ولّد منها SDK. المرجع الكامل، بما يشمل أشكال الطلب/الاستجابة
-وأكواد الأخطاء وترويسات `x-crosslink-fallback-*`، في
-[docs/api-reference.md](docs/api-reference.md).
-
----
-
-## الإعدادات
-
-جميع الإعدادات في `configs/config.yaml` (طالع
-[`configs/config.example.yaml`](configs/config.example.yaml) لكل المفاتيح). كل قيمة
-يمكن تجاوزها بمتغيرات البيئة باستخدام البادئة `CL_` (مثل `CL_DATABASE_HOST` و
-`CL_REDIS_PORT`). الأساسيات:
-
-```yaml
-database:            # PostgreSQL / KingbaseES
-  host: localhost
-  port: 5432
-  user: crosslink
-  password: crosslink
-  dbname: crosslink
-
-redis:
-  host: localhost
-  port: 6379
-
-admin:
-  username: admin
-  password: changeme
-  jwt_secret: "change-me-to-a-random-secret"
-
-crypto:
-  mode: standard    # standard (SHA-256/RSA/AES) أو gm (SM3/SM2/SM4)
-```
-
-تُحمّل المزوّدون من `configs/providers.yaml` عند أول تشغيل:
-
-```yaml
-providers:
-  - name: deepseek
-    adapter_type: openai_compatible
-    base_url: https://api.deepseek.com/v1
-    api_key: ${DEEPSEEK_API_KEY}
-    models:
-      - name: deepseek-chat
-        provider_model: deepseek-chat
-```
-
----
-
-## النشر
-
-عمليات النشر الأولى تمر عبر مسار التهيئة في البدء السريع (طالع أعلاه)؛ والتحديثات
-اللاحقة:
-
-```bash
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --build   # الإنتاج
-```
-
-على شبكات الصين، ابنِ صورة البوابة بـ `deployments/docker/Dockerfile.cn` وصدّر
-`FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn`
-(مرايا Go/npm مُهيّأة مسبقاً).
+على شبكات الصين، يُبنى بالـ Dockerfile الخاص بالصين افتراضياً (مرايا Go/npm
+مُهيّأة مسبقاً)؛ استخدم `CROSSLINK_CN=0` للاختيار العادي.
 
 كما يتضمن المستودع: إعداد Nginx جاهزاً للإنتاج (TLS، ترويسات أمان، تدفق SSE) في
 `deployments/nginx/`، و Caddyfile لـ HTTPS تلقائي، ووحدة systemd، ونشر GM مخصّص
@@ -510,34 +314,10 @@ docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --b
 
 → طالع [النشر](docs/deployment.md) لكل الخيارات وملاحظات التوسّع متعدد النسخ.
 
----
-
-## التوثيق
-
-- [البنية](docs/architecture.md) — تدفّق الطلبات، آلة حالة المترجم، محرك التراجع
-- [التوجيه و Failover](docs/routing-and-failover.md) — الاستراتيجيات، قاطع الدائرة، تصنيف الأخطاء
-- [بوابة MCP](docs/mcp-gateway.md) — النقل، تحكم وصول لكل أداة، بيانات اعتماد مُشفّرة
-- [مرجع الـ API](docs/api-reference.md) — مرجع كامل لنقاط النهاية
-- [النشر](docs/deployment.md) — كل متغيّرات النشر
-- [سجل التغييرات](CHANGELOG.md) — تاريخ الإصدارات
-
----
+</details>
 
 ## خارطة الطريق
 
-CrossLink قيد التطوير النشط. التركيز الحالي:
-
-- [x] حواجز وقائية للمزوّدين مع توجيه واعٍ بالصحة
-- [x] ملاحظة توزيع التوجيه (`/admin/api/routing/stats`)
-- [x] عدّادات تزامن ذاتية الاستشفاء (نبضة TTL)
-- [x] ترجمة OpenAI Responses API (تدفق + غير تدفق) — المحرّك ومدخل Playground في
-  Community؛ مسار `/v1/responses` العام يصدر مع الإصدارات التجارية
-- [x] CAPTCHA منزلق مُستضاف ذاتياً (جاهز للعزل)
-- [x] محرّكات حواجز مجتمعية (كلمات مفتاحية / طول / كشف بيانات اعتماد) مع إدارة CRUD
-- [x] Playground مدمج للإدارة (محادثة، صور، صوت، فيديو، Responses)
-- [x] وضع تجريبي بلا تكلفة (مزوّد وهمي + صفحة `/demo` عامة)
-- [x] مواصفة OpenAPI مدمجة على `/openapi.json`
-- [x] ترحيل بلا تغيير مفاتيح: استيراد مفاتيح المزوّدين الحالية كما هي
 - [ ] قواعد تنبيه حواجز المزوّدين (Enterprise) — قيد التنفيذ
 - [ ] توسيع منظومة محرّكات الحواجز (مصنّفات ML)
 - [ ] ميزانيات وتدقيق متعدد الفرق (Enterprise)
@@ -572,6 +352,8 @@ CrossLink قيد التطوير النشط. التركيز الحالي:
 
 ### التطوير
 
+<div dir="ltr">
+
 ```bash
 make build          # بناء الملف التنفيذي (bin/crosslink)
 make run            # تشغيل الخادم
@@ -579,6 +361,8 @@ make test           # تشغيل كل الاختبارات
 make lint           # تشغيل golangci-lint
 make clean          # إزالة نتاجات البناء
 ```
+
+</div>
 
 ## المساهمون
 

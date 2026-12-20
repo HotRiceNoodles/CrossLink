@@ -1,327 +1,208 @@
 <div align="center">
 
-<img src="imgs/CrossLinkBanner.png" alt="CrossLink Banner">
+<img src="imgs/crosslink.svg" alt="CrossLink" width="100%">
 
-<br/>
+[English](README.md) · [中文](README_zh.md) · [한국어](README_ko.md) · [العربية](README_ar.md)
 
-<img src="https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go" alt="Go Version">
-<img src="https://goreportcard.com/badge/github.com/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Go Report Card">
-<img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge" alt="License">
-<img src="https://img.shields.io/badge/PRs-Welcome-brightgreen?style=for-the-badge" alt="PRs Welcome">
+[![CI](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg)](https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink)](https://github.com/HotRiceNoodles/CrossLink/releases)
+[![Go](https://img.shields.io/badge/Go-1.26.2%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
 
-<br/>
+# CrossLink · 자체 호스팅 AI 게이트웨이
 
-<img src="https://github.com/HotRiceNoodles/CrossLink/actions/workflows/ci.yml/badge.svg?style=for-the-badge" alt="CI">
-<img src="https://img.shields.io/github/v/release/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Latest Release">
-<img src="https://img.shields.io/github/stars/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Stars">
-<img src="https://img.shields.io/github/discussions/HotRiceNoodles/CrossLink?style=for-the-badge" alt="Discussions">
+기존 OpenAI 또는 Anthropic SDK로 여러 공급자의 모델을 호출하세요. CrossLink가 프로토콜을 변환하고 장애 시 공급자를 전환합니다. 하나의 대시보드에서 API 키, 사용량, MCP 도구 권한을 관리할 수 있습니다.
 
-<br/>
-<br/>
-
-# CrossLink
-
-### 하나의 게이트웨이. 모든 모델. 벤더 종속 제로.
-
-**OpenAI 및 Anthropic 호환 LLM API 게이트웨이**
-
-[English](README.md) | [中文](README_zh.md) | [العربية](README_ar.md) | [한국어](README_ko.md)
-
-양방향 프로토콜 변환, 오류 분류 기반 페일오버, 툴 단위 RBAC가 있는 MCP 게이트웨이,
-플러그형 가드레일, 기본 내장 관리 대시보드를 갖춘 통합 프록시 — OpenAI, Anthropic,
-Azure, DeepSeek, Qwen, Ollama 및 모든 OpenAI 호환 프로바이더를 지원합니다.
-
-[빠른 시작](#빠른-시작) · [몇 분 만의 마이그레이션](#몇-분-만의-마이그레이션) · [왜 CrossLink인가?](#왜-crosslink인가) · [핵심 하이라이트](#핵심-하이라이트) · [성능](#성능) · [문서](docs/README.md) · [스폰서](#스폰서)
+**[빠른 시작](#빠른-시작) · [로컬 데모](#로컬-데모) · [실제 모델 연결](#실제-모델-연결) · [SDK 마이그레이션](#sdk-마이그레이션) · [문서](docs/README.md)**
 
 </div>
 
----
+## 왜 CrossLink인가
+
+| 목표 | 작동 방식 |
+|---|---|
+| Anthropic SDK로 DeepSeek 호출 | 스트리밍과 도구 호출을 포함해 OpenAI Chat Completions와 Anthropic Messages를 양방향으로 변환합니다. |
+| 요청 제한 시 서비스 유지 | 모델 하나에 여러 공급자를 연결합니다. 요청 제한과 할당량 소진에 서로 다른 대기 시간을 적용하고 전환 내역을 응답 헤더에 표시합니다. |
+| 팀별 도구 접근 관리 | 키, 팀, 역할별로 MCP 도구를 허용하거나 차단하고 호출을 기록합니다. |
+| 프롬프트에 포함된 인증 정보 감지 | 모델별 가드레일로 민감한 정보를 차단하거나 마스킹하고 탐지 내역을 기록할 수 있습니다. |
+| 비용과 지연 시간 파악 | 대시보드에서 요청 수, 토큰 사용량, 비용, 첫 토큰 지연 시간과 오류율을 확인합니다. |
+
+OpenAI, Anthropic, Azure OpenAI, DeepSeek, Qwen, Ollama 및 기타 OpenAI 호환 서비스를 연결할 수 있습니다.
+
+<p align="center">
+  <img src="imgs/Dashboard.png" alt="사용량, 비용 및 지연 시간 대시보드" width="840">
+</p>
 
 ## 빠른 시작
 
-### 스크립트 하나로 게이트웨이 전체 시작 (Docker Compose)
+Linux 터미널에 Git, Bash, curl, Docker Engine 23+ 및 Docker Compose v2를 준비하세요. `docker info`가 정상 동작하고 **80번 포트가 비어 있는지** 확인하세요. Compose가 PostgreSQL과 Redis도 실행합니다.
 
 ```bash
 git clone https://github.com/HotRiceNoodles/CrossLink.git
 cd CrossLink
 bash scripts/install.sh
+curl -fsS http://localhost/health
 ```
 
-이 스크립트는 환경 점검, 이미지 빌드/풀, 최초 1회 초기화를 수행한 뒤 게이트웨이,
-대시보드, PostgreSQL, Redis를 모두 시작합니다. 완료되면 모든 서비스가 단일 진입점
-`http://localhost` (80 포트)에서 제공됩니다.
+기본값인 `docker`를 선택하고 비밀번호를 설정하세요. `{"status":"ok"}`가 나오면 준비가 끝난 것입니다. [대시보드](http://localhost)에 `admin`과 저장소 루트의 `.env`에 있는 `ADMIN_PASSWORD`로 처음 로그인하고 비밀번호를 변경하세요.
 
-**사전 요구 사항:** Docker 및 Docker Compose (루트가 아닌 사용자: `sudo usermod -aG
-docker $USER` 후 재로그인, 또는 명령 앞에 `sudo` 붙이기), **또는** 소스 빌드용
-Go 1.22+. PostgreSQL 14+ (또는 KingbaseES)와 Redis 7+는 Compose 외부에서 실행할
-때만 필요합니다.
+> `.env`를 안전하게 백업하세요. `ENCRYPTION_KEY`는 분실하면 복구할 수 없습니다. 호스트의 80번 포트에 HTTP가 열리므로 신뢰할 수 있는 환경에서 테스트하고 외부 공개 전에 [HTTPS](docs/deployment.md#reverse-proxy)를 설정하세요.
 
-> **데이터베이스 지원:** PostgreSQL 14+와 KingbaseES는 마이그레이션이 완전한
-> 1급 백엔드입니다. MySQL과 SQLite는 **실험적**입니다 — 마이그레이션이 초기
-> 스키마까지만 제공되며 평가용으로만 적합합니다.
+**아래 두 방법 중 하나**를 선택한 뒤 [첫 요청](#첫-요청-보내기)을 보내세요. 저장소 루트에서 같은 Bash 세션을 사용하세요.
 
-> **프로바이더 키가 아직 없나요?** 무비용 데모 모드를 켜보세요 (mock 프로바이더 +
-> 데모 키로 공개 `/demo` 페이지 구동) — [데모 모드](#demo-mode) 참고.
+### 로컬 데모
 
-<p align="center">
-  <img src="imgs/Dashboard.png" alt="관리 대시보드 개요" width="720">
-</p>
-<p align="center"><em>관리 대시보드: 요청량, 비용, 토큰 사용량, 지연시간, 오류율, 모델 분포를 한눈에.</em></p>
+공급자 키 없이 체험할 수 있습니다. 새 설치에서 한 번만 실행하세요. OpenSSL로 생성한 데모 키는 `mock-gpt4`와 `mock-sonnet`만 허용합니다. 유료 모델 호출 없이 게이트웨이를 거칩니다.
+
+```bash
+export CROSSLINK_MODEL=mock-gpt4
+demo_token=$(openssl rand -hex 24) &&
+export CROSSLINK_API_KEY="cl-demo-$demo_token" &&
+printf '\nDEMO_ENABLED=true\nDEMO_API_KEY=%s\n' "$CROSSLINK_API_KEY" >> .env &&
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --wait
+```
+
+`.env`에 이미 설정이 있으면 중복 추가하지 말고 기존 값을 사용하세요. 준비가 끝나면 [요청을 보내거나](#첫-요청-보내기) [데모 페이지](http://localhost/demo)를 여세요.
+
+### 실제 모델 연결
+
+1. [대시보드](http://localhost)에서 **Providers**를 여세요.
+2. 공급자를 추가하거나 편집하세요. DeepSeek의 경우 `OpenAI Compatible`을 선택하고 `https://api.deepseek.com/v1`과 공급자 키를 입력한 뒤 활성화하세요.
+3. 모델을 추가하세요. **Model Name**에 앱에서 쓸 `team-chat`을, **Provider Model**에 계정에서 사용 가능한 모델 ID(예: `deepseek-chat`)를 입력하고 저장한 뒤 활성화하세요.
+4. **API Keys**에서 게이트웨이 키를 생성하고 복사하세요. 권한을 제한한다면 `team-chat`과 OpenAI를 허용하세요. 두 SDK를 모두 테스트하려면 Anthropic도 허용하세요.
+
+<details>
+<summary>모델 매핑 화면 보기</summary>
+
+![모델 매핑 화면 보기](imgs/Provider.png)
+
+</details>
+
+아래 프롬프트에 **게이트웨이 키**를 붙여 넣으세요. 입력은 표시되지 않습니다. 공급자 키는 대시보드에만 입력하세요. 실제 요청에는 비용이 발생할 수 있습니다.
+
+```bash
+export CROSSLINK_MODEL=team-chat
+export CROSSLINK_API_KEY
+read -rs -p 'CrossLink API key: ' CROSSLINK_API_KEY && echo
+```
 
 ### 첫 요청 보내기
 
-관리 대시보드(`http://localhost`)에서 API 키를 생성한 뒤:
-
 ```bash
-curl http://localhost/v1/chat/completions \
-  -H "Authorization: Bearer cl-your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "deepseek-chat",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
+curl -sS http://localhost/v1/chat/completions \
+  -H "Authorization: Bearer $CROSSLINK_API_KEY" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<JSON
+{
+  "model": "$CROSSLINK_MODEL",
+  "messages": [{"role": "user", "content": "Hello!"}]
+}
+JSON
 ```
 
-**OpenAI SDK (Python)**
+`choices[0].message.content`에서 응답을 확인하세요. 데모의 기본 응답은 다음과 같습니다.
+
+```text
+[Mock] Model: mock-gpt4. Received 1 messages. This is a simulated response.
+```
+
+<details>
+<summary>첫 요청 문제 해결</summary>
+
+- **연결 실패** — 80번 포트 충돌과 아래 서비스 상태 및 로그를 확인한 뒤 `/health`를 다시 호출하세요.
+- **401 또는 403** — 현재 터미널의 게이트웨이 키와 모델 및 프로토콜 권한을 확인하세요.
+- **모델 또는 공급자 오류** — `CROSSLINK_MODEL`이 공개 모델명과 일치하는지 확인하고 공급자의 모델 ID, 키, 할당량을 점검하세요.
+- **로그인 실패** — `ADMIN_PASSWORD`는 초기 암호입니다. 변경 후에는 데이터베이스의 값이 적용되므로 `.env`를 수정해도 초기화되지 않습니다.
+
+```bash
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml ps
+docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --tail=80 gateway
+```
+
+</details>
+
+## SDK 마이그레이션
+
+두 예제 모두 앞서 설정한 환경 변수를 사용합니다. DeepSeek에 연결한 `team-chat`을 두 SDK에서 호출해 프로토콜 변환을 확인하세요.
+
+| SDK | `base_url` | HTTP |
+|---|---|---|
+| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
+| Anthropic | `http://localhost` | `POST /v1/messages` |
+
+<details>
+<summary>OpenAI · Python</summary>
+
+```bash
+python -m pip install openai
+```
 
 ```python
+import os
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost/v1",
-    api_key="cl-your-api-key"
-)
-
+client = OpenAI(base_url="http://localhost/v1", api_key=os.environ["CROSSLINK_API_KEY"])
 response = client.chat.completions.create(
-    model="deepseek-chat",
-    messages=[{"role": "user", "content": "Hello!"}]
+    model=os.environ["CROSSLINK_MODEL"],
+    messages=[{"role": "user", "content": "Hello!"}],
 )
 print(response.choices[0].message.content)
 ```
 
-**Anthropic SDK (Python)** — Anthropic 엔드포인트에서 `deepseek-chat` 모델을
-쓰고 있다는 점에 주목하세요: CrossLink가 뒤에서 Anthropic → OpenAI → DeepSeek
-번역을 수행합니다.
+</details>
+
+<details>
+<summary>Anthropic · Python</summary>
+
+```bash
+python -m pip install anthropic
+```
 
 ```python
-import anthropic
+import os
+from anthropic import Anthropic
 
-client = anthropic.Anthropic(
-    base_url="http://localhost",
-    api_key="cl-your-api-key"
+client = Anthropic(base_url="http://localhost", api_key=os.environ["CROSSLINK_API_KEY"])
+response = client.messages.create(
+    model=os.environ["CROSSLINK_MODEL"],
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Hello!"}],
 )
-
-message = client.messages.create(
-    model="deepseek-chat",
-    max_tokens=1024,
-    messages=[{"role": "user", "content": "Hello!"}]
-)
-print(message.content[0].text)
-```
-
-**Claude Code** — 환경변수 두 개로 CLI를 CrossLink로 향하게 하면, 라우팅되는
-모든 모델이 Anthropic 프로토콜로 응답합니다. Anthropic 계정 불필요: DeepSeek,
-Qwen, Ollama, OpenAI 모델이 네이티브 Claude 모델처럼 `/v1/messages`에
-응답합니다.
-
-```bash
-export ANTHROPIC_BASE_URL=http://localhost
-export ANTHROPIC_AUTH_TOKEN=cl-your-api-key
-claude
-```
-
-### 기타 시작 방법
-
-<details>
-<summary><b>수동 Docker Compose 설치</b> — 스크립트가 대신 해주는 세 단계</summary>
-
-최초 1회 `crosslink init`이 모든 시크릿(관리자 비밀번호, JWT 시크릿, 암호화 키,
-게이트웨이 인증 키)을 생성해 compose가 읽는 `.env`에 작성합니다 — 게이트웨이는
-기본 자격 증명으로는 부팅을 거부하므로 이 단계를 건너뛰지 마세요:
-
-```bash
-# 1. 게이트웨이 이미지 빌드
-docker build -f deployments/docker/Dockerfile -t crosslink:local .
-
-# 2. 최초 1회 초기화: 대화형; .env를 작성하고 생성된 시크릿을 출력합니다.
-docker run --rm -it -v "$(pwd)":/host crosslink:local init -out /host/.env
-
-# 3. 전체 시작 (첫 실행 시 프런트엔드 빌드)
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-`.env`는 백업하세요: 마스터 암호화 키가 들어 있으며 **분실 시 복구할 수
-없습니다**.
-
-</details>
-
-<details>
-<summary><b>중국 네트워크</b> — 가속 clone과 CN Dockerfile</summary>
-
-가속기로 clone
-(`git clone https://gh-proxy.com/https://github.com/HotRiceNoodles/CrossLink.git`)하고
-CN Dockerfile로 빌드하세요 (Go/npm 미러 사전 구성):
-
-```bash
-docker build -f deployments/docker/Dockerfile.cn -t crosslink:local .
-# 이후 위의 2, 3단계 동일. 3단계에서는 CN 프런트엔드 Dockerfile 사용:
-export FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-베이스 이미지(`golang`, `node`, `postgres` 등) 풀이 타임아웃되면 먼저
-`/etc/docker/daemon.json`에 registry mirror를 구성하세요. 전체 안내는
-[배포 문서](docs/deployment.md)에 있습니다.
-
-</details>
-
-<a id="demo-mode"></a>
-<details>
-<summary><b>데모 모드</b> — 업스트림 비용 없이 CrossLink 체험</summary>
-
-Mock 프로바이더(모델 `mock-sonnet` / `mock-gpt4`)와 내장 데모 키가 공개
-`/demo` 체험 페이지를 구동합니다:
-
-```bash
-echo "DEMO_ENABLED=true" >> .env
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d
-```
-
-데모 API 키는 자동 생성되어 시작 시 로그에 출력됩니다
-(`docker compose logs gateway | grep 'demo api key'`); `.env`에 `DEMO_API_KEY`를
-설정하면 원하는 값으로 고정할 수 있습니다.
-
-</details>
-
-<details>
-<summary><b>개발자 빠른 시작</b> — 체크아웃에서 바로 빌드</summary>
-
-dev 구성은 `.env` 없이 체크아웃에서 바로 빌드합니다 — 단, 이 경우에도 게이트웨이는
-환경변수로 실제 자격 증명을 요구합니다 (위 참고):
-
-```bash
-docker compose -f deployments/docker-compose.dev.yaml up --build
+print(response.content[0].text)
 ```
 
 </details>
 
+기존 앱을 이전할 때는 먼저 기존 모델명을 매핑하세요. 대시보드에서 한 번에 최대 100개의 기존 키를 가져와 모델과 프로토콜을 제한할 수 있습니다. 한 클라이언트의 `base_url`을 바꾸고 요청을 검증한 후 나머지를 이전하세요.
+
+## 더 알아보기
+
+- [라우팅 및 장애 조치](docs/routing-and-failover.md) · 가중치, 순환, 지연 시간, 비용 기반 전략과 `x-crosslink-fallback-*` 헤더
+- [모델 매핑](docs/model-mapping.md) · 앱의 모델명을 유지하면서 공급자 변경
+- [MCP 게이트웨이](docs/mcp-gateway.md) · 서버 등록, 도구 검색, 권한 및 감사
+- [API 참조](docs/api-reference.md) · 요청 형식, 오류 및 [로컬 OpenAPI 명세](http://localhost/openapi.json). Community에서는 Playground에서 Responses를 제공합니다. 공개 `/v1/responses` 경로는 상용 버전에서 지원합니다.
+- [배포](docs/deployment.md) · 수동 설치, 미러, 소스 빌드(Go 1.26.2+), GM 암호화 및 확장. [아키텍처](docs/architecture.md)와 [변경 내역](CHANGELOG.md)도 참고하세요.
+
 <details>
-<summary><b>소스에서 빌드</b></summary>
+<summary>MCP 대시보드와 아키텍처 보기</summary>
 
-```bash
-git clone https://github.com/HotRiceNoodles/CrossLink.git
-cd CrossLink
-cp configs/config.example.yaml configs/config.yaml
-# config.yaml에 데이터베이스와 Redis 설정을 입력
-make build
-./bin/crosslink
-```
+![MCP](imgs/MCP.png)
 
-소스 실행 시 게이트웨이는 `:8080`에서 수신합니다 — 위 예시의 주소를
-`http://localhost:8080`으로 바꾸세요.
+![CrossLink](imgs/Architecture.png)
 
 </details>
-
----
-
-## 몇 분 만의 마이그레이션
-
-게이트웨이로 전환하는 것은 보통 키 재발급과 모든 클라이언트 설정 수정을 의미합니다.
-CrossLink는 그렇지 않습니다:
-
-- **기존 키를 그대로 가져오기** — 현재의 OpenAI / Anthropic / Gemini / Azure 키를
-  관리 대시보드에 붙여넣으세요(배치 가져오기, 1회 최대 100개); 키 문자열은 바이트
-  단위로 동일하게 유지되며, 재발급도 강제 로테이션도 없습니다
-- **클라이언트는 한 줄만 변경** — `base_url`을 CrossLink로 가리키기만 하면 끝
-- **재실행 가능한 설계** — 활성/비활성/로테이션된 키 전체에 대한 중복 감지로,
-  가져오기 마법사를 다시 실행해도 절대 혼란이 생기지 않습니다
-- **폐기 일정은 직접 정하기** — 가져온 각 키는 자신의 벤더를 기억하므로, 전환
-  완료 후 어떤 구 플랫폼 키를 폐기해야 하는지 정확히 알 수 있습니다; 그 사이
-  가져온 키는 강제 로테이션되지 않습니다
-- **첫날부터 권한 제한** — 가져오기 시 키별 모델 허용 목록과 프로토콜 제한
-  (OpenAI 전용 / Anthropic 전용)을 선택적으로 적용할 수 있어, 가져온 키가
-  과도한 권한을 갖는 일이 없습니다
-
-직접 키 환경에서 오든 다른 게이트웨이에서 오든 경로는 동일합니다: 프로바이더
-키를 변경 없이 옮기고, 클라이언트 `base_url`을 전환하고, 구 플랫폼은 편할 때
-정리하면 됩니다.
-
----
-
-## 왜 CrossLink인가?
-
-모든 LLM 프로바이더는 API 형식, 인증 방식, 기능 구성이 서로 다릅니다. 하나씩
-맞춰 코드를 고치는 일은 번거롭고 오류가 잦으며, 벤더에 묶어버립니다.
-
-CrossLink는 애플리케이션과 모든 LLM 프로바이더 사이의 **범용 어댑터**입니다:
-
-- **단일 엔드포인트**: 코드는 OpenAI 또는 Anthropic 형식 중 하나로 단일 API와
-  통신합니다
-- **모든 프로바이더**: 요청은 OpenAI, Anthropic, Azure, DeepSeek, Qwen, Ollama,
-  또는 모든 OpenAI 호환 서비스로 라우팅됩니다
-- **양방향 번역**: OpenAI, Anthropic, OpenAI Responses API 간의 완전한 스트리밍
-  SSE 변환 — 툴 사용과 확장 사고(extended thinking) 포함
-- **분류 기반 복원력**: 페일오버는 눈먼 재시도가 아닙니다. 오류는 영구성(쿼터/
-  빌링 — 1회 아웃, 긴 쿨다운)과 일시성(레이트 리밋 — 임계값 기반)으로 분류되어,
-  재시도는 실제로 성공할 수 있는 곳에만 쓰입니다
-- **관측 가능한 라우팅**: 모든 응답이 `x-crosslink-fallback-*` 헤더를 담고 있고,
-  라우팅 통계 API가 설정-vs-실제 트래픽 분포를 보여줘 드리프트를 확인할 수
-  있습니다
-
-**대표적인 사용 사례:**
-
-- 여러 프로바이더를 하나의 엔드포인트와 하나의 클라이언트 자격 증명 뒤로 통합
-- Anthropic 프로토콜 클라이언트(Claude Code, Anthropic SDK)를 Anthropic 외
-  모델을 포함한 모든 모델로 구동
-- 클라이언트 수정 없이 직접 키 또는 기존 게이트웨이 환경에서 전환
-  ([몇 분 만의 마이그레이션](#몇-분-만의-마이그레이션))
-- 툴 단위 RBAC와 감사 로그로 MCP 툴 접근 중앙화
-- 완전 오프라인 / 信创(신창) 환경 배포 (중국 국가 암호, 외부 캡차·텔레메트리
-  의존 없음)
-
-**일반적인 OpenAI 호환 게이트웨이와의 비교:**
-
-| | CrossLink | 일반적인 게이트웨이 |
-|---|---|---|
-| 스트리밍 번역 OpenAI ↔ Anthropic ↔ Responses | ✅ 전 방향, 상태 머신 | 주로 OpenAI 형식 입출력만 |
-| 페일오버 | 오류 분류 + 서킷 브레이커 | 눈먼 재시도 / HTTP 코드 기반 |
-| 툴 단위 RBAC가 있는 MCP 게이트웨이 | ✅ | 드묾 |
-| 기존 키로 마이그레이션 | ✅ 그대로 가져오기, 클라이언트는 `base_url`만 변경 | 게이트웨이 키 재발급 |
-| 중국 국가 암호(SM2/SM3/SM4) + 에어갭 | ✅ HMAC-SM3 JWT 포함 | — |
-| 기본 내장 관리 대시보드 + 플레이그라운드 | ✅ | 제각각 |
-
----
-
-## 핵심 하이라이트
-
-- **양방향 스트리밍 번역** — 실제 상태 머신(요청 단위 재작성이 아님)으로 OpenAI ↔
-  Anthropic ↔ Responses API 전 방향 지원: thinking 블록, 부분 JSON 툴 인자,
-  스트림 중간 토큰 카운팅. → [아키텍처](docs/architecture.md)
-- **제로 키 마이그레이션** — 기존 프로바이더 키를 변경 없이 가져오기; 클라이언트는
-  `base_url`만 전환. → [몇 분 만의 마이그레이션](#몇-분-만의-마이그레이션)
-- **오류 분류 페일오버** — DB 기반 규칙 테이블이 영구성/일시성 오류를 구분;
-  half-open single-flight 탐사로 불안정한 프로바이더 복귀 시 스탬피드 방지.
-  → [라우팅 & 페일오버](docs/routing-and-failover.md)
-- **툴 단위 RBAC가 있는 MCP 게이트웨이** — 전송 추상화, singleflight 캐싱된 툴
-  발견, 암호화된 자격 증명, 키/팀/역할 단위 허용·차단 목록. → [MCP 게이트웨이](docs/mcp-gateway.md)
-- **플러그인 레지스트리형 가드레일** — `RegisterEngine`으로 어떤 엔진이든(정규식,
-  외부 API, 향후 ML) 추가 가능; block / log / mask 동작, 모델별 설정, fail-open
-  또는 fail-closed. → [아키텍처](docs/architecture.md)
-- **라우팅 투명성 + 자가 치유 카운터** — `x-crosslink-fallback-*` 헤더, 라우팅
-  분포 API, 그리고 Redis Lua + TTL 하트비트로 (프로바이더, 모델)별 동시성/RPM
-  제한 — 프로세스가 죽어도 프로바이더가 "바쁨" 상태에 갇히지 않습니다.
-- **중국 국가 암호 + 에어갭 대응** — SM2/SM3/SM4 모드(HMAC-SM3 JWT 서명 포함)와
-  자체 호스팅 슬라이더 CAPTCHA. reCAPTCHA/hCaptcha 의존 없음 — 信创 규정 준수를
-  위한 완전 오프라인 배포 가능. → [배포](docs/deployment.md)
-
----
 
 ## 성능
+
+2 vCPU, 1.6 GB 서버에서 Nginx 조정 후 **동시 스트리밍 사용자 3,000명에서 성공률 100%**, 5,000명에서 97.9%를 기록했습니다. 동시 사용자 수와 초당 요청 수는 다른 지표입니다.
+
+<details>
+<summary>두 설정과 최대 리소스 사용량 보기</summary>
 
 실제 배포에서 측정(2026-12; 2 vCPU / 1.6GB 클라우드 머신에서 Docker Compose
 전체 스택 실행 — 게이트웨이, nginx, PostgreSQL, Redis):
 
-**기본 설정** (nginx `worker_connections=1024`):
+**기준 설정** (nginx `worker_connections=1024`):
 
 | 동시 스트리밍 사용자 | 성공률 | 게이트웨이 피크 |
 |---|---|---|
@@ -337,202 +218,30 @@ CrossLink는 애플리케이션과 모든 LLM 프로바이더 사이의 **범용
 | 3000 | 100% | 코어 1개의 95% / 306MiB |
 | 5000 | 97.9% | 한계: 게이트웨이 인증 계층 (Redis/DB 조회) |
 
-\* 높은 수준의 지연시간 수치에는 부하 생성기 자체(공인망 위 수천 스레드)가
-포함되어 있습니다 — 상대적 참고용으로만 보세요.
+</details>
 
----
+## 업그레이드
 
-## 기능
+업데이트 전 상태를 확인하세요. 로컬 빌드라면 먼저 git pull로 코드를 갱신하세요.
 
-### 핵심 게이트웨이
+| 명령 | 용도 |
+|---|---|
+| `bash scripts/upgrade.sh --check` | 업데이트 확인 |
+| `bash scripts/upgrade.sh --status` | 설치 상태 확인 |
+| `bash scripts/upgrade.sh` | 전체 업그레이드 |
+| `bash scripts/upgrade.sh --frontend` | 프런트엔드만 |
+| `bash scripts/upgrade.sh --backend` | 백엔드만 |
+| `bash scripts/upgrade.sh --rollback` | 이전 버전 복원 |
 
-- **듀얼 프로토콜**: `/v1/chat/completions` (OpenAI)과 `/v1/messages` (Anthropic)를
-  자동 양방향 번역과 함께 제공, 스트리밍 포함
-- **멀티 프로바이더**: OpenAI, Anthropic, Azure OpenAI, DeepSeek, Qwen, Moonshot,
-  Ollama 및 모든 OpenAI 호환 프로바이더
-- **지능형 라우팅**: 6가지 전략 — 가중 랜덤, 라운드 로빈, 최소 지연, 최소 비용,
-  최소 부하, 카나리 배포
-- **자동 페일오버**: 서킷 브레이커가 있는 멀티 프로바이더 폴백 체인, 구성 가능한
-  재시도 정책(지수/고정/선형 백오프), 오류 분류
-- **응답 캐싱**: 모델별 TTL, gzip 압축, 사용자별 캐시 키 격리를 갖춘 Redis 기반 캐싱
-- **비디오 생성**: `POST /v1/videos` — 상태 폴링과 콘텐츠 다운로드, 채팅과 동일한
-  폴백 체인을 통과
-- **프롬프트 템플릿**: `/admin/api/templates`에서 관리되는 템플릿 카탈로그;
-  키 보유자는 `GET /v1/templates`로 확인 (메타데이터 + 바로 쓸 수 있는 curl 예시)
+<details>
+<summary>백업과 롤백</summary>
 
-<p align="center">
-  <img src="imgs/Provider.png" alt="프로바이더 및 모델 설정" width="720">
-</p>
-<p align="center"><em>프로바이더 & 모델 설정: 모델별 가중치, 우선순위, 가격, 라우팅 전략.</em></p>
+백엔드 변경 전에 데이터베이스를 백업하고 시작에 실패하면 이전 이미지를 복원합니다. 이전 버전으로 돌아가려면 `bash scripts/upgrade.sh --rollback`을 사용하세요. [배포 문서](docs/deployment.md#upgrading-an-existing-install)를 참고하세요.
 
-### 보안 및 제어
-
-- **레이트 리미팅**: 키별 RPM/TPM 제한, 전역 동시성 제어 (2000)
-- **RBAC**: 프로바이더, 모델, API 키, MCP에 대한 역할 기반 접근 제어
-- **예산 시행**: 키별·팀별 예산 한도를 게이트웨이에서 시행, 초과 시 자동 차단
-  (예산 관리 콘솔: Enterprise)
-- **가드레일**: 내장 엔진(키워드 필터, 길이 제한, 자동 시드 기본 규칙이 있는 자격
-  증명 유출 감지) + 플러그형 `RegisterEngine` 레지스트리; block / log / mask 동작,
-  관리 CRUD, 모델별 설정
-- **범위 지정 PAT**: CI / 머신 접근용 개인 액세스 토큰, 읽기 전용 사용량·예산·
-  상태 API 포함
-- **SSRF 방호**: 아웃바운드 프로바이더 요청에 다이얼·리다이렉트 단계 방어
-- **암호 유연성**: 표준(SHA-256/RSA/AES) 또는 중국 국가 암호(SM3/SM2/SM4)
-
-### 관측 가능성
-
-- **사용량 분석**: 토큰 사용량, 비용 추적(계층형 이미지 가격과 키별 가격 계수
-  포함), 지연시간 지표, 캐시 히트율, 요청별 폴백/재시도 횟수
-- **Prometheus 메트릭**: 모니터링용 내장 메트릭 엔드포인트
-- **OpenTelemetry**: 분산 트레이싱 지원
-- **구조화 로깅**: 요청 컨텍스트가 포함된 JSON 로그
-- **내장 OpenAPI 스펙**: Postman 임포트와 SDK 코드 생성을 위한 `/openapi.json`
-  기본 제공
-
-### MCP 게이트웨이
-
-- **Model Context Protocol**: HTTP/SSE 전송, 캐싱된 툴 발견, 헬스 체크
-- **권한 관리**: 주체별(키, 팀, 역할) 툴 접근 제어 (허용/차단)
-- **호출 로깅**: 월별 파티션과 자동 정리가 있는 완전한 툴 호출 로깅
-
-<p align="center">
-  <img src="imgs/MCP.png" alt="MCP 서버 관리" width="720">
-</p>
-<p align="center"><em>MCP 서버 관리: 전송 유형(HTTP/SSE/stdio), 상태, 서버별 구성을 갖춘 레지스트리.</em></p>
-
-### 운영
-
-- **Vue 3 관리 대시보드**: 프로바이더, 모델, 키, 사용량, MCP 관리용 내장 웹 UI
-  ([CrossLink-UI-Standard](https://github.com/HotRiceNoodles/CrossLink-UI-Standard))
-- **관리자 플레이그라운드**: 대시보드에서 실제 폴백 체인을 통해 채팅, 스트리밍,
-  이미지 생성, TTS / 전사, 비디오, Responses API 테스트
-- **무비용 데모 모드**: 선택적 mock 프로바이더 + 내장 데모 키로 업스트림 비용
-  없이 공개 `/demo` 체험 페이지 구동
-- **멀티 인스턴스**: Redis Pub/Sub 기반 프로바이더 레지스트리 동기화와 분산
-  라운드 로빈
-- **우아한 종료**: 5단계 드레인 — 진행 중 SSE 스트림 → HTTP 종료 → 워커 플러시 →
-  백그라운드 고루틴 취소 → DB 정리
-- **원커맨드 배포**: Docker Compose가 게이트웨이, 프런트엔드, PostgreSQL, Redis를
-  한 번에 시작
-
----
-
-## 아키텍처
-
-<p align="center">
-  <img src="imgs/Architecture.png" alt="CrossLink 아키텍처" width="720">
-</p>
-
-```
-클라이언트 → 인증/RBAC/레이트리밋 → 라우트 리졸버 → FallbackEngine → 프로바이더 어댑터 → 업스트림 LLM
-```
-
-요청 흐름, 스트리밍 변환기 상태 머신, 폴백 엔진의 타임아웃 예산, 5단계 우아한
-종료는 [아키텍처 문서](docs/architecture.md)를 참고하세요.
-
----
-
-## API
-
-게이트웨이는 OpenAI 호환(`/v1/chat/completions`, `/v1/models`)과 Anthropic
-호환(`/v1/messages`) 엔드포인트, `/v1/videos`의 비디오 생성, `/mcp/:server`의
-MCP 게이트웨이를 노출합니다. 임포트 가능한 OpenAPI 스펙이 `/openapi.json`으로
-기본 제공됩니다 — Postman에 임포트하거나 SDK를 생성하세요. 요청/응답 형태, 오류
-코드, `x-crosslink-fallback-*` 응답 헤더를 포함한 전체 참조는
-[docs/api-reference.md](docs/api-reference.md)에 있습니다.
-
----
-
-## 설정
-
-모든 설정은 `configs/config.yaml`에 있습니다(모든 키는
-[`configs/config.example.yaml`](configs/config.example.yaml) 참고). 모든 값은
-`CL_` 접두사 환경변수로 재정의할 수 있습니다(예: `CL_DATABASE_HOST`,
-`CL_REDIS_PORT`). 핵심 항목:
-
-```yaml
-database:            # PostgreSQL / KingbaseES
-  host: localhost
-  port: 5432
-  user: crosslink
-  password: crosslink
-  dbname: crosslink
-
-redis:
-  host: localhost
-  port: 6379
-
-admin:
-  username: admin
-  password: changeme
-  jwt_secret: "change-me-to-a-random-secret"
-
-crypto:
-  mode: standard    # standard (SHA-256/RSA/AES) 또는 gm (SM3/SM2/SM4)
-```
-
-프로바이더는 첫 실행 시 `configs/providers.yaml`에서 시드됩니다:
-
-```yaml
-providers:
-  - name: deepseek
-    adapter_type: openai_compatible
-    base_url: https://api.deepseek.com/v1
-    api_key: ${DEEPSEEK_API_KEY}
-    models:
-      - name: deepseek-chat
-        provider_model: deepseek-chat
-```
-
----
-
-## 배포
-
-최초 배포는 빠른 시작의 init 흐름을 따릅니다(위 참고); 이후 업데이트는:
-
-```bash
-docker compose --env-file .env -f deployments/docker-compose.prod.yaml up -d --build   # 운영
-```
-
-중국 네트워크에서는 `deployments/docker/Dockerfile.cn`으로 게이트웨이 이미지를
-빌드하고 `FRONTEND_DOCKERFILE=deployments/docker/Dockerfile.frontend.cn`을
-export하세요 (Go/npm 미러 사전 구성).
-
-또한 포함됨: `deployments/nginx/`의 운영 준비 완료 Nginx 설정(TLS, 보안 헤더,
-SSE 스트리밍), 자동 HTTPS를 위한 Caddyfile, systemd 유닛, 그리고
-`deployments/gm/`의 GmSSL/Nginx + TLCP를 갖춘 전용 GM(SM2/SM3/SM4) 배포.
-
-→ 모든 옵션과 멀티 인스턴스 확장 안내는 [배포 문서](docs/deployment.md)를
-참고하세요.
-
----
-
-## 문서
-
-- [아키텍처](docs/architecture.md) — 요청 흐름, 변환기 상태 머신, 폴백 엔진
-- [라우팅 & 페일오버](docs/routing-and-failover.md) — 전략, 서킷 브레이커, 오류 분류
-- [MCP 게이트웨이](docs/mcp-gateway.md) — 전송, 툴 단위 RBAC, 암호화된 자격 증명
-- [API 참조](docs/api-reference.md) — 전체 엔드포인트 참조
-- [배포](docs/deployment.md) — 모든 배포 변형
-- [체인지로그](CHANGELOG.md) — 릴리스 이력
-
----
+</details>
 
 ## 로드맵
 
-CrossLink는 활발히 개발 중입니다. 현재 집중 영역:
-
-- [x] 헬스 인지 라우팅이 있는 프로바이더 가드레일
-- [x] 라우팅 분포 관측 (`/admin/api/routing/stats`)
-- [x] 자가 치유 동시성 카운터 (TTL 하트비트)
-- [x] OpenAI Responses API 번역 (스트림 + 비스트림) — 엔진과 플레이그라운드는
-  Community에 포함; 공개 `/v1/responses` 라우트는 상용 에디션과 함께 제공
-- [x] 자체 호스팅 슬라이더 CAPTCHA (에어갭 대응)
-- [x] 커뮤니티 가드레일 엔진 (키워드 / 길이 / 자격 증명 감지) + 관리 CRUD
-- [x] 내장 관리자 플레이그라운드 (채팅, 이미지, 오디오, 비디오, Responses)
-- [x] 무비용 데모 모드 (mock 프로바이더 + 공개 `/demo` 페이지)
-- [x] `/openapi.json` 내장 OpenAPI 스펙
-- [x] 제로 키 마이그레이션: 기존 프로바이더 키를 그대로 가져오기
 - [ ] 프로바이더 가드 얼럿 규칙 (Enterprise) — 진행 중
 - [ ] 가드레일 엔진 생태계 확장 (ML 기반 분류기)
 - [ ] 멀티 팀 예산과 감사 (Enterprise)
