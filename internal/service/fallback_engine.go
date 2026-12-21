@@ -108,12 +108,85 @@ func (e *FallbackEngine) SetClassifier(c *ErrorClassifier) { e.classifier = c }
 
 // classify maps an upstream error to its classification. Only ProviderRows carry an
 // AdapterType, so the rule table is consulted solely then; without a classifier the
-// error degrades to its legacy ErrorType (always transient).
+// error degrades to its legacy ErrorType (always transient). The verdicts on the
+// request are recognized either way: they need no rule table.
 func (e *FallbackEngine) classify(route *router.RouteResult, err error) ClassifiedError {
 	if e.classifier != nil && route.ProviderRow != nil {
 		return e.classifier.Classify(route.ProviderRow.AdapterType, err)
 	}
-	return ClassifiedError{ErrorType: provider.ClassifyError(err)}
+	classified := ClassifiedError{ErrorType: provider.ClassifyError(err)}
+	if provider.RequestRejection(err) {
+		classified.Failover = provider.ContextLengthRejected(err)
+		classified.RequestRejection = !classified.Failover
+	}
+	classified.ProxyPage = provider.ProxyPage(err)
+	return classified
+}
+
+// RecordRefusal records an upstream refusal of a dispatch the caller drove
+// itself — the /v1/responses raw passthrough connects before an engine loop
+// can see the answer — and gives the route the same circuit, rate-limit and
+// plan-pool verdict every other attempt gets. A cancelled call (no error
+// type) says nothing about the route, and a verdict on the request says
+// nothing about its health (logNoHealthVerdict): neither is recorded.
+func (e *FallbackEngine) RecordRefusal(ctx context.Context, route *router.RouteResult, err error) {
+	classified := e.classify(route, err)
+	classified.plan = planFailureOf(route, err, classified)
+	if classified.noHealthVerdict() {
+		logNoHealthVerdict(route, classified, err)
+		return
+	}
+	e.recordFailure(ctx, route, classified, err)
+}
+
+// logNoHealthVerdict reports a failure the engine holds against no route:
+// the upstream turned the request down, or said this model's window is too
+// small for it. It is not a warning about the provider — the usage row of
+// the request carries the verdict.
+func logNoHealthVerdict(route *router.RouteResult, classified ClassifiedError, err error) {
+	what := "upstream rejected the request, stopping fallback"
+	if classified.Failover {
+		what = "upstream rejected the prompt for this model, trying the next node"
+	}
+	slog.Debug(what,
+		"provider", route.Provider.Name(),
+		"error_type", string(classified.ErrorType),
+		"upstream_status", upstreamStatusOf(err))
+}
+
+// RecordAccepted is RecordRefusal's counterpart: the upstream took the
+// request.
+func (e *FallbackEngine) RecordAccepted(ctx context.Context, route *router.RouteResult) {
+	e.recordSuccess(ctx, route)
+}
+
+// recordFailure applies the health verdict of one failed attempt: a plan
+// failure belongs to the account, a persistent failure opens the circuit at
+// once, anything else counts toward it — a rate limit on the model's own
+// circuit.
+func (e *FallbackEngine) recordFailure(ctx context.Context, route *router.RouteResult, classified ClassifiedError, err error) {
+	if classified.ErrorType == "" {
+		return // context cancellation/timeout: the probe outcome is unknown
+	}
+	name, model := route.Provider.Name(), route.ProviderModel
+	switch {
+	case classified.plan.Class != "":
+		e.recordPlanFailure(ctx, route, classified.plan, classified.ErrorType, err)
+	case classified.Persistent:
+		if e.health != nil {
+			e.health.RecordPersistentFailure(name, model, classified.Scope, 0)
+			e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
+		}
+	case e.health != nil:
+		if classified.ErrorType == provider.ErrorRateLimit {
+			// Rate limits are per-model: open the MODEL circuit, not the
+			// shared account circuit (isolation — see RecordRateLimitFailure).
+			e.health.RecordRateLimitFailure(name, model, retryAfterFrom(err))
+		} else {
+			e.health.RecordTransientFailure(name, model, retryAfterFrom(err))
+		}
+		e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
+	}
 }
 
 // retryAfterFrom extracts a Retry-After hint from a *ProviderError, if any.
@@ -260,27 +333,30 @@ func (e *FallbackEngine) ExecuteNonStream(
 				break
 			}
 
-			if classified.plan.Class != "" {
-				// A plan failure belongs to the account, not to the provider
-				// its sibling accounts share.
-				e.recordPlanFailure(ctx, route, classified.plan, classified.ErrorType, err)
-			} else if classified.Persistent {
-				if e.health != nil {
-					e.health.RecordPersistentFailure(name, model, classified.Scope, 0)
-					e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
+			// The upstream's verdict on the request: nothing here says the
+			// route is unhealthy. A verdict on the request itself ends the
+			// chain — the next node would judge the same request the same
+			// way; one on this node's model (a prompt over its context
+			// window) moves it on.
+			if classified.noHealthVerdict() {
+				logNoHealthVerdict(route, classified, err)
+				if !classified.Failover {
+					lastErr = err
+					break
 				}
-			} else if e.health != nil {
-				if classified.ErrorType == provider.ErrorRateLimit {
-					// Rate limits are per-model: open the MODEL circuit, not the
-					// shared account circuit (isolation — see RecordRateLimitFailure).
-					e.health.RecordRateLimitFailure(name, model, retryAfterFrom(err))
-				} else {
-					e.health.RecordTransientFailure(name, model, retryAfterFrom(err))
+			} else {
+				e.recordFailure(ctx, route, classified, err)
+				// A proxy's page is no reason to stop either: the next node is
+				// not behind that proxy.
+				if !classified.Persistent && !classified.ProxyPage && !shouldRetry(e.config.RetryOn, err) {
+					slog.Warn("non-retryable error, stopping fallback",
+						"provider", name,
+						"error_type", string(classified.ErrorType),
+						"persistent", classified.Persistent,
+						"error", err)
+					lastErr = err
+					break
 				}
-				e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
-			}
-
-			if classified.Persistent || shouldRetry(e.config.RetryOn, err) {
 				slog.Warn("retryable error, trying next provider",
 					"provider", name,
 					"error_type", string(classified.ErrorType),
@@ -288,28 +364,20 @@ func (e *FallbackEngine) ExecuteNonStream(
 					"scope", classified.Scope,
 					"rule_id", classified.RuleID,
 					"attempt", i+1)
-				lastErr = err
-
-				if e.config.RetryDelayMs > 0 && i+1 < maxAttempts {
-					timer := time.NewTimer(time.Duration(e.config.RetryDelayMs) * time.Millisecond)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						result.FinalError = ctx.Err()
-						return result
-					case <-timer.C:
-					}
-				}
-				continue
 			}
-
-			slog.Warn("non-retryable error, stopping fallback",
-				"provider", name,
-				"error_type", string(classified.ErrorType),
-				"persistent", classified.Persistent,
-				"error", err)
 			lastErr = err
-			break
+
+			if e.config.RetryDelayMs > 0 && i+1 < maxAttempts {
+				timer := time.NewTimer(time.Duration(e.config.RetryDelayMs) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					result.FinalError = ctx.Err()
+					return result
+				case <-timer.C:
+				}
+			}
+			continue
 		}
 
 		// Success
@@ -430,42 +498,37 @@ func (e *FallbackEngine) ExecuteStream(
 				break
 			}
 
-			if classified.plan.Class != "" {
-				e.recordPlanFailure(ctx, route, classified.plan, classified.ErrorType, err)
-			} else if classified.Persistent {
-				if e.health != nil {
-					e.health.RecordPersistentFailure(name, model, classified.Scope, 0)
-					e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
+			// The stream's chain reads a verdict on the request exactly as
+			// the non-streaming one does: a verdict on the request itself
+			// ends it, nothing recorded; one on this node's model moves it on.
+			if classified.noHealthVerdict() {
+				logNoHealthVerdict(route, classified, err)
+				if !classified.Failover {
+					lastErr = err
+					break
 				}
-			} else if e.health != nil {
-				if classified.ErrorType == provider.ErrorRateLimit {
-					// Rate limits are per-model: open the MODEL circuit, not the
-					// shared account circuit (isolation — see RecordRateLimitFailure).
-					e.health.RecordRateLimitFailure(name, model, retryAfterFrom(err))
-				} else {
-					e.health.RecordTransientFailure(name, model, retryAfterFrom(err))
+			} else {
+				e.recordFailure(ctx, route, classified, err)
+				// A proxy's page is no reason to stop either: the next node is
+				// not behind that proxy.
+				if !classified.Persistent && !classified.ProxyPage && !shouldRetry(e.config.RetryOn, err) {
+					lastErr = err
+					break
 				}
-				e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
 			}
-
-			if classified.Persistent || shouldRetry(e.config.RetryOn, err) {
-				lastErr = err
-
-				if e.config.RetryDelayMs > 0 && i+1 < maxAttempts {
-					timer := time.NewTimer(time.Duration(e.config.RetryDelayMs) * time.Millisecond)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						result.FinalError = ctx.Err()
-						return result
-					case <-timer.C:
-					}
-				}
-				continue
-			}
-
 			lastErr = err
-			break
+
+			if e.config.RetryDelayMs > 0 && i+1 < maxAttempts {
+				timer := time.NewTimer(time.Duration(e.config.RetryDelayMs) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					result.FinalError = ctx.Err()
+					return result
+				case <-timer.C:
+				}
+			}
+			continue
 		}
 
 		// Stream connection succeeded

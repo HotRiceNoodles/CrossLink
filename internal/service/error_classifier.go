@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -19,9 +20,33 @@ type ClassifiedError struct {
 	Persistent bool
 	Scope      string // "account"|"model" — from the matched rule; empty when not persistent
 	RuleID     int64  // id of the matched rule; 0 when no rule matched
+	// RequestRejection: the upstream's verdict is on the request itself, not
+	// on this route — a malformed prompt, an unknown parameter, an id the
+	// client made up (provider.RequestRejection). It says nothing about the
+	// provider's health and the next node would judge the same request the
+	// same way, so the engine records nothing for it and goes no further.
+	RequestRejection bool
+	// Failover: the verdict is on this node's model rather than on the request
+	// as such — a prompt over this model's context window (see
+	// provider.ContextLengthRejected). The next node may well carry it, so
+	// nothing is recorded for it either, but the chain moves on.
+	Failover bool
+	// ProxyPage: the route answered a page, not an API verdict — a proxy's or
+	// a WAF's block notice on a 400 or a 403 (provider.ProxyPage). It counts
+	// toward the route's transient failures, never as a one-strike circuit,
+	// and the chain moves on: the next node is not behind that proxy.
+	ProxyPage bool
 	// plan is the plan-pool verdict for an account route (planFailureOf):
 	// which cooldown the failure implies. Zero on every other route.
 	plan planFailure
+}
+
+// noHealthVerdict reports a failure that says nothing about the route's
+// health and that no quota rule or plan pattern claimed as an account fact:
+// the engine records nothing for it. RequestRejection ends the chain;
+// Failover moves it on.
+func (c ClassifiedError) noHealthVerdict() bool {
+	return c.plan.Class == "" && (c.RequestRejection || c.Failover)
 }
 
 // ruleView is the in-memory representation of an enabled error_classification_rule.
@@ -118,18 +143,36 @@ func NewErrorClassifier(loader ruleLoader, interval time.Duration) *ErrorClassif
 // Rules are evaluated in tie-break order (priority ASC, specific before global,
 // account before model, id ASC); the first quota match wins.
 //
-// Built-in deterministic 4xx (auth / not_found / bad_request) are persistent for
-// THIS provider row without needing a rule: the same request can never succeed
-// against it (dead credential; provider lost or never had the model — catalog
-// drift), but a different chain node may well serve it. Persistent makes the
-// FallbackEngine fail over instead of surfacing the error (a chain that stopped
-// dead on unknown-model was the filed bug) and opens the circuit one-strike.
-// quota rules above still win where configured (they may re-scope). auth is
-// account-scoped (credential is provider-wide); not_found/bad_request are
-// model-scoped (usually a per-model fact).
+// Built-in deterministic 4xx (auth / not_found, and a 400 that names a
+// missing model) are persistent for THIS provider row without needing a rule:
+// the same request can never succeed against it (dead credential; provider
+// lost or never had the model — catalog drift), but a different chain node
+// may well serve it. Persistent makes the FallbackEngine fail over instead of
+// surfacing the error (a chain that stopped dead on unknown-model was the
+// filed bug) and opens the circuit one-strike. quota rules above still win
+// where configured (they may re-scope). auth is account-scoped (credential
+// is provider-wide); not_found and a missing model are model-scoped (usually
+// a per-model fact).
+//
+// The other 4xx are the upstream judging the request itself — including a
+// plain 400, which used to be persistent too and let one client's malformed
+// request open the model's circuit for everybody. That judgement is on the
+// client to act on (provider.RequestRejection): nothing is recorded and the
+// chain stops. A 400 still counts against the route when it blames the model
+// (provider.ModelMissing — Zhipu's 1211, DeepSeek's "Model Not Exist"), which
+// is the unknown-model case the filed bug was about.
+//
+// Two exceptions inside the verdicts on the request. A prompt that does not
+// fit this model's context window (provider.ContextLengthRejected) is a fact
+// about the model: nothing is recorded, but the chain moves on to a node with
+// a larger window. And a 400 or a 403 whose body is not JSON is a page from
+// something in front of the API — a proxy's or a WAF's block notice, which one
+// client's payload may have tripped (provider.ProxyPage): it is no verdict at
+// all, so it is not allowed to open a circuit at once, only to count like a
+// transient failure, and the chain moves on to a node not behind that proxy.
 func (c *ErrorClassifier) Classify(adapterType string, err error) ClassifiedError {
-	pe, ok := err.(*provider.ProviderError)
-	if !ok {
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) {
 		return ClassifiedError{ErrorType: provider.ClassifyError(err)}
 	}
 	if p := c.rules.Load(); p != nil {
@@ -139,11 +182,24 @@ func (c *ErrorClassifier) Classify(adapterType string, err error) ClassifiedErro
 			}
 		}
 	}
+	if provider.RequestRejection(pe) {
+		if provider.ContextLengthRejected(pe) {
+			return ClassifiedError{ErrorType: pe.ErrorType, Failover: true}
+		}
+		return ClassifiedError{ErrorType: pe.ErrorType, RequestRejection: true}
+	}
+	if provider.ProxyPage(pe) {
+		return ClassifiedError{ErrorType: pe.ErrorType, ProxyPage: true}
+	}
 	switch pe.ErrorType {
 	case provider.ErrorAuth:
 		return ClassifiedError{ErrorType: pe.ErrorType, Persistent: true, Scope: "account"}
-	case provider.ErrorNotFound, provider.ErrorBadRequest:
+	case provider.ErrorNotFound:
 		return ClassifiedError{ErrorType: pe.ErrorType, Persistent: true, Scope: "model"}
+	case provider.ErrorBadRequest:
+		if provider.ModelMissing(pe) {
+			return ClassifiedError{ErrorType: pe.ErrorType, Persistent: true, Scope: "model"}
+		}
 	}
 	return ClassifiedError{ErrorType: pe.ErrorType}
 }

@@ -117,18 +117,20 @@ func TestClassify_LoadFailure_KeepsLastKnownGood(t *testing.T) {
 }
 
 // TestClassify_BuiltIn4xx_PersistentFailover（2026-11-10 容灾链断裂修复）：
-// auth/not_found/bad_request 是「对本行确定失败、换行可能成功」——内建判
-// Persistent 让引擎切下一家并一击开熔断；无需 quota 规则。rate_limit/server
-// 与无类型错误保持非持久（瞬时/未知语义不变）。
+// auth/not_found 与「点名了模型的 400」是「对本行确定失败、换行可能成功」——内建
+// 判 Persistent 让引擎切下一家并一击开熔断；无需 quota 规则。rate_limit/server
+// 与无类型错误保持非持久（瞬时/未知语义不变）。普通的 400 不在其中，见
+// TestClassify_RequestRejection。
 func TestClassify_BuiltIn4xx_PersistentFailover(t *testing.T) {
 	c := NewErrorClassifier(stubLoader{}, time.Hour) // 无规则——纯内建判定
 	auth := c.Classify("openai_compatible", &provider.ProviderError{StatusCode: 401, ErrorType: provider.ErrorAuth, Message: "invalid key"})
 	if !auth.Persistent || auth.ErrorType != provider.ErrorAuth || auth.Scope != "account" {
 		t.Fatalf("auth = %+v, want persistent/account (credential is provider-wide)", auth)
 	}
+	// An unknown model dressed as a 400: still the route's fault.
 	bad := c.Classify("openai_compatible", &provider.ProviderError{StatusCode: 400, ErrorType: provider.ErrorBadRequest, Message: "invalid params, unknown model"})
-	if !bad.Persistent || bad.ErrorType != provider.ErrorBadRequest || bad.Scope != "model" {
-		t.Fatalf("bad_request = %+v, want persistent/model (catalog drift is per-model)", bad)
+	if !bad.Persistent || bad.ErrorType != provider.ErrorBadRequest || bad.Scope != "model" || bad.RequestRejection {
+		t.Fatalf("unknown model as 400 = %+v, want persistent/model", bad)
 	}
 	nf := c.Classify("openai_compatible", &provider.ProviderError{StatusCode: 404, ErrorType: provider.ErrorNotFound})
 	if !nf.Persistent || nf.Scope != "model" {
@@ -145,5 +147,35 @@ func TestClassify_BuiltIn4xx_PersistentFailover(t *testing.T) {
 	untyped := c.Classify("openai_compatible", &provider.ProviderError{Code: "x"})
 	if untyped.Persistent {
 		t.Fatal("untyped ProviderError stays non-persistent")
+	}
+}
+
+// TestClassify_RequestRejection：客户端自己造成的 4xx 是上游对「这个请求」的
+// 裁决——不持久、不记健康、不走链。修复前任何 400 都判 Persistent：一个畸形
+// 请求就让该模型的熔断器一击打开，下一个请求 503。
+func TestClassify_RequestRejection(t *testing.T) {
+	c := NewErrorClassifier(stubLoader{}, time.Hour)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"400 on a parameter", provider.ErrorFromResponse(400, []byte(`{"error":{"message":"Invalid value for 'max_tokens'","type":"invalid_request_error","param":"max_tokens"}}`), nil)},
+		{"413", provider.ErrorFromResponse(413, []byte(`{"error":{"message":"request body too large"}}`), nil)},
+		{"404 for a response the request named", provider.ErrorFromResponse(404, []byte(`{"error":{"message":"Item not found","type":"invalid_request_error","code":"previous_response_not_found"}}`), nil)},
+	} {
+		got := c.Classify("openai_compatible", tc.err)
+		if got.Persistent || !got.RequestRejection {
+			t.Errorf("%s: = %+v, want a request rejection (not persistent)", tc.name, got)
+		}
+	}
+
+	// An operator's rule still decides: it may name a 400 the operator knows
+	// to be the route's fault, and it is honoured as before.
+	ruled := NewErrorClassifier(stubLoader{
+		{MatchField: "code", Pattern: "vendor_out_of_capacity", Classification: "quota", Scope: "account"},
+	}, time.Hour)
+	got := ruled.Classify("openai_compatible", provider.ErrorFromResponse(400, []byte(`{"error":{"message":"no capacity","code":"vendor_out_of_capacity"}}`), nil))
+	if !got.Persistent || got.Scope != "account" || got.RequestRejection {
+		t.Fatalf("a matching quota rule must win over the request reading: %+v", got)
 	}
 }

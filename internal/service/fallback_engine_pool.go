@@ -422,6 +422,14 @@ func (e *FallbackEngine) recordPoolFailure(ctx context.Context, result *Fallback
 	if classified.ErrorType == "" {
 		return false
 	}
+	// The upstream's verdict on the request is no account's fault either: a
+	// verdict on the request itself stops the chain — the sibling accounts
+	// of the pool would judge it the same way — and one on this model (a
+	// prompt over its context window) moves it on, recording nothing.
+	if classified.noHealthVerdict() {
+		logNoHealthVerdict(route, classified, err)
+		return classified.Failover
+	}
 	name, model := route.Provider.Name(), route.ProviderModel
 	if classified.plan.Class != "" {
 		// A plan failure belongs to the account, not to the provider its
@@ -440,7 +448,7 @@ func (e *FallbackEngine) recordPoolFailure(ctx context.Context, result *Fallback
 		}
 		e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
 	}
-	if classified.Persistent || shouldRetry(e.config.RetryOn, err) {
+	if classified.Persistent || classified.ProxyPage || shouldRetry(e.config.RetryOn, err) {
 		slog.Warn("retryable error, trying next candidate",
 			"provider", name,
 			"account_id", route.AccountID,

@@ -25,10 +25,12 @@ import (
 // so the upstream's own message and status are returned, and the few rejections
 // Claude Code recognizes only in a fixed form are normalized into it.
 
-// upstreamClientRejection reports an upstream 400 or 422.
+// upstreamClientRejection reports an upstream verdict on the request itself:
+// a 400 or 422, and any other 4xx that is one (provider.RequestRejection —
+// 413, 415, a 404 for a resource the request named).
 func upstreamClientRejection(err error) (*provider.ProviderError, bool) {
 	var pe *provider.ProviderError
-	if errors.As(err, &pe) && (pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusUnprocessableEntity) {
+	if errors.As(err, &pe) && (pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusUnprocessableEntity || provider.RequestRejection(err)) {
 		return pe, true
 	}
 	return nil, false
@@ -66,42 +68,12 @@ func upstreamErrorType(pe *provider.ProviderError, contextLength bool) string {
 	return pe.Type
 }
 
-// contextLengthMarkers are the wordings openai-protocol and third-party
-// upstreams use for "the prompt does not fit the context window". Matched as
-// lowercase substrings of the upstream message, alongside the OpenAI error
-// code. Anthropic's own "prompt is too long" is recognized by clients natively
-// but is listed too, so the token is added uniformly.
-var contextLengthMarkers = []string{
-	"context_length_exceeded",
-	"context length",
-	"context window",
-	"context limit",
-	"prompt is too long",
-	"input is too long",
-	"too long for requested model",
-	"exceeds the maximum",
-	"exceeds the context",
-	"token limit",
-	"max context",
-	"上下文长度",
-	"上下文上限",
-	"输入过长",
-	"超出上下文",
-}
-
 // isContextLengthRejection reports whether an upstream client rejection says
-// the request does not fit the model's context window.
+// the request does not fit the model's context window. The wordings live
+// with the engine's verdict, so what the client is told and where the chain
+// goes next agree.
 func isContextLengthRejection(pe *provider.ProviderError) bool {
-	if pe.Code == "context_length_exceeded" {
-		return true
-	}
-	msg := strings.ToLower(pe.UpstreamMessage)
-	for _, m := range contextLengthMarkers {
-		if strings.Contains(msg, m) {
-			return true
-		}
-	}
-	return false
+	return provider.ContextLengthRejected(pe)
 }
 
 const capabilityRejectedToken = "capability_rejected"

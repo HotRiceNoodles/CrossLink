@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -163,7 +164,14 @@ const maxRawRetryAfter = 30 * 24 * time.Hour
 
 func parseProviderError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1 MB cap
+	return ErrorFromResponse(resp.StatusCode, body, resp.Header)
+}
 
+// ErrorFromResponse is the error of an upstream refusal for a caller that
+// read the answer itself — the /v1/responses raw passthrough gets the status
+// and the unread body back, not the http.Response. header is the upstream's
+// response header, nil when the caller has none.
+func ErrorFromResponse(statusCode int, body []byte, header http.Header) *ProviderError {
 	var env errorEnvelope
 	_ = json.Unmarshal(body, &env)
 
@@ -174,7 +182,7 @@ func parseProviderError(resp *http.Response) error {
 
 	var label string
 	var et ErrorType
-	switch resp.StatusCode {
+	switch statusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		label = "provider auth failed"
 		et = ErrorAuth
@@ -187,13 +195,20 @@ func parseProviderError(resp *http.Response) error {
 	case http.StatusNotFound:
 		label = "provider not found"
 		et = ErrorNotFound
+	case http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		// The upstream refused the request as sent (too large, a media type
+		// it does not read, a field it cannot process). They were typed
+		// "server", which retried a request that could not succeed and filed
+		// it as the provider's failure.
+		label = fmt.Sprintf("provider request rejected (%d)", statusCode)
+		et = ErrorBadRequest
 	default:
-		label = fmt.Sprintf("provider error (%d)", resp.StatusCode)
+		label = fmt.Sprintf("provider error (%d)", statusCode)
 		et = ErrorServer
 	}
 
 	pe := &ProviderError{
-		StatusCode:      resp.StatusCode,
+		StatusCode:      statusCode,
 		Message:         fmt.Sprintf("%s: %s", label, msg),
 		UpstreamMessage: msg,
 		ErrorType:       et,
@@ -202,7 +217,7 @@ func parseProviderError(resp *http.Response) error {
 		Param:           env.param(),
 		RawBody:         string(body),
 	}
-	if sr := strings.ToLower(strings.TrimSpace(resp.Header.Get("x-should-retry"))); sr == "true" || sr == "false" {
+	if sr := strings.ToLower(strings.TrimSpace(header.Get("x-should-retry"))); sr == "true" || sr == "false" {
 		v := sr == "true"
 		pe.ShouldRetry = &v
 	}
@@ -212,7 +227,7 @@ func parseProviderError(resp *http.Response) error {
 
 	now := time.Now()
 	// Parse Retry-After header (rate-limit, 503, and other retryable errors)
-	if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After"), now); ok {
+	if ra, ok := parseRetryAfter(header.Get("Retry-After"), now); ok {
 		pe.RawRetryAfter = ra
 		if ra > 300*time.Second {
 			ra = 300 * time.Second
@@ -220,8 +235,8 @@ func parseProviderError(resp *http.Response) error {
 		pe.RetryAfter = ra
 	}
 	// Window resets only on a 429 — see RateLimitReset.
-	if resp.StatusCode == http.StatusTooManyRequests {
-		pe.RateLimitReset, pe.RateLimitWindow = earliestFutureReset(resp.Header, now)
+	if statusCode == http.StatusTooManyRequests {
+		pe.RateLimitReset, pe.RateLimitWindow = earliestFutureReset(header, now)
 	}
 
 	return pe
@@ -367,3 +382,151 @@ func IsRetryableError(err error) bool {
 		return true
 	}
 }
+
+// RequestRejection reports whether err is an upstream's 4xx verdict on the
+// request itself — malformed JSON, an unknown parameter, an attachment it
+// cannot read, a response id the client made up — rather than on the route.
+// Such an answer is the client's to act on: the next node of a chain would
+// give the same one, and holding it against the provider would let one
+// client open a circuit for everybody. err may wrap the *ProviderError: the
+// /v1/messages path hands its errors on wrapped.
+//
+// 400, 413, 415 and 422 qualify unless the body blames the model (see
+// ModelMissing) or says the prompt does not fit this model's window (see
+// ContextLengthRejected). A 404 qualifies only when it names, in the
+// request-error vocabulary, a resource other than the model — Responses'
+// previous_response_not_found — because on its own a 404 is how upstreams say
+// the model does not exist. An answer that is not a JSON object is no verdict
+// either: a proxy's block page says nothing about the request.
+func RequestRejection(err error) bool {
+	var pe *ProviderError
+	if !errors.As(err, &pe) || ModelMissing(pe) {
+		return false
+	}
+	if !verdictBody(pe.RawBody) {
+		return false
+	}
+	switch pe.StatusCode {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return true
+	case http.StatusNotFound:
+		return strings.EqualFold(pe.Type, "invalid_request_error") && pe.Code != ""
+	}
+	return false
+}
+
+// ProxyPage reports whether an upstream's 400 or 403 is a page from something
+// in front of its API — a proxy's or a WAF's block notice — rather than the
+// API's own JSON. Such an answer is no verdict at all: not on the request,
+// which the API never saw, and not on the credential, which the page says
+// nothing about. What tripped it may well be one client's payload, which is
+// why it must not be held against the route the way a dead key is. A 401 is
+// not a page whatever words it comes in: a refused credential is a fact about
+// the route. An empty body is not one either (see verdictBody). err may wrap
+// the *ProviderError.
+func ProxyPage(err error) bool {
+	var pe *ProviderError
+	if !errors.As(err, &pe) {
+		return false
+	}
+	if pe.StatusCode != http.StatusBadRequest && pe.StatusCode != http.StatusForbidden {
+		return false
+	}
+	return !verdictBody(pe.RawBody)
+}
+
+// verdictBody reports whether an upstream's answer is the JSON object an API
+// writes when it refuses a request. Anything else — a proxy's HTML page — is
+// no verdict on the request. An empty body says nothing either way and is
+// taken as the status it came with.
+func verdictBody(body string) bool {
+	body = strings.TrimLeft(body, " \t\r\n\xef\xbb\xbf")
+	return body == "" || body[0] == '{'
+}
+
+// ContextLengthRejected reports whether an upstream's verdict on the request
+// says the prompt does not fit the model's context window. Unlike the other
+// verdicts it is relative to the model, not to the request as such: the next
+// node of a chain, with a larger window, may well carry it.
+func ContextLengthRejected(err error) bool {
+	var pe *ProviderError
+	if !errors.As(err, &pe) || !RequestRejection(pe) {
+		return false
+	}
+	if pe.Code == "context_length_exceeded" {
+		return true
+	}
+	msg := strings.ToLower(pe.UpstreamMessage + " " + pe.Message)
+	for _, m := range contextLengthMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// contextLengthMarkers are the wordings openai-protocol and third-party
+// upstreams use for "the prompt does not fit the context window", matched as
+// lowercase substrings of the upstream message, alongside the OpenAI error
+// code. Anthropic's own "prompt is too long" is recognized by clients natively
+// but is listed too, so the token is added uniformly.
+var contextLengthMarkers = []string{
+	"context_length_exceeded",
+	"context length",
+	"context window",
+	"context limit",
+	"prompt is too long",
+	"input is too long",
+	"too long for requested model",
+	"exceeds the maximum",
+	"exceeds the context",
+	"token limit",
+	"max context",
+	"上下文长度",
+	"上下文上限",
+	"输入过长",
+	"超出上下文",
+}
+
+// ModelMissing reports whether an upstream's 4xx blames the model. OpenAI
+// answers an unknown model with 404 + model_not_found; others dress it as the
+// 400 a request mistake would also get — Zhipu's 1211, DeepSeek's "Model Not
+// Exist", and Zhipu's "invalid params, unknown model" behind the bare 2013.
+// However it is spelled it is a fact about this route that the next node may
+// not share, so a chain must fail over on it and a circuit may open on it.
+func ModelMissing(pe *ProviderError) bool {
+	if pe == nil {
+		return false
+	}
+	if strings.EqualFold(pe.Param, "model") {
+		return true
+	}
+	if modelMissingCode.MatchString(strings.ToLower(pe.Code + " " + pe.Type)) {
+		return true
+	}
+	// Zhipu's 1211 is "模型不存在，请检查模型代码" and nothing else. Its 2013
+	// is a plain "invalid params": the same code answers any bad parameter,
+	// so it counts only when the wording says the model is the problem.
+	if strings.TrimSpace(pe.Code) == "1211" {
+		return true
+	}
+	// ErrorFromResponse keeps the upstream's wording apart; an error built by
+	// hand (a test double, an adapter) may only carry the labelled message.
+	text := pe.UpstreamMessage
+	if text == "" {
+		text = pe.Message
+	}
+	return modelMissingMessage.MatchString(text)
+}
+
+var (
+	// modelMissingCode reads a code or type: model_not_found, model_not_exist,
+	// model_deprecated, unknown_model.
+	modelMissingCode = regexp.MustCompile(`(?:unknown|invalid|deprecated|nonexistent)_model|model.*(?:not_?found|not_?exist|not_?available|unavailable|deprecat|unknown|invalid)`)
+	// modelMissingMessage reads the upstream's wording for the vendors that
+	// spell an unknown model out and give no code.
+	modelMissingMessage = regexp.MustCompile(`(?i)(?:unknown|invalid|no such|non-?existent)\s+model` +
+		`|\bmodel\b[^.\n]{0,100}?(?:not exist|does not exist|doesn't exist|not found|not available|deprecated|decommissioned|discontinued)` +
+		`|not found the model` +
+		`|模型(?:不存在|未找到|已下线|已停用|已废弃)`)
+)

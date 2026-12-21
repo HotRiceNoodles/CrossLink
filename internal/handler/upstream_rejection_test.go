@@ -103,6 +103,13 @@ func TestUpstreamRejectionMessageStatusAndType(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, mapProviderErrorStatus(pe))
 	assert.Equal(t, http.StatusUnprocessableEntity, mapProviderErrorStatus(&provider.ProviderError{StatusCode: 422}))
 	assert.Equal(t, http.StatusUnprocessableEntity, gatewayErrorStatus(&provider.ProviderError{StatusCode: 422}))
+	// Any other verdict on the request itself keeps its status and wording
+	// too — a 413 used to be answered 502 on chat and 500 on messages.
+	tooLarge := provider.ErrorFromResponse(http.StatusRequestEntityTooLarge, []byte(`{"error":{"message":"request body too large"}}`), nil)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, mapProviderErrorStatus(tooLarge))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, gatewayErrorStatus(tooLarge))
+	assert.Equal(t, "request body too large", safeProviderError(tooLarge))
+	assert.Equal(t, "invalid_request_error", anthropicErrorType(tooLarge))
 	// Other statuses keep the historical wording and mapping.
 	other := &provider.ProviderError{StatusCode: 500, Message: "provider error (500): boom", UpstreamMessage: "boom"}
 	assert.Equal(t, "provider error (500): boom", safeProviderError(other))

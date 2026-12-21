@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"io"
+	"net/http"
 	"net/url"
 
 	"github.com/crosslink/internal/domain"
@@ -66,6 +67,14 @@ type BatchProvider interface {
 type ResponsesProvider interface {
 	Provider
 	Responses(ctx context.Context, rawBody []byte, apiKey string) (io.ReadCloser, int, error)
+}
+
+// ResponsesHeaderProvider is ResponsesProvider for adapters that can also
+// hand back the upstream's response header. The gateway reads Retry-After
+// and x-should-retry off it when the upstream refuses, as it does on every
+// other route; an adapter without it still works (the hints are just absent).
+type ResponsesHeaderProvider interface {
+	ResponsesWithHeader(ctx context.Context, rawBody []byte, apiKey string) (io.ReadCloser, int, http.Header, error)
 }
 
 // ModelsLister is implemented by adapters that can enumerate upstream models

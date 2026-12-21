@@ -320,13 +320,35 @@ func TestPoolLoop_NonRetryableStopsTheChain(t *testing.T) {
 	calls := &recordingCalls{}
 	result := engine.ExecuteNonStream(context.Background(), routes, func(_ context.Context, route *router.RouteResult) (any, error) {
 		calls.note(route)
-		return nil, upstreamErr(400, "", "messages: input is too long", provider.ErrorBadRequest)
+		return nil, upstreamErr(400, "", "messages: 'role' must be one of user, assistant or tool", provider.ErrorBadRequest)
 	})
 
 	assert.Equal(t, []string{"pool#1"}, calls.called, "the client's own bad request is not the next account's problem")
 	require.Len(t, result.Attempts, 1)
 	assert.Equal(t, "bad_request", string(result.Attempts[0].ErrorType))
 	assert.Error(t, result.FinalError)
+}
+
+// A prompt over this model's context window is the model's limit, not the
+// request's fault: the pool asks its other accounts for a model that may have
+// a larger window, and holds the refusal against none of them.
+func TestPoolLoop_ContextLengthMovesOn(t *testing.T) {
+	health := provider.NewHealthTracker()
+	engine := NewFallbackEngine(health, router.FallbackConfig{RetryOn: []string{"rate_limit"}})
+	routes := poolAccounts("pool", 1, 2, 3)
+
+	calls := &recordingCalls{}
+	result := engine.ExecuteNonStream(context.Background(), routes, func(_ context.Context, route *router.RouteResult) (any, error) {
+		calls.note(route)
+		return nil, upstreamErr(400, "context_length_exceeded", "messages: input is too long", provider.ErrorBadRequest)
+	})
+
+	assert.Equal(t, []string{"pool#1", "pool#2", "pool#3"}, calls.called)
+	require.Len(t, result.Attempts, 3)
+	for _, attempt := range result.Attempts {
+		assert.False(t, attempt.Persistent)
+	}
+	assert.Equal(t, provider.CircuitClosed, health.CircuitState(routes[0].HealthKey(), routes[0].ProviderModel))
 }
 
 // countingGate is an OverflowGate that records its consultations.

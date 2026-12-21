@@ -77,6 +77,15 @@ func (r *idleReadCloser) Close() error { return r.rc.Close() }
 // refresh it while blocked on channel sends (write backpressure).
 func (r *idleReadCloser) Activity() *atomic.Int64 { return &r.lastRead }
 
+// WatchStreamIdle is watchStreamIdle for callers that relay an upstream body
+// themselves (the /v1/responses raw passthrough): the returned reader is
+// closed once no bytes have arrived from upstream for idle, so a
+// connected-but-silent upstream cannot park the relay. stop must be called
+// when reading ends, so the watchdog goroutine exits at once.
+func WatchStreamIdle(rc io.ReadCloser, idle time.Duration) (io.Reader, func()) {
+	return watchStreamIdle(rc, idle)
+}
+
 // watchStreamIdle wraps rc and starts a watchdog goroutine that closes the
 // underlying body once no bytes have arrived for the configured idle
 // duration, unblocking a scanner parked in Read. The returned stop function

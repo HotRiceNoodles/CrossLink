@@ -238,10 +238,17 @@ func (p *OpenAICompatibleProvider) Chat(ctx context.Context, req *domain.OpenAIR
 // body (JSON or SSE bytes) is returned unread so callers stream/copy it without
 // field loss. Only invoked when the model's ExtraConfig sets supports_responses:true.
 func (p *OpenAICompatibleProvider) Responses(ctx context.Context, rawBody []byte, apiKey string) (io.ReadCloser, int, error) {
+	rc, status, _, err := p.ResponsesWithHeader(ctx, rawBody, apiKey)
+	return rc, status, err
+}
+
+// ResponsesWithHeader is Responses with the upstream's response header
+// alongside the body and status (ResponsesHeaderProvider).
+func (p *OpenAICompatibleProvider) ResponsesWithHeader(ctx context.Context, rawBody []byte, apiKey string) (io.ReadCloser, int, http.Header, error) {
 	url := p.baseURL + "/responses"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(rawBody))
 	if err != nil {
-		return nil, 0, fmt.Errorf("create request: %w", err)
+		return nil, 0, nil, fmt.Errorf("create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+apiKey)
@@ -249,9 +256,9 @@ func (p *OpenAICompatibleProvider) Responses(ctx context.Context, rawBody []byte
 
 	resp, err := p.streamClient.Do(httpReq)
 	if err != nil {
-		return nil, 0, fmt.Errorf("send request: %w", err)
+		return nil, 0, nil, fmt.Errorf("send request: %w", err)
 	}
-	return resp.Body, resp.StatusCode, nil
+	return resp.Body, resp.StatusCode, resp.Header, nil
 }
 
 func (p *OpenAICompatibleProvider) StreamChat(ctx context.Context, req *domain.OpenAIRequest, apiKey string) (<-chan domain.SSEChunk, error) {

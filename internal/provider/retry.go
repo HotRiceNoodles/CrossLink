@@ -110,8 +110,9 @@ func WithRetry(ctx context.Context, cfg RetryConfig, budget *RetryBudget, call f
 			return RetryResult{Attempts: attempt + 1, RetriesUsed: attempt}
 		}
 
-		// Don't retry non-retryable errors
-		if !IsRetryableError(lastErr) {
+		// Don't retry non-retryable errors, nor a request the upstream turned
+		// down: sending the same one again can only be turned down again.
+		if RequestRejection(lastErr) || !IsRetryableError(lastErr) {
 			return RetryResult{Err: lastErr, Attempts: attempt + 1, RetriesUsed: attempt}
 		}
 
