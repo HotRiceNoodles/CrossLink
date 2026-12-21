@@ -154,15 +154,55 @@ func (r *DataLensRepository) UpdateSchedule(ctx context.Context, sched *model.Da
 	return r.db.WithContext(ctx).Save(sched).Error
 }
 
+// StartSchedule gives an enabled schedule that has no next_run_at its first one
+// without delivering anything. The IS NULL guard lets only one replica win when
+// several start together against an older database.
+func (r *DataLensRepository) StartSchedule(ctx context.Context, id int64, next time.Time) (bool, error) {
+	now := time.Now().UTC()
+	res := r.db.WithContext(ctx).Model(&model.DataLensSchedule{}).
+		Where("id = ? AND enabled = ? AND next_run_at IS NULL AND deleted_at IS NULL", id, true).
+		Updates(map[string]any{"next_run_at": next, "updated_at": now})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
+// ClaimDueSchedule moves an enabled schedule's next_run_at from expected to next
+// before delivery so two replicas ticking at the same minute cannot deliver the
+// same run twice: only the conditional UPDATE that matches expected wins.
+func (r *DataLensRepository) ClaimDueSchedule(ctx context.Context, id int64, expected, next time.Time) (bool, error) {
+	now := time.Now().UTC()
+	res := r.db.WithContext(ctx).Model(&model.DataLensSchedule{}).
+		Where("id = ? AND enabled = ? AND next_run_at = ? AND deleted_at IS NULL", id, true, expected).
+		Updates(map[string]any{"next_run_at": next, "updated_at": now})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
+// MarkScheduleRun records last_run_at without touching next_run_at or other
+// fields: next_run_at was already advanced by ClaimDueSchedule, and an admin
+// edit made while delivery was in flight must not be overwritten by a stale row.
+func (r *DataLensRepository) MarkScheduleRun(ctx context.Context, id int64, ranAt time.Time) error {
+	return r.db.WithContext(ctx).Model(&model.DataLensSchedule{}).
+		Where("id = ? AND deleted_at IS NULL", id).
+		Updates(map[string]any{"last_run_at": ranAt, "updated_at": time.Now().UTC()}).Error
+}
+
 func (r *DataLensRepository) DeleteSchedule(ctx context.Context, id int64) error {
 	return r.db.WithContext(ctx).Delete(&model.DataLensSchedule{}, id).Error
 }
 
-// ListPendingSchedules returns schedules due for execution before the given time.
+// ListPendingSchedules returns the schedules the scheduler has to look at
+// before the given time: those that are due, and those that have no run time
+// yet — made without one, they are given their first when the scheduler
+// takes them.
 func (r *DataLensRepository) ListPendingSchedules(ctx context.Context, before time.Time) ([]model.DataLensSchedule, error) {
 	var schedules []model.DataLensSchedule
 	err := r.db.WithContext(ctx).
-		Where("enabled = ? AND next_run_at <= ? AND deleted_at IS NULL", true, before).
+		Where("enabled = ? AND (next_run_at IS NULL OR next_run_at <= ?) AND deleted_at IS NULL", true, before).
 		Find(&schedules).Error
 	return schedules, err
 }

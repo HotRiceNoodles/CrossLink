@@ -1465,14 +1465,20 @@ func alignDailyRange(start, end time.Time) (time.Time, time.Time) {
 	return alignedStart, alignedEnd
 }
 
-// resolveTimeRange converts a TimeRange (preset/relative/absolute) to concrete times.
+// resolveTimeRange converts a TimeRange (preset/relative/absolute) to concrete
+// times in the statistics time zone so month boundaries ("this_month",
+// "last_month") and rolling day windows align with the Usage page and audit
+// date filters even when UTC is still in the previous calendar day/month.
 func resolveTimeRange(tr *TimeRange) (start, end time.Time, err error) {
-	now := time.Now().UTC()
+	return resolveTimeRangeAt(tr, time.Now().In(statsLocation()))
+}
 
+func resolveTimeRangeAt(tr *TimeRange, now time.Time) (start, end time.Time, err error) {
 	if tr.Type == "absolute" && tr.Start != nil && tr.End != nil {
 		return *tr.Start, *tr.End, nil
 	}
 
+	loc := now.Location()
 	if tr.Type == "preset" || tr.Type == "" {
 		switch tr.Preset {
 		case "last_7d":
@@ -1482,11 +1488,11 @@ func resolveTimeRange(tr *TimeRange) (start, end time.Time, err error) {
 		case "last_90d":
 			return now.AddDate(0, 0, -90), now, nil
 		case "this_month":
-			startOfMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			startOfMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 			return startOfMonth, now, nil
 		case "last_month":
-			startOfLastMonth := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC)
-			endOfLastMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			startOfLastMonth := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, loc)
+			endOfLastMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 			return startOfLastMonth, endOfLastMonth, nil
 		default:
 			// Default to last 30 days if no preset specified.

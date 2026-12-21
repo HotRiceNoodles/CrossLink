@@ -134,3 +134,38 @@ func TestScanMaps_TimeBucketInTheStatisticsZone(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "2026-12-13T00:00:00+08:00", moved.Format(time.RFC3339))
 }
+
+// Preset ranges ("this_month", "last_month", rolling windows) follow
+// statsLocation(): at 01:00 on Dec 1 in UTC+8 (still Nov 30 in UTC),
+// this_month is December and last_month is November.
+func TestResolveTimeRange_UsesStatsLocation(t *testing.T) {
+	shanghai := time.FixedZone("UTC+8", 8*3600)
+	SetStatsLocation(shanghai)
+	t.Cleanup(func() { SetStatsLocation(nil) })
+
+	// 2026-12-01 01:00+08:00 == 2026-11-30 17:00Z
+	now := time.Date(2026, 12, 1, 1, 0, 0, 0, shanghai)
+
+	start, end, err := resolveTimeRangeAt(&TimeRange{Type: "preset", Preset: "this_month"}, now)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-12-01T00:00:00+08:00", start.Format(time.RFC3339))
+	assert.Equal(t, now, end)
+
+	start, end, err = resolveTimeRangeAt(&TimeRange{Type: "preset", Preset: "last_month"}, now)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-11-01T00:00:00+08:00", start.Format(time.RFC3339))
+	assert.Equal(t, "2026-12-01T00:00:00+08:00", end.Format(time.RFC3339))
+
+	start, end, err = resolveTimeRangeAt(&TimeRange{Type: "preset", Preset: "last_7d"}, now)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-11-24T01:00:00+08:00", start.Format(time.RFC3339))
+	assert.Equal(t, now, end)
+
+	// Default (no stats location override) still uses the provided now's zone.
+	SetStatsLocation(nil)
+	utcNow := time.Date(2026, 11, 30, 17, 0, 0, 0, time.UTC)
+	start, end, err = resolveTimeRangeAt(&TimeRange{Type: "preset", Preset: "this_month"}, utcNow)
+	require.NoError(t, err)
+	assert.Equal(t, "2026-11-01T00:00:00Z", start.Format(time.RFC3339))
+	assert.Equal(t, utcNow, end)
+}
