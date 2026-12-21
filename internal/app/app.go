@@ -418,6 +418,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		Resolver:       infra.Resolver,
 		Health:         infra.Health,
 		RetryBudget:    infra.RetryBudget,
+		Classifier:     infra.Classifier,
 		LatencySvc:     svcs.LatencySvc,
 		GuardrailSvc:   guardrailSvc,
 		Config:         cfg,
@@ -435,6 +436,8 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		AppCtx:         appCtx,
 	}
 	openaiHandler, anthropicHandler := newGatewayProtocolHandlers(infra, svcs, guardrailSvc)
+	responsesHandler := newGatewayResponsesHandler(infra, svcs, guardrailSvc, rdb, ext)
+	ext.Deps.ResponsesHandler = responsesHandler // the overlay attaches what only its edition has
 	usageQueryHandler := handler.NewUsageQueryHandler(svcs.BudgetSvc)
 	portalUsageHandler := handler.NewPortalUsageHandler(svcs.BudgetSvc)
 	templateCatalogHandler := handler.NewTemplateCatalogHandler(db)
@@ -469,6 +472,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	calibSvc := service.NewCalibrationService(rdb)
 	anthropicHandler.SetCalibration(calibSvc)
 	openaiHandler.SetCalibration(calibSvc)
+	responsesHandler.SetCalibration(calibSvc)
 
 	// Agent toolset profiling (Pro overlay seam); nil in Community — the
 	// handlers then skip observation entirely on the hot path.
@@ -1151,6 +1155,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		// route ships with neither.
 		gwGroup.POST("/v1/messages", middleware.RequireRoute("anthropic"), anthropicHandler.HandleMessages)
 		gwGroup.POST("/v1/chat/completions", middleware.RequireRoute("openai"), openaiHandler.HandleChatCompletions)
+		gwGroup.POST("/v1/responses", middleware.RequireRoute("openai"), responsesHandler.HandleResponses)
 		gwGroup.GET("/v1/models", modelsHandler.ListModels)
 		gwGroup.POST("/v1/videos", middleware.RequireRoute("openai"), videoHandler.CreateVideo)
 		gwGroup.GET("/v1/videos/:id", middleware.RequireRoute("openai"), videoHandler.GetVideo)

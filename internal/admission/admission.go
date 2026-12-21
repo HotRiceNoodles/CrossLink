@@ -340,10 +340,10 @@ func modeledFields(v any) map[string]bool {
 }
 
 // responsesModeledFields is what domain.ResponsesRequest parses. There is no
-// admission gate on /v1/responses — the enterprise handler forwards the
-// original body to a Responses-capable upstream as it is — so nothing is
-// validated or rejected there; the list only says which top-level fields the
-// struct gate would drop on a translation.
+// admission gate on /v1/responses — the handler forwards the original body to
+// a Responses-capable upstream as it is — so nothing is validated or rejected
+// there; the list only says which top-level fields the struct gate would drop
+// on a translation.
 var responsesModeledFields = modeledFields(domain.ResponsesRequest{})
 
 // AdmitResponses lists the top-level fields of a Responses request that the

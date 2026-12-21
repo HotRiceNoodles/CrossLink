@@ -10,6 +10,7 @@ import (
 	"github.com/crosslink/internal/dialect"
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/handler"
 	"github.com/crosslink/internal/mcp"
 	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/provider"
@@ -50,6 +51,10 @@ type AppDeps struct {
 	CacheSvc       *service.CacheService
 	Health         *provider.HealthTracker
 	RetryBudget    *provider.RetryBudget
+	// Classifier reads upstream errors as the route's fault or the request's;
+	// the fallback engines of the overlay's own endpoints (images, audio,
+	// embeddings, batch) inject it the way the Community handlers do.
+	Classifier     *service.ErrorClassifier
 	LatencySvc     *service.LatencyService
 	UsageSvc       *service.UsageService
 	BudgetSvc      *service.BudgetService // M5 ceiling reservation; consumed by overlay handlers (G-R3)
@@ -80,6 +85,10 @@ type AppDeps struct {
 	// before ExtraRoutes runs. The overlay's key rotation (000140) rides on
 	// the provider handler's key storage and after-change hooks.
 	AdminHandlers *admin.AdminHandlers
+	// ResponsesHandler serves /v1/responses. Set during FullSetup before
+	// ExtraGatewayRoutes runs, so the overlay can attach what only its edition
+	// has (guard-cap alerting).
+	ResponsesHandler *handler.ResponsesHandler
 }
 
 // Extensions holds Commercial-only plugins injected at startup.

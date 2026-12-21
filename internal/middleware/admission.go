@@ -77,8 +77,8 @@ func isChatRequest(c *gin.Context) bool {
 }
 
 // isCensusRequest scopes the unknown-param census: the two chat endpoints, and
-// /v1/responses — whose handler (enterprise edition) publishes its own
-// envelope. Attaching an observation is harmless where nothing is published.
+// /v1/responses — whose handler publishes its own envelope. Attaching an
+// observation is harmless where nothing is published.
 func isCensusRequest(c *gin.Context) bool {
 	return isChatRequest(c) || (c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/responses")
 }
