@@ -73,6 +73,12 @@ func mapProviderErrorStatus(err error) int {
 			// a client error, not a gateway failure.
 			return pe.StatusCode
 		}
+		// So is any other verdict on the request itself — 413, 415, or a 404
+		// for a resource the request named. It used to be answered 502, as if
+		// the gateway had failed.
+		if provider.RequestRejection(err) {
+			return pe.StatusCode
+		}
 	}
 	return http.StatusBadGateway
 }
@@ -119,7 +125,8 @@ func safeProviderError(err error) string {
 		// An upstream 400/422 is the upstream talking to the client: its own
 		// wording is returned whole (redaction and the storage cap still
 		// apply) so agent clients can match on it — see upstream_rejection.go.
-		if pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusUnprocessableEntity {
+		// Every other verdict on the request itself is too.
+		if pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusUnprocessableEntity || provider.RequestRejection(err) {
 			return sanitizeMessage(pe.UpstreamMessage, storageMessageLimit)
 		}
 		return sanitizeProviderMessage(pe.Message)

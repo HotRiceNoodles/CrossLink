@@ -78,8 +78,8 @@ func TestUnknownParams_CountsTheTwoChatEndpointsOnly(t *testing.T) {
 	r.POST("/v1/messages", ok)
 	r.POST("/v1/chat/completions", ok)
 	r.POST("/v1/embeddings", ok)
-	// /v1/responses has no admission middleware: its handler (enterprise
-	// edition) publishes the envelope itself.
+	// /v1/responses has no admission middleware: its handler publishes the
+	// envelope itself.
 	r.POST("/v1/responses", func(c *gin.Context) {
 		ext := &domain.ProtocolExtensions{
 			SourceProtocol: "openai",

@@ -364,7 +364,8 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			}
 			// Concurrent-duplicate guard: claim the key so a second request with
 			// the same key cannot also execute while this one is in flight.
-			if !h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey) {
+			releaseIdem, acquired := h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey)
+			if !acquired {
 				c.Set("skip_call_count", true) // rejected before any upstream work
 				c.JSON(http.StatusConflict, gin.H{
 					"type":  "error",
@@ -373,7 +374,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 				c.Abort()
 				return
 			}
-			defer h.idemCache.Release(context.Background(), idemKeyID, idemKey)
+			defer releaseIdem()
 		}
 	}
 
@@ -683,7 +684,8 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		if key := middleware.GetAPIKeyFromContext(c); key != nil {
 			idemKeyID = key.ID
 		}
-		if !h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey) {
+		releaseIdem, acquired := h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey)
+		if !acquired {
 			c.Set("skip_call_count", true) // rejected before any upstream work
 			c.JSON(http.StatusConflict, gin.H{
 				"type":  "error",
@@ -692,7 +694,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 			c.Abort()
 			return
 		}
-		defer h.idemCache.Release(context.Background(), idemKeyID, idemKey)
+		defer releaseIdem()
 	}
 
 	flusher, ok := c.Writer.(http.Flusher)
@@ -705,11 +707,9 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		return
 	}
 
-	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-	c.Status(http.StatusOK)
+	// The stream's status and headers are not set here but once the upstream
+	// has taken the request (startAnthropicStream below): a failure before
+	// that moment is still free to answer with a real status code.
 
 	var modelRespBuf strings.Builder
 	var streamToolNames []string // tool names seen in tool_use block starts (toolset profiling)
@@ -911,6 +911,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	}, func(route *router.RouteResult, fallbackCount int) {
 		// Connection (and any fallback) has settled but no event has been written yet,
 		// so route-dependent headers can still take effect before the streamed body.
+		startAnthropicStream(c)
 		setFallbackHeaders(c, route.ProviderModel, fallbackCount)
 	}, sessionID, orgID)
 
@@ -1027,25 +1028,20 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 
 	if err != nil {
 		if errors.Is(err, service.ErrModalityMismatch) {
-			// P3 race path (stream): same SSE error-event treatment as effort.
+			// P3 race path (stream): the mapping was reclassified under it.
+			// No byte went out, so it is the same 400 as on the non-stream path.
 			logRequestStageError(h.usageSvc, c, "anthropic", req.Model, http.StatusBadRequest, "invalid_request_error", "resolve", service.ErrModalityMismatch.Error())
-			errData, _ := json.Marshal(map[string]any{
-				"type":  "error",
-				"error": map[string]string{"type": "invalid_request_error", "message": service.ErrModalityMismatch.Error()},
-			})
-			fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", errData)
-			flusher.Flush()
+			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", service.ErrModalityMismatch.Error())
 			return
 		}
-		// An upstream rejection of the request before any SSE byte went out is
-		// answered as a real 4xx response: agent clients (Claude Code) recover
-		// from capability rejections on the status, and a 200 carrying an
-		// error event would surface as a hard failure instead.
-		if _, rejected := upstreamClientRejection(err); rejected && !c.Writer.Written() {
-			slog.Error("stream error", "error", err, "model", req.Model)
+		if !c.Writer.Written() {
+			// Nothing went out yet: the failure is answered as the non-stream
+			// path answers it — its own status code, an upstream verdict on the
+			// request in the upstream's words, Retry-After where there is one.
+			// Chat answers it before its stream starts the same way. A 200
+			// carrying an error event gave clients no status to act on.
 			h.logFailure(c, req.Model, gatewayErrorStatus(err), start, err, sessionID)
-			passThroughShouldRetry(c, err)
-			writeUpstreamFailure(c, err)
+			h.writeError(c, err, req.Model)
 			return
 		}
 		slog.Error("stream error", "error", err, "model", req.Model)
@@ -1222,6 +1218,11 @@ func gatewayErrorStatus(err error) int {
 			// gateway failure: agent clients handle it like a 400.
 			status = http.StatusUnprocessableEntity
 		}
+		// So is any other verdict on the request itself — 413, 415, a 404 for
+		// a resource the request named. They used to be answered 500.
+		if provider.RequestRejection(err) {
+			status = providerErr.StatusCode
+		}
 	}
 	// A refused pay-as-you-go overflow is the gateway's verdict, not an
 	// upstream status: 429 for the budget, 503 when enforcement was down.
@@ -1296,6 +1297,17 @@ func writeUpstreamFailure(c *gin.Context, err error) {
 	}
 	noteUpstreamRejection(c, err)
 	writeAnthropicError(c, status, errType, msg)
+}
+
+// startAnthropicStream writes the status and headers of a messages stream. It
+// runs once the upstream has taken the request: until then nothing is set, so
+// a failure on the way can still be answered with a real status code.
+func startAnthropicStream(c *gin.Context) {
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
 }
 
 // writeAnthropicError writes the Anthropic error envelope with an explicit

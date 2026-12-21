@@ -140,7 +140,8 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 		}
 		// Concurrent-duplicate guard: video task submission is the most
 		// expensive thing to accidentally run twice.
-		if !h.idemCache.TryAcquire(c.Request.Context(), apiKeyID, idemKey) {
+		releaseIdem, acquired := h.idemCache.TryAcquire(c.Request.Context(), apiKeyID, idemKey)
+		if !acquired {
 			c.Set("skip_call_count", true) // rejected before any upstream work
 			c.JSON(http.StatusConflict, gin.H{"error": gin.H{
 				"type": "invalid_request_error", "message": "idempotency key is currently in use by another request",
@@ -148,7 +149,7 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 			c.Abort()
 			return
 		}
-		defer h.idemCache.Release(context.Background(), apiKeyID, idemKey)
+		defer releaseIdem()
 	}
 
 	// Resolve routes

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/crosslink/internal/license"
 	"github.com/crosslink/internal/model"
@@ -310,6 +312,7 @@ func (h *KeyHandler) Update(c *gin.Context) {
 	}
 
 	var input struct {
+		Name             *string    `json:"name"`
 		Status           *int16     `json:"status"`
 		TPMLimit         *int       `json:"tpm_limit"`
 		RPMLimit         *int       `json:"rpm_limit"`
@@ -345,6 +348,17 @@ func (h *KeyHandler) Update(c *gin.Context) {
 		}
 		errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "expires_at must be in the future")
 		return
+	}
+	var trimmedName string
+	if input.Name != nil {
+		trimmedName = strings.TrimSpace(*input.Name)
+		if trimmedName == "" || utf8.RuneCountInString(trimmedName) > 64 {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "key:update", "key", fmt.Sprintf("%d", id), "", service.AuditDetail(map[string]any{"reason": "invalid_request"}))
+			}
+			errorResp(c, http.StatusBadRequest, ErrInvalidRequest, "name must be between 1 and 64 characters")
+			return
+		}
 	}
 	if input.BudgetPeriod != nil && !isValidPeriod(*input.BudgetPeriod) {
 		if h.auditSvc != nil {
@@ -435,6 +449,9 @@ func (h *KeyHandler) Update(c *gin.Context) {
 		}
 	}
 
+	if input.Name != nil {
+		key.Name = trimmedName
+	}
 	if input.Status != nil {
 		key.Status = *input.Status
 	}

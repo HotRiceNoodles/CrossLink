@@ -15,14 +15,13 @@ build:
 run:
 	go run ./cmd/server
 
-# 与 CI（.github/workflows/ci.yml 的 Test job）保持同一条命令：coverage atomic
-# 插桩会拖慢执行、放大时序敏感测试的负载，本地必须用相同口径验证，
-# "本地过 = CI 过" 才成立。重型验收件由 env 门控自动跳过
-# （BEHAVIOR_G0_EVAL / BEHAVIOR_PERF_TEST / KB_POISON_*）。
+# 测试分层（2026-11-20 提速）：默认 `make test` 只跑单元层——重型验收件由
+# env 门控自动跳过（BEHAVIOR_G0_EVAL / BEHAVIOR_PERF_TEST / KB_POISON_*）。
+# CI（.github/workflows/test.yml）= test-ci + test-e2e，master 另跑 test-g0-eval。
 test:
-	go test ./... -coverprofile=coverage.out -covermode=atomic
+	go test ./...
 
-# 更严的本地口径：禁缓存 + 乱序（失败日志带 -shuffle=<seed> 复现种子）。
+# CI 口径：禁缓存 + 乱序（失败日志带 -shuffle=<seed> 复现种子）。
 test-ci:
 	go test -count=1 -shuffle=on -timeout 25m ./internal/... ./pkg/... ./cmd/...
 
@@ -102,12 +101,16 @@ OPENAPI_GENERATOR_CLI := npx -y @openapitools/openapi-generator-cli@2.7.0
 .PHONY: sdk-generate sdk-check
 
 sdk-generate:
-	$(OPENAPI_GENERATOR_CLI) generate \
-	  -i $(SDK_SPEC) \
-	  -g python \
-	  -o $(SDK_OUT) \
-	  --package-name crosslink \
-	  --additional-properties=packageName=crosslink,projectName=crosslink-python
+	# Run twice so openapi-generator's .openapi-generator/FILES settles cleanly
+	# when regenerating over an existing tree instead of drifting by one pass.
+	for pass in 1 2; do \
+	  $(OPENAPI_GENERATOR_CLI) generate \
+	    -i $(SDK_SPEC) \
+	    -g python \
+	    -o $(SDK_OUT) \
+	    --package-name crosslink \
+	    --additional-properties=packageName=crosslink,projectName=crosslink-python || exit 1; \
+	done
 	# Normalize the license to a valid SPDX expression (PEP 639): the generator
 	# copies info.license.name verbatim ("Apache 2.0") which modern setuptools
 	# rejects; use the SPDX identifier form so `pip install` works.

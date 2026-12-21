@@ -222,4 +222,8 @@ func TestBootBackfill_DefaultTakesOnlyTheAccountsOfNoOrganization(t *testing.T) 
 	if m, err = orgs.GetMemberByUserID(context.Background(), loose.ID); err != nil || m == nil || m.OrgID != def.ID {
 		t.Fatalf("an account of no organization is not a member of the default one after a restart: err %v", err)
 	}
+	/* and the membership it was given says when: the backfill used to write year 1 */
+	if m.JoinedAt.Before(time.Now().Add(-time.Minute)) {
+		t.Fatalf("the membership the backfill wrote is joined at %s, not now", m.JoinedAt.Format(time.RFC3339))
+	}
 }

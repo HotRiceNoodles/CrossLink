@@ -336,7 +336,9 @@ var auditReasonCatalog = []string{
 // catalog the failure prints can be pasted over auditReasonCatalog without
 // losing them.
 var auditReasonByHand = []string{
+	"cron_invalid",      // datalens_schedule.go (commercial overlay): scheduleTimingError's reason
 	"no_active_account", // provider_accounts.go: resolvePoolCredential's reason
+	"timezone_invalid",  // datalens_schedule.go (commercial overlay): scheduleTimingError's reason
 }
 
 // auditReasonFreeText lists the reasons written as a sentence rather than a
@@ -360,6 +362,7 @@ var auditReasonDirs = []string{".", "../mcp"}
 // branch. Their codes are in auditReasonByHand. A new unreadable reason
 // fails the test until it is looked at.
 var auditReasonUnreadable = map[string]int{
+	"datalens_schedule.go": 2,  // scheduleTimingError's reason: cron_invalid or timezone_invalid
 	"keys.go":              2,  // internal_error, or the code filingRejection reads off the error
 	"keys_filing_batch.go": 1,  // the commercial overlay's refused() closure: the same filing code read off the error, or internal_error
 	"provider_accounts.go": 2,  // resolvePoolCredential's reason

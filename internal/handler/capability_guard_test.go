@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,4 +203,27 @@ func TestGuardCapabilityModality_NoResolverWiredIsANoOp(t *testing.T) {
 	assert.True(t, guardCapabilityModality(c, nil, nil, "openai", "anyText", domain.ModalityText, rejectModalityOpenAI))
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Empty(t, w.Header().Get(capabilityHeader))
+}
+
+// The Responses endpoint's own guard: through the real handler, an alias of
+// another modality is refused in the Responses envelope and filed under the
+// Responses route type. Until the handler moved into this repository the only
+// test of it lived in the overlay.
+func TestGuardCapabilityModality_ResponsesEndpointRefusesInItsOwnEnvelope(t *testing.T) {
+	t.Parallel()
+	hs := newCapabilityGuardHarness(t, &stubAliasResolver{modality: "image", isAlias: true})
+	hs.c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"anyImage","input":"hi"}`))
+	hs.c.Request.Header.Set("Content-Type", "application/json")
+
+	NewResponsesHandler(hs.resolver, hs.usageSvc, nil, nil, nil, nil, nil).HandleResponses(hs.c)
+
+	assert.Equal(t, http.StatusBadRequest, hs.w.Code)
+	assert.JSONEq(t, `{"type":"error","code":"invalid_request_error","message":"capability modality mismatch","param":"model"}`, hs.w.Body.String(),
+		"the client gets the endpoint's own error shape, without the alias modality")
+	row := hs.refusalRow(t)
+	assert.Equal(t, "responses", row.RouteType)
+	assert.Equal(t, "anyImage", row.ModelRequested)
+	assert.Equal(t, http.StatusBadRequest, row.StatusCode)
+	require.NotNil(t, row.ErrorMessage)
+	assert.Equal(t, capabilityMismatchMessage+": image", *row.ErrorMessage, "the ledger names what the alias really is")
 }

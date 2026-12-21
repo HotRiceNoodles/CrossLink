@@ -15,7 +15,8 @@ import (
 type contextAnalysisInput struct {
 	anthropicReq   *domain.AnthropicRequest
 	openaiReq      *domain.OpenAIRequest
-	maxContext     *int // from primary route at request time (nil = unknown)
+	responsesReq   *domain.ResponsesRequest // /v1/responses, read as it was sent (both dispatch modes)
+	maxContext     *int                     // from primary route at request time (nil = unknown)
 	maxTokens      int
 	modelUsed      string                                    // actual serving model (fallback-aware)
 	observeFn      func(model string, actual, estimated int) // nil = no calibration
@@ -64,6 +65,8 @@ func BuildContextAnalysisResult(in contextAnalysisInput) (res *contextAnalysisRe
 		buckets = service.AnalyzeAnthropicBuckets(in.anthropicReq)
 	case in.openaiReq != nil:
 		buckets = service.AnalyzeOpenAIBuckets(in.openaiReq)
+	case in.responsesReq != nil:
+		buckets = service.AnalyzeResponsesBuckets(in.responsesReq)
 	default:
 		return nil
 	}

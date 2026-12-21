@@ -400,7 +400,8 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		}
 		// Concurrent-duplicate guard: claim the key so a second request with
 		// the same key cannot also execute while this one is in flight.
-		if !h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey) {
+		releaseIdem, acquired := h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey)
+		if !acquired {
 			c.Set("skip_call_count", true) // rejected before any upstream work
 			c.JSON(http.StatusConflict, gin.H{"error": gin.H{
 				"type": "invalid_request_error", "message": "idempotency key is currently in use by another request",
@@ -408,7 +409,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 			c.Abort()
 			return
 		}
-		defer h.idemCache.Release(context.Background(), idemKeyID, idemKey)
+		defer releaseIdem()
 	}
 
 	// Caller (Handle) passes the ALREADY-EXPANDED (and, for effort-carrying
@@ -795,7 +796,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		if key := middleware.GetAPIKeyFromContext(c); key != nil {
 			idemKeyID = key.ID
 		}
-		if !h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey) {
+		releaseIdem, acquired := h.idemCache.TryAcquire(c.Request.Context(), idemKeyID, idemKey)
+		if !acquired {
 			c.Set("skip_call_count", true) // rejected before any upstream work
 			c.JSON(http.StatusConflict, gin.H{"error": gin.H{
 				"type": "invalid_request_error", "message": "idempotency key is currently in use by another request",
@@ -803,7 +805,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			c.Abort()
 			return
 		}
-		defer h.idemCache.Release(context.Background(), idemKeyID, idemKey)
+		defer releaseIdem()
 	}
 
 	// Caller (Handle) passes the ALREADY-EXPANDED (and, for effort-carrying

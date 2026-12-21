@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/crosslink/internal/model"
@@ -181,4 +182,56 @@ func TestKeyHandler_RefusesNegativeLimits(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestKeyHandler_Update_Name(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		body     map[string]any
+		wantCode int
+		wantName string
+	}{
+		{"omitted leaves name untouched", map[string]any{"tpm_limit": 100}, http.StatusOK, "old-key"},
+		{"trimmed rename succeeds", map[string]any{"name": "  prod-gateway  "}, http.StatusOK, "prod-gateway"},
+		{"64 runes succeeds", map[string]any{"name": strings.Repeat("键", 64)}, http.StatusOK, strings.Repeat("键", 64)},
+		{"empty string rejected", map[string]any{"name": ""}, http.StatusBadRequest, "old-key"},
+		{"whitespace only rejected", map[string]any{"name": "   \t "}, http.StatusBadRequest, "old-key"},
+		{"65 runes rejected", map[string]any{"name": strings.Repeat("键", 65)}, http.StatusBadRequest, "old-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			keySvc, _ := defaultKeyMocks()
+			keySvc.getByIDFn = func(_ context.Context, _ int64, id int64) (*model.APIKey, error) {
+				return &model.APIKey{ID: id, Name: "old-key", Status: 1}, nil
+			}
+			var saved *model.APIKey
+			keySvc.updateFn = func(_ context.Context, k *model.APIKey) error {
+				cp := *k
+				saved = &cp
+				return nil
+			}
+			c, w := newTestContext(t, http.MethodPut, "/admin/api/keys/1", tc.body)
+			setAdminContext(c, 1, 1, model.RoleAdmin)
+			setPathParams(c, gin.Params{{Key: "id", Value: "1"}})
+
+			newKeyHandler(keySvc, nil).Update(c)
+
+			require.Equal(t, tc.wantCode, w.Code, w.Body.String())
+			if tc.wantCode == http.StatusOK {
+				require.NotNil(t, saved)
+				assert.Equal(t, tc.wantName, saved.Name)
+				var resp struct {
+					Data model.APIKey `json:"data"`
+				}
+				decodeResponse(t, w, &resp)
+				assert.Equal(t, tc.wantName, resp.Data.Name)
+			} else {
+				assert.Nil(t, saved)
+				var resp map[string]any
+				decodeResponse(t, w, &resp)
+				assert.Equal(t, ErrInvalidRequest, resp["error_code"])
+			}
+		})
+	}
 }

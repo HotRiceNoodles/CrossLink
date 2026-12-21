@@ -266,13 +266,6 @@ func (e *m3Env) checkB(t *testing.T, text string) *guardrail.CheckResponse {
 	return resp
 }
 
-// convergenceBudget is the wall-clock allowance for cross-instance
-// convergence assertions. CI runners share a few vCPUs across ~1000 parallel
-// tests, so a tight 5s window starves the polling goroutine and flakes even
-// though healthy convergence is well under 1s — this is headroom for a loaded
-// runner, not slack the test is expected to consume.
-const convergenceBudget = 30 * time.Second
-
 // pollUntil reports the measured elapsed time; the caller logs it.
 func pollUntil(t *testing.T, name string, deadline time.Duration, f func() bool) time.Duration {
 	t.Helper()
@@ -299,13 +292,13 @@ func TestM3EBroadcastRuleUpdate(t *testing.T) {
 
 	code := env.updateRuleConfig(t, id, "MARKERTWO")
 	require.Equal(t, http.StatusOK, code)
-	elapsed := pollUntil(t, "B sees MARKERTWO", convergenceBudget, func() bool {
+	elapsed := pollUntil(t, "B sees MARKERTWO", 5*time.Second, func() bool {
 		return env.checkB(t, "please leak MARKERTWO now").Blocked
 	})
 	// B must no longer block the removed keyword
 	require.False(t, env.checkB(t, "please leak MARKERONE now").Blocked,
 		"B must drop the old keyword after reload (rule replaced, not merged)")
-	t.Logf("broadcast convergence: B applied new blocklist %v after A's committed update (deadline %v, no 30s sleep)", elapsed.Round(time.Microsecond), convergenceBudget)
+	t.Logf("broadcast convergence: B applied new blocklist %v after A's committed update (deadline 5s, no 30s sleep)", elapsed.Round(time.Microsecond))
 }
 
 // TestM3ENoSignalOnFailedCommit: a poisoned UPDATE (sqlite trigger) makes the
@@ -359,7 +352,7 @@ func TestM3EConfigBroadcast(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.False(t, env.svcA.IsEnabled(), "A applies immediately")
 
-	elapsed := pollUntil(t, "B disabled", convergenceBudget, func() bool {
+	elapsed := pollUntil(t, "B disabled", 5*time.Second, func() bool {
 		return !env.svcB.IsEnabled()
 	})
 	t.Logf("config broadcast convergence: B saw enabled=false %v after A's committed config change", elapsed)
@@ -380,7 +373,7 @@ func TestM3ETTLFallbackWithoutRedis(t *testing.T) {
 	// documented degradation, asserted as behavior, not hidden.
 	require.False(t, env.checkB(t, "leak MARKERTWO").Blocked, "B must be stale right after A's update (no redis)")
 
-	elapsed := pollUntil(t, "B TTL reload", 10*time.Second, func() bool {
+	elapsed := pollUntil(t, "B TTL reload", 3*time.Second, func() bool {
 		return env.checkB(t, "leak MARKERTWO").Blocked
 	})
 	t.Logf("TTL fallback: B converged %v after A's update (test TTL %v; production bound = 30s TTL)", elapsed, ttl)
@@ -405,7 +398,7 @@ func TestM3ERedisDownThenBack(t *testing.T) {
 	code := env.updateRuleConfig(t, id, "MARKERTWO")
 	adminLatency := time.Since(t0) // includes the publish-failure retry wait
 	require.Equal(t, http.StatusOK, code, "admin update must succeed while redis is down")
-	pollUntil(t, "B TTL reload while redis down", convergenceBudget, func() bool {
+	pollUntil(t, "B TTL reload while redis down", 5*time.Second, func() bool {
 		return env.checkB(t, "leak MARKERTWO").Blocked
 	})
 	// Wall-clock honesty: the admin request waits out the client's publish
@@ -423,7 +416,7 @@ func TestM3ERedisDownThenBack(t *testing.T) {
 	code = env.updateRuleConfig(t, id, "MARKERTHREE")
 	adminLatency = time.Since(t1)
 	require.Equal(t, http.StatusOK, code)
-	pollUntil(t, "B after reconnect", convergenceBudget, func() bool {
+	pollUntil(t, "B after reconnect", 15*time.Second, func() bool {
 		return env.checkB(t, "leak MARKERTHREE").Blocked
 	})
 	t.Logf("reconnect: A's update returned in %v; B applied MARKERTHREE %v after the update (fast pubsub or short-TTL bound, both correct; measured)",
@@ -515,10 +508,7 @@ func TestM3EMetrics(t *testing.T) {
 		panic("boom")
 	})
 	require.True(t, check("leak MARKERONE again").Blocked) // emits a block event
-	// The timeout-drop path itself needs the 5s dispatch budget to elapse, so
-	// this window must dwarf the budget — CI runners under full-suite load can
-	// easily stretch a 5s budget past 8s.
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	for {
 		to := metricValue(t, "cl_guardrail_events_dropped_total", map[string]string{"reason": "timeout"})
 		pa := metricValue(t, "cl_guardrail_events_dropped_total", map[string]string{"reason": "panic"})

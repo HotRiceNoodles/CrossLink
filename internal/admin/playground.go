@@ -126,6 +126,10 @@ func mapPlaygroundErrorStatus(err error) int {
 		case http.StatusTooManyRequests, http.StatusBadRequest:
 			return pe.StatusCode
 		}
+		// Another verdict on the request itself (413, 415) keeps its status too.
+		if provider.RequestRejection(err) {
+			return pe.StatusCode
+		}
 	}
 	return http.StatusBadGateway
 }
