@@ -184,8 +184,8 @@ type UsageEntry struct {
 	// CacheDiscount records the cache price adjustment (see
 	// model.UsageLog.CacheDiscount); nil = not recorded.
 	CacheDiscount *float64
-	// Responses observability (方案 L1): populated by the overlay responses
-	// handler — service_tier (empty = default) and tools_used audit JSON.
+	// Responses observability (方案 L1): populated by the responses handler —
+	// service_tier (empty = default) and tools_used audit JSON.
 	ServiceTier     string
 	ToolsUsed       datatypes.JSON
 	SessionID       string
@@ -259,12 +259,15 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	if eventID == "" {
 		eventID = uuid.New().String()
 	}
+	// Strings that come from a request header, a request body or an upstream
+	// answer are cut to their column on the way in (ledgerString): a value the
+	// database refuses would not be stored at all.
 	log := &model.UsageLog{
-		RequestID:      firstNonEmpty(entry.GinRequestID, uuid.New().String()),
+		RequestID:      ledgerString(firstNonEmpty(entry.GinRequestID, uuid.New().String()), usageColRequestID),
 		EventID:        &eventID,
-		RouteType:      entry.RouteType,
-		ModelRequested: entry.ModelRequested,
-		ModelUsed:      entry.ModelUsed,
+		RouteType:      ledgerString(entry.RouteType, usageColRouteType),
+		ModelRequested: ledgerString(entry.ModelRequested, usageColModel),
+		ModelUsed:      ledgerString(entry.ModelUsed, usageColModel),
 		InputTokens:    entry.InputTokens,
 		OutputTokens:   entry.OutputTokens,
 		Cost:           upstreamCost,
@@ -274,14 +277,14 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		Currency:                 settings.PlatformCurrency(),
 		LatencyMs:                int(entry.LatencyMs),
 		StatusCode:               entry.StatusCode,
-		ErrorType:                entry.ErrorType,
+		ErrorType:                ledgerString(entry.ErrorType, usageColErrorType),
 		FallbackCount:            entry.FallbackCount,
 		RetryCount:               entry.RetryCount,
 		GuardrailTriggered:       entry.GuardrailTriggered,
-		GuardrailRule:            entry.GuardrailRule,
+		GuardrailRule:            ledgerString(entry.GuardrailRule, usageColGuardrailRule),
 		GuardrailTruncated:       entry.GuardrailTruncated,
 		CacheHit:                 entry.CacheHit,
-		AgentType:                entry.AgentType,
+		AgentType:                ledgerString(entry.AgentType, usageColAgentType),
 		SecurityEvents:           entry.SecurityEvents,
 		ReasoningTokens:          entry.ReasoningTokens,
 		CacheReadTokens:          entry.CacheReadTokens,
@@ -289,9 +292,9 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		CacheCreation1hTokens:    entry.CacheCreation1hTokens,
 		EngineCacheCreatedTokens: entry.EngineCacheCreatedTokens,
 		CacheDiscount:            entry.CacheDiscount,
-		ServiceTier:              entry.ServiceTier,
+		ServiceTier:              ledgerString(entry.ServiceTier, usageColServiceTier),
 		ToolsUsed:                entry.ToolsUsed,
-		SessionID:                entry.SessionID,
+		SessionID:                ledgerString(entry.SessionID, usageColSessionID),
 		PlanOverflow:             entry.PlanOverflow,
 		AffinityHit:              entry.AffinityHit,
 	}
@@ -326,30 +329,30 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	if entry.TemplateID != nil {
 		log.TemplateID = entry.TemplateID
 	}
-	if entry.UserMessage != "" {
-		log.UserMessage = &entry.UserMessage
+	if v := ledgerText(entry.UserMessage); v != "" {
+		log.UserMessage = &v
 	}
-	if entry.ModelResponse != "" {
-		log.ModelResponse = &entry.ModelResponse
+	if v := ledgerText(entry.ModelResponse); v != "" {
+		log.ModelResponse = &v
 	}
-	if entry.ErrorMessage != "" {
-		log.ErrorMessage = &entry.ErrorMessage
+	if v := ledgerText(entry.ErrorMessage); v != "" {
+		log.ErrorMessage = &v
 	}
 	if entry.UpstreamStatus > 0 {
 		us := entry.UpstreamStatus
 		log.UpstreamStatus = &us
 	}
-	if entry.UpstreamErrorCode != "" {
-		log.UpstreamErrorCode = &entry.UpstreamErrorCode
+	if v := ledgerString(entry.UpstreamErrorCode, usageColUpstreamError); v != "" {
+		log.UpstreamErrorCode = &v
 	}
-	if entry.UpstreamErrorType != "" {
-		log.UpstreamErrorType = &entry.UpstreamErrorType
+	if v := ledgerString(entry.UpstreamErrorType, usageColUpstreamError); v != "" {
+		log.UpstreamErrorType = &v
 	}
-	if entry.UpstreamErrorParam != "" {
-		log.UpstreamErrorParam = &entry.UpstreamErrorParam
+	if v := ledgerString(entry.UpstreamErrorParam, usageColUpstreamParam); v != "" {
+		log.UpstreamErrorParam = &v
 	}
-	if entry.ErrorStage != "" {
-		log.ErrorStage = &entry.ErrorStage
+	if v := ledgerString(entry.ErrorStage, usageColErrorStage); v != "" {
+		log.ErrorStage = &v
 	}
 	if len(entry.Attempts) > 0 {
 		log.Attempts = entry.Attempts
@@ -358,11 +361,11 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		cnt := int64(entry.ImageCount)
 		log.ImageCount = &cnt
 	}
-	if entry.ImageSize != "" {
-		log.ImageSize = &entry.ImageSize
+	if v := ledgerString(entry.ImageSize, usageColImageAttribute); v != "" {
+		log.ImageSize = &v
 	}
-	if entry.ImageQuality != "" {
-		log.ImageQuality = &entry.ImageQuality
+	if v := ledgerString(entry.ImageQuality, usageColImageAttribute); v != "" {
+		log.ImageQuality = &v
 	}
 	log.SystemTokens = entry.SystemTokens
 	log.HistoryTokens = entry.HistoryTokens
@@ -376,12 +379,12 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	if len(entry.PricingDetail) > 0 {
 		log.PricingDetail = entry.PricingDetail
 	}
-	log.UpstreamRequestID = entry.UpstreamRequestID
+	log.UpstreamRequestID = ledgerString(entry.UpstreamRequestID, usageColUpstreamRequestID)
 	log.PromptHash = entry.PromptHash
 	log.LoopDepth = entry.LoopDepth
 	log.RoutingRuleID = entry.RoutingRuleID
-	log.RoutingRuleName = entry.RoutingRuleName
-	log.RoutingZone = entry.RoutingZone
+	log.RoutingRuleName = ledgerString(entry.RoutingRuleName, usageColRoutingRuleName)
+	log.RoutingZone = ledgerString(entry.RoutingZone, usageColRoutingZone)
 	log.ClassifierID = entry.ClassifierID
 	if entry.ClassifierID != 0 && carriesJSON(entry.ClassifierDetail) {
 		log.ClassifierDetail = entry.ClassifierDetail

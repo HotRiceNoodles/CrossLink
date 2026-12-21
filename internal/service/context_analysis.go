@@ -129,6 +129,109 @@ func AnalyzeOpenAIBuckets(req *domain.OpenAIRequest) ContextBuckets {
 	return b
 }
 
+// AnalyzeResponsesBuckets splits a /v1/responses request into the same five
+// buckets, by the rules of the other two: the instructions are the system,
+// the tools as declared are the tools, a function call replayed into the
+// input is history and its output is tool output, a trailing user item is
+// the question and every other message is history.
+func AnalyzeResponsesBuckets(req *domain.ResponsesRequest) ContextBuckets {
+	var b ContextBuckets
+	if req == nil {
+		return b
+	}
+	b.SystemTokens = token.EstimateZeroAlloc(req.Instructions)
+	if len(req.Tools) > 0 {
+		if raw, err := json.Marshal(req.Tools); err == nil {
+			b.ToolTokens = token.EstimateZeroAlloc(string(raw))
+		}
+	}
+	// The easy form: the input is the question itself.
+	var easy string
+	if json.Unmarshal(req.Input, &easy) == nil {
+		b.MessageCount = 1
+		b.QuestionTokens = token.EstimateZeroAlloc(easy)
+		return b
+	}
+	var raws []json.RawMessage
+	if json.Unmarshal(req.Input, &raws) != nil {
+		return b
+	}
+	// Only a trailing user item is the "question"; when the input ends with
+	// a tool's output (agentic mid-loop) the user turns before it are history.
+	trailingUser := -1
+	if n := len(raws); n > 0 {
+		if last := decodeResponsesItem(raws[n-1]); (last.Type == "message" || last.Type == "") && last.Role == "user" {
+			trailingUser = n - 1
+		}
+	}
+	for i, raw := range raws {
+		item := decodeResponsesItem(raw)
+		switch item.Type {
+		case "message", "": // an item without a type is an easy message
+			b.MessageCount++
+			switch {
+			case item.Role == "system" || item.Role == "developer":
+				b.SystemTokens += token.EstimateZeroAlloc(responsesPartText(item.Content))
+			case item.Role == "user" && i == trailingUser:
+				b.QuestionTokens += token.EstimateZeroAlloc(responsesPartText(item.Content))
+			default:
+				b.HistoryTokens += token.EstimateZeroAlloc(responsesPartText(item.Content))
+			}
+		case "function_call":
+			b.HistoryTokens += token.EstimateZeroAlloc(item.Name) + token.EstimateZeroAlloc(item.Arguments)
+		case "function_call_output":
+			b.ToolOutputTokens += token.EstimateZeroAlloc(responsesPartText(item.Output))
+		case "reasoning":
+			// Reasoning replayed into the input is history, as Anthropic
+			// thinking blocks are. Encrypted content is opaque: nothing to
+			// count, and the upstream's own input tokens say what it weighed.
+			b.HistoryTokens += token.EstimateZeroAlloc(responsesPartText(item.Summary)) +
+				token.EstimateZeroAlloc(responsesPartText(item.Content))
+		default:
+			b.HistoryTokens += token.EstimateZeroAlloc(string(raw))
+		}
+	}
+	return b
+}
+
+// responsesItem is one item of a Responses input array as the analysis reads
+// it: the fields the domain item models, and a reasoning item's summary.
+type responsesItem struct {
+	domain.ResponsesInputItem
+	Summary json.RawMessage `json:"summary"`
+}
+
+func decodeResponsesItem(raw json.RawMessage) responsesItem {
+	var item responsesItem
+	_ = json.Unmarshal(raw, &item)
+	return item
+}
+
+// responsesPartText is the text of a Responses content value: a string, or an
+// array of parts whose typed text parts carry text.
+func responsesPartText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) != nil {
+		return ""
+	}
+	texts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part.Text != "" {
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
 // ComputeAnalysisFlags derives risk flags and utilization (basis points,
 // 10000 = 100%). window == 0 means unknown: bp = -1 sentinel, FlagWindowUnknown.
 func ComputeAnalysisFlags(b ContextBuckets, window, maxTokens int) (flags int, bp int) {

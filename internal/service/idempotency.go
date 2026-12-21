@@ -2,9 +2,13 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -13,6 +17,9 @@ import (
 type IdempotencyCache struct {
 	rdb *redis.Client
 	ttl time.Duration
+	// renewEvery is how often a held processing marker is renewed: well
+	// inside its life, so one failed renewal is not the end of the protection.
+	renewEvery time.Duration
 }
 
 const MaxIdempotencyKeyLen = 256
@@ -52,7 +59,15 @@ type IdemBinding struct {
 }
 
 func NewIdempotencyCache(rdb *redis.Client) *IdempotencyCache {
-	return &IdempotencyCache{rdb: rdb, ttl: time.Hour}
+	return newIdempotencyCache(rdb, idempotencyProcessingTTL/3)
+}
+
+// newIdempotencyCache is the constructor with the renewal interval spelled
+// out: the test seam, for a test that watches a marker being renewed — or
+// not. The interval is a field, not a package variable: nothing a test
+// restores afterwards is read by a renewal still running.
+func newIdempotencyCache(rdb *redis.Client, renewEvery time.Duration) *IdempotencyCache {
+	return &IdempotencyCache{rdb: rdb, ttl: time.Hour, renewEvery: renewEvery}
 }
 
 func (c *IdempotencyCache) Get(ctx context.Context, apiKeyID int64, key string) (*CachedResponse, bool) {
@@ -117,34 +132,96 @@ func (c *IdempotencyCache) Set(ctx context.Context, apiKeyID int64, key string, 
 	return c.rdb.Set(ctx, redisKey, data, c.ttl).Err()
 }
 
-// idempotencyProcessingTTL bounds how long a processing marker can live: it
-// must cover the longest upstream call, and self-expires if a request crashes
-// without releasing (otherwise the key would be poisoned until then).
+// idempotencyProcessingTTL is how long a processing marker lives on its own:
+// a request that crashes without releasing must not poison its key for longer.
+// While the request is running the marker is renewed (TryAcquire), so the two
+// minutes are not also a limit on how long a request may take.
 const idempotencyProcessingTTL = 2 * time.Minute
+
+// idemMarkerTimeout bounds one renewal or release, so that a store that does
+// not answer never holds the request that is finishing.
+const idemMarkerTimeout = 5 * time.Second
+
+// A marker is renewed, and released, only by the request that wrote it: each
+// is written with a token, and the scripts act on the marker only while it
+// still carries that token. A request whose marker was left to expire — the
+// store was unreachable, the process was stalled — and that finishes after a
+// later request claimed the same key must not touch that later marker.
+var (
+	idemRenewScript = redis.NewScript(`if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end return 0`)
+	idemFreeScript  = redis.NewScript(`if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`)
+)
+
+func idemToken() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b[:])
+}
 
 // TryAcquire atomically claims the idempotency key for in-flight execution
 // (SETNX on a processing marker). It closes the concurrent-duplicate window
 // between Get (miss) and Set: without it, two requests sharing a key both saw
 // "no cached response" and both executed (double upstream calls, double
-// billing). Returns false when another request with the same key is in flight.
-func (c *IdempotencyCache) TryAcquire(ctx context.Context, apiKeyID int64, key string) bool {
+// billing).
+//
+// ok is false while another request with the same key is in flight. Otherwise
+// release lets go of the claim — the key is reusable at once (the request
+// finished and the result cache takes over, or failed). Until it is called
+// the marker is renewed, so a request that runs longer than the marker's own
+// life — a slow stream, a reasoning model — keeps the protection all the way:
+// the marker used to expire after two minutes whatever the request was doing,
+// and a duplicate sent after that ran a second time. The claim fails open on a
+// store error, as Get does: the request proceeds, unprotected.
+func (c *IdempotencyCache) TryAcquire(ctx context.Context, apiKeyID int64, key string) (release func(), ok bool) {
 	if len(key) == 0 || len(key) > MaxIdempotencyKeyLen {
-		return true // invalid keys were never protected; don't block the request
+		return func() {}, true // invalid keys were never protected; don't block the request
 	}
 	redisKey := fmt.Sprintf("idem:proc:%d:%s", apiKeyID, key)
-	ok, err := c.rdb.SetNX(ctx, redisKey, 1, idempotencyProcessingTTL).Result()
+	token := idemToken()
+	acquired, err := c.rdb.SetNX(ctx, redisKey, token, idempotencyProcessingTTL).Result() //nolint:staticcheck // SA1019 targets go-redis >= 9.7's Set(…, redis.NX); pinned v9.18.0's Set takes no options and SetNX returns the BoolCmd this needs
 	if err != nil {
 		slog.Warn("idempotency acquire failed", "error", err)
-		return true // fail open, matching Get's error behavior
+		return func() {}, true
 	}
-	return ok
+	if !acquired {
+		return nil, false
+	}
+	return c.hold(redisKey, token), true
 }
 
-// Release drops the processing marker so the key is reusable immediately
-// (request failed, or finished — the result cache takes over from here).
-func (c *IdempotencyCache) Release(ctx context.Context, apiKeyID int64, key string) {
-	if len(key) == 0 || len(key) > MaxIdempotencyKeyLen {
-		return
+// hold renews the marker until the returned function is called, and then
+// releases it. Calling it more than once is harmless.
+func (c *IdempotencyCache) hold(redisKey, token string) (release func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ticker := time.NewTicker(c.renewEvery)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.runOnMarker(ctx, idemRenewScript, redisKey, token, idempotencyProcessingTTL.Milliseconds())
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			c.runOnMarker(context.Background(), idemFreeScript, redisKey, token)
+		})
 	}
-	c.rdb.Del(ctx, fmt.Sprintf("idem:proc:%d:%s", apiKeyID, key))
+}
+
+// runOnMarker runs one of the marker scripts and logs a failure: neither a
+// failed renewal nor a failed release has anything to fall back to.
+func (c *IdempotencyCache) runOnMarker(ctx context.Context, script *redis.Script, redisKey, token string, args ...interface{}) {
+	runCtx, cancel := context.WithTimeout(ctx, idemMarkerTimeout)
+	defer cancel()
+	if err := script.Run(runCtx, c.rdb, []string{redisKey}, append([]interface{}{token}, args...)...).Err(); err != nil && ctx.Err() == nil {
+		slog.Warn("idempotency marker update failed", "error", err)
+	}
 }

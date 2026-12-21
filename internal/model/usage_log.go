@@ -108,8 +108,8 @@ type UsageLog struct {
 	// Responses observability (方案 L1): effective service tier on /v1/responses
 	// passthrough (empty = default / non-responses request) and the tool audit
 	// object {"requested":[],"executed":[],"cost":{}} — TYPES ONLY, never
-	// payloads. Populated by the overlay responses handler; ImageCount
-	// precedent (community column, overlay fills).
+	// payloads. Populated by the responses handler; ImageCount precedent
+	// (community column, overlay fills).
 	ServiceTier  string         `gorm:"size:16;not null;default:''" json:"service_tier,omitempty"`
 	ToolsUsed    datatypes.JSON `gorm:"default:null" json:"tools_used,omitempty"`
 	SessionID    string         `gorm:"size:255;index" json:"session_id,omitempty"`

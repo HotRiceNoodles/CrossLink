@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/crosslink/internal/domain"
+	"github.com/crosslink/pkg/token"
 )
 
 func anthropicReq(t *testing.T, raw string) *domain.AnthropicRequest {
@@ -242,5 +243,115 @@ func TestModelFamily_CaseInsensitive(t *testing.T) {
 		if got := ModelFamily(name); got != want {
 			t.Errorf("ModelFamily(%q) = %q, want %q", name, got, want)
 		}
+	}
+}
+
+func responsesReq(t *testing.T, raw string) *domain.ResponsesRequest {
+	t.Helper()
+	var req domain.ResponsesRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return &req
+}
+
+// The easy form: instructions are the system, the input is the question.
+func TestAnalyzeResponses_EasyInput(t *testing.T) {
+	b := AnalyzeResponsesBuckets(responsesReq(t, `{"model":"m","instructions":"You are terse.","input":"what is the weather"}`))
+	if b.SystemTokens != token.EstimateZeroAlloc("You are terse.") {
+		t.Errorf("system = %d, want the instructions", b.SystemTokens)
+	}
+	if b.QuestionTokens != token.EstimateZeroAlloc("what is the weather") {
+		t.Errorf("question = %d, want the input", b.QuestionTokens)
+	}
+	if b.MessageCount != 1 || b.HistoryTokens != 0 || b.ToolTokens != 0 || b.ToolOutputTokens != 0 {
+		t.Errorf("unexpected buckets for the easy form: %+v", b)
+	}
+}
+
+// An agentic turn: the earlier user turn and the function call are history,
+// the call's output is tool output, the trailing user item is the question,
+// and the tools count as declared.
+func TestAnalyzeResponses_ToolFlow(t *testing.T) {
+	req := responsesReq(t, `{
+		"model":"m","instructions":"sys",
+		"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}},{"type":"function","name":"send"}],
+		"input":[
+			{"role":"user","content":"find the weather"},
+			{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"city\":\"Paris\"}"},
+			{"type":"function_call_output","call_id":"c1","output":"18C sunny"},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"and tomorrow?"}]}
+		]
+	}`)
+	b := AnalyzeResponsesBuckets(req)
+	toolsJSON, _ := json.Marshal(req.Tools)
+	if b.ToolTokens != token.EstimateZeroAlloc(string(toolsJSON)) {
+		t.Errorf("tools = %d, want the declared tools", b.ToolTokens)
+	}
+	if b.QuestionTokens != token.EstimateZeroAlloc("and tomorrow?") {
+		t.Errorf("question = %d, want the trailing user item", b.QuestionTokens)
+	}
+	if b.ToolOutputTokens != token.EstimateZeroAlloc("18C sunny") {
+		t.Errorf("tool output = %d, want the call's output", b.ToolOutputTokens)
+	}
+	wantHistory := token.EstimateZeroAlloc("find the weather") + token.EstimateZeroAlloc("lookup") + token.EstimateZeroAlloc(`{"city":"Paris"}`)
+	if b.HistoryTokens != wantHistory {
+		t.Errorf("history = %d, want %d", b.HistoryTokens, wantHistory)
+	}
+	if b.MessageCount != 2 {
+		t.Errorf("message count = %d, want 2", b.MessageCount)
+	}
+}
+
+// Mid-loop, the input ends with a tool's output: the user turn before it is
+// history, and there is no question.
+func TestAnalyzeResponses_InputEndingWithToolOutput(t *testing.T) {
+	b := AnalyzeResponsesBuckets(responsesReq(t, `{"model":"m","input":[
+		{"role":"user","content":"find the weather"},
+		{"type":"function_call","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","output":"18C"}
+	]}`))
+	if b.QuestionTokens != 0 {
+		t.Errorf("question = %d, want 0", b.QuestionTokens)
+	}
+	if b.HistoryTokens != token.EstimateZeroAlloc("find the weather")+token.EstimateZeroAlloc("lookup") {
+		t.Errorf("history = %d, want the user turn and the call", b.HistoryTokens)
+	}
+	if b.ToolOutputTokens != token.EstimateZeroAlloc("18C") {
+		t.Errorf("tool output = %d", b.ToolOutputTokens)
+	}
+}
+
+// System and developer items are instructions; a reasoning item replayed
+// into the input is history by its readable text — its encrypted content
+// is opaque and counts for nothing.
+func TestAnalyzeResponses_InstructionsAndReasoning(t *testing.T) {
+	b := AnalyzeResponsesBuckets(responsesReq(t, `{"model":"m","instructions":"sys","input":[
+		{"role":"developer","content":[{"type":"input_text","text":"rules"}]},
+		{"role":"system","content":"more rules"},
+		{"role":"user","content":"first"},
+		{"role":"assistant","content":"answer"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"in short"}],"content":[{"type":"reasoning_text","text":"at length"}],"encrypted_content":"opaque-eyJo"},
+		{"role":"user","content":"second"}
+	]}`))
+	wantSystem := token.EstimateZeroAlloc("sys") + token.EstimateZeroAlloc("rules") + token.EstimateZeroAlloc("more rules")
+	if b.SystemTokens != wantSystem {
+		t.Errorf("system = %d, want %d", b.SystemTokens, wantSystem)
+	}
+	wantHistory := token.EstimateZeroAlloc("first") + token.EstimateZeroAlloc("answer") + token.EstimateZeroAlloc("in short") + token.EstimateZeroAlloc("at length")
+	if b.HistoryTokens != wantHistory {
+		t.Errorf("history = %d, want %d", b.HistoryTokens, wantHistory)
+	}
+	if b.QuestionTokens != token.EstimateZeroAlloc("second") || b.MessageCount != 5 {
+		t.Errorf("unexpected question/count: %+v", b)
+	}
+}
+
+func TestAnalyzeResponses_NothingToRead(t *testing.T) {
+	if b := AnalyzeResponsesBuckets(nil); b != (ContextBuckets{}) {
+		t.Errorf("a nil request has no buckets: %+v", b)
+	}
+	if b := AnalyzeResponsesBuckets(&domain.ResponsesRequest{}); b != (ContextBuckets{}) {
+		t.Errorf("an empty request has no buckets: %+v", b)
 	}
 }
