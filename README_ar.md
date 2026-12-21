@@ -19,6 +19,13 @@
 
 <div dir="rtl">
 
+<table align="center">
+  <tr>
+    <td align="center"><sub>راعي المشروع</sub><br><a href="https://geekhoner.com/"><strong>GEEKHONER</strong></a></td>
+    <td>استخدم GPT وClaude وGemini وDeepSeek عبر واجهة برمجة واحدة متوافقة مع OpenAI.</td>
+  </tr>
+</table>
+
 ## لماذا CrossLink
 
 | ما تحتاج إليه | كيف تعمل البوابة |
@@ -380,6 +387,12 @@ make clean          # إزالة نتاجات البناء
   &nbsp;&nbsp;
   <a href="https://github.com/OldHunter0"><img src="https://github.com/OldHunter0.png" width="80px" alt="OldHunter0" style="border-radius:50%"/></a>
 </p>
+
+---
+
+## الرعاة
+
+نشكر **[GEEKHONER](https://geekhoner.com/)** على رعاية مشروع CrossLink.
 
 ---
 

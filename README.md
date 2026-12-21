@@ -17,6 +17,13 @@ Keep your OpenAI or Anthropic SDK when you switch providers. CrossLink translate
 
 </div>
 
+<table align="center">
+  <tr>
+    <td align="center"><sub>Sponsored by</sub><br><a href="https://geekhoner.com/"><strong>GEEKHONER</strong></a></td>
+    <td>Access GPT, Claude, Gemini and DeepSeek through one OpenAI-compatible API.</td>
+  </tr>
+</table>
+
 ## Why CrossLink
 
 | What you need | How CrossLink handles it |
@@ -346,6 +353,8 @@ Thanks to everyone who has contributed to CrossLink!
 ---
 
 ## Sponsors
+
+Thank you to **[GEEKHONER](https://geekhoner.com/)** for sponsoring CrossLink.
 
 CrossLink is an independent, volunteer-built open-source project. Sponsorships
 fund CI runner time, a public demo instance, documentation translations, and

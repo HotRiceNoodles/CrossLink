@@ -17,6 +17,13 @@
 
 </div>
 
+<table align="center">
+  <tr>
+    <td align="center"><sub>项目赞助商</sub><br><a href="https://geekhoner.com/"><strong>GEEKHONER</strong></a></td>
+    <td>通过一个兼容 OpenAI 的 API 接入 GPT、Claude、Gemini 和 DeepSeek。</td>
+  </tr>
+</table>
+
 ## 为什么选择 CrossLink
 
 | 你想做什么 | CrossLink 如何处理 |
@@ -334,6 +341,8 @@ make clean          # 清理构建产物
 ---
 
 ## 赞助
+
+感谢 **[GEEKHONER](https://geekhoner.com/)** 赞助 CrossLink。
 
 CrossLink 是一个独立、由志愿者维护的开源项目。赞助费用用于 CI 资源、公共 Demo
 实例、文档多语言翻译与安全审计。

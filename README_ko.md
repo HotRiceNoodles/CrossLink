@@ -17,6 +17,13 @@
 
 </div>
 
+<table align="center">
+  <tr>
+    <td align="center"><sub>프로젝트 후원사</sub><br><a href="https://geekhoner.com/"><strong>GEEKHONER</strong></a></td>
+    <td>하나의 OpenAI 호환 API로 GPT, Claude, Gemini, DeepSeek를 이용하세요.</td>
+  </tr>
+</table>
+
 ## 왜 CrossLink인가
 
 | 목표 | 작동 방식 |
@@ -307,6 +314,8 @@ CrossLink에 기여한 모든 분들께 감사드립니다!
 ---
 
 ## 스폰서
+
+CrossLink를 후원해 주신 **[GEEKHONER](https://geekhoner.com/)**에 감사드립니다.
 
 CrossLink는 독립적인 자원봉사 기반 오픈소스 프로젝트입니다. 스폰서는 CI 러너
 시간, 공개 데모 인스턴스, 문서 번역, 보안 리뷰 비용에 쓰입니다.
