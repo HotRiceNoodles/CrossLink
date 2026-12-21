@@ -222,7 +222,9 @@ print(response.content[0].text)
 
 ## 업그레이드
 
-업데이트 전 상태를 확인하세요. 로컬 빌드라면 먼저 git pull로 코드를 갱신하세요.
+업데이트 전 상태를 확인하세요. 체크아웃이 업스트림보다 뒤처져 있으면 스크립트가 먼저
+fast-forward로 코드를 가져옵니다(직접 `git pull`할 필요 없음). fast-forward만 수행하며
+로컬 수정 사항이나 커밋이 있으면 진행하지 않고 중단합니다.
 
 | 명령 | 용도 |
 |---|---|
@@ -232,6 +234,7 @@ print(response.content[0].text)
 | `bash scripts/upgrade.sh --frontend` | 프런트엔드만 |
 | `bash scripts/upgrade.sh --backend` | 백엔드만 |
 | `bash scripts/upgrade.sh --rollback` | 이전 버전 복원 |
+| `bash scripts/upgrade.sh --recover-env` | 손상된 `.env` 복구 |
 
 <details>
 <summary>백업과 롤백</summary>

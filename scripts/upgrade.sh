@@ -27,11 +27,13 @@
 #      staging tag and compared with the running one, so a commit that did
 #      not change the image (docs, tests) does not restart anything.
 #
-# What an upgrade does, in order: back up the database (backend only, once a
-# switch is certain; a failed backup aborts) -> fetch/build the new image(s)
-# without touching the running containers -> switch -> wait for health ->
-# auto-restore the previous images if the gateway never becomes healthy, and
-# save the failed container's logs first so the cause can be read afterwards.
+# What an upgrade does, in order: fast-forward the checkout to the new commit
+# (git installs only, clean checkout only — no more `git pull` by hand) ->
+# back up the database (backend only, once a switch is certain; a failed
+# backup aborts) -> fetch/build the new image(s) without touching the running
+# containers -> switch -> wait for health -> if the gateway never becomes
+# healthy, put the previous image AND the previous code back, and save the
+# failed container's logs first so the cause can be read afterwards.
 #
 # Downtime: the frontend is swapped with a brief connection blip. The backend
 # is a single replica, so its restart is a short outage (in-flight streams
@@ -40,8 +42,10 @@
 #
 # Environment: REF (same as install.sh), CROSSLINK_NO_PULL=1 to build locally,
 # CROSSLINK_NO_BACKUP=1 to skip the pre-upgrade backup (not recommended),
-# CROSSLINK_UPSTREAM to point at a fork, CROSSLINK_FORCE=1 to rebuild even
-# when the source tree is behind upstream.
+# CROSSLINK_UPSTREAM to point at a fork, CROSSLINK_NO_FETCH=1 to leave the
+# checkout alone (the upgrade then stops with exit 3 if it is behind),
+# CROSSLINK_FORCE=1 to build even when the tree is behind upstream (this
+# installs the code that IS on disk; use only when that is what you want).
 set -euo pipefail
 
 say() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
@@ -408,6 +412,114 @@ tree_commit() { git rev-parse HEAD 2>/dev/null || echo ""; }
 ghcr_unreachable() {
   [ -n "${CROSSLINK_NO_PULL:-}" ] && return 0
   ! timeout 8 curl -fsS -o /dev/null https://ghcr.io/v2/ 2>/dev/null
+}
+
+# fetch_source COMMIT — bring this git checkout to COMMIT by fast-forward.
+#
+# The first half of an upgrade that used to be left to the operator. A local
+# build compiles whatever is on disk, so the tree must reach COMMIT before
+# anything is built; stopping with "run git pull first" was safe but only
+# added a step — and an escape hatch (CROSSLINK_FORCE) that installs the old
+# code under the new version's name.
+#
+# What it will and will not do:
+#   - fast-forward only: no merge commit, no rebase, no conflict resolution
+#   - only on a clean checkout on a branch. Local modifications, commits of
+#     its own, or a detached HEAD are somebody's work in progress; the
+#     script stops and says so instead of deciding for them.
+#   - untracked files are left alone (.env, .crosslink-state, backups/ live
+#     here) and never block the fetch
+#   - records the commit it started from, so a failed upgrade puts the code
+#     back next to the image it rolled back to
+#
+# Records the commit it started from in .git/crosslink-tree-before, so a
+# failed upgrade puts the code back next to the image it rolled back to. (A
+# file, not a shell variable: the value has to survive however the function
+# is called — in a pipeline, a subshell, or sourced by a test harness.)
+#
+# Returns non-zero (after saying why) when it could not or should not fetch.
+fetch_source() { # $1=commit to reach
+  local want="$1" branch dirty
+  if [ -n "${CROSSLINK_NO_FETCH:-}" ]; then
+    warn "CROSSLINK_NO_FETCH is set: not fetching. The code on disk is $(git rev-parse --short=12 HEAD 2>/dev/null)."
+    return 1
+  fi
+  branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+  case "$branch" in ""|HEAD|"(no branch)")
+    warn "this checkout is not on a branch (detached HEAD at $(git rev-parse --short=12 HEAD 2>/dev/null)), so the new code was not fetched."
+    warn "Check out a branch (git checkout main) or update the tree yourself, then re-run. Nothing was done."
+    return 1 ;;
+  esac
+  # Tracked files only: untracked ones are the install's own state.
+  if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    warn "this checkout has local modifications, so the new code was not fetched:"
+    git status --porcelain --untracked-files=no | head -8 | sed 's/^/    /'
+    # The scripts themselves are tracked files. Replacing one by hand to get
+    # a newer version is a common way to end up here — and it blocks every
+    # later upgrade, because the rule that protects local work now protects
+    # the hand-edited script from the very update that contains it.
+    if git status --porcelain --untracked-files=no | grep -qE '^.. scripts/'; then
+      warn "Among them is a file under scripts/. This script cannot fast-forward a tree"
+      warn "that modifies itself. To take the published version of the scripts:"
+      warn "    git stash push -- scripts/      (keeps your copy: git stash pop restores it)"
+      warn "then re-run the upgrade. Nothing was done."
+    else
+      warn "Commit or stash them, then re-run. Nothing was done."
+    fi
+    return 1
+  fi
+  say "fetching ${want:0:12} (fast-forward on $branch)"
+  if ! git fetch -q origin "$branch" 2>/dev/null; then
+    warn "could not reach the git remote. Nothing was changed; retry when the network allows."
+    return 1
+  fi
+  if [ "$(git rev-parse HEAD)" = "$want" ]; then
+    say "the checkout is already at ${want:0:12}"
+    return 0
+  fi
+  # What the remote branch has that this one does not — and the reverse.
+  local behind ahead
+  read -r behind ahead <<<"$(git rev-list --left-right --count "origin/$branch...HEAD" 2>/dev/null)"
+  if [ "${ahead:-0}" -gt 0 ]; then
+    warn "this branch has $ahead commit(s) of its own, so it was not fast-forwarded."
+    warn "Rebase or merge them yourself, then re-run. Nothing was done."
+    return 1
+  fi
+  git rev-parse HEAD > "$(git rev-parse --git-dir)/crosslink-tree-before"
+  if ! git merge -q --ff-only "origin/$branch" 2>/dev/null; then
+    warn "the fast-forward to origin/$branch did not apply cleanly. Nothing was built."
+    warn "Resolve it by hand (git status), then re-run."
+    rm -f "$(git rev-parse --git-dir)/crosslink-tree-before"
+    return 1
+  fi
+  say "code updated: $(cut -c1-12 "$(git rev-parse --git-dir)/crosslink-tree-before") -> $(git rev-parse --short=12 HEAD)"
+  [ "$(git rev-parse HEAD)" = "$want" ]
+}
+
+# restore_source — undo fetch_source after a failed upgrade, so the tree and
+# the image that was rolled back to are the same code again.
+#
+# Only when this run moved the tree (the record file exists) and the tree is
+# still clean. fetch_source was a fast-forward, so moving the branch back to
+# where it was is the exact inverse; the upgrade itself never touches a
+# tracked file, so a dirty tree here means the operator changed something
+# during the upgrade, and that is not overwritten.
+restore_source() {
+  local rec before
+  rec="$(git rev-parse --git-dir 2>/dev/null)/crosslink-tree-before"
+  [ -s "$rec" ] || return 0
+  before="$(cat "$rec")"
+  if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    warn "the checkout has local modifications, so the code was left at $(git rev-parse --short=12 HEAD)"
+    warn "instead of being put back to ${before:0:12}. The running image is the previous version."
+    return 0
+  fi
+  if git reset -q --hard "$before" 2>/dev/null; then
+    say "code put back to ${before:0:12}, matching the restored image"
+  else
+    warn "could not put the code back to ${before:0:12}; the running image is the previous version."
+  fi
+  rm -f "$rec"
 }
 
 # remote_commit REF -> the hash that REF points at upstream.
@@ -981,23 +1093,22 @@ if [ -z "${CROSSLINK_IMAGE_TAG:-}" ] && [ -z "${CROSSLINK_FORCE:-}" ] && [ "$WAN
   fi
   if [ "$UPDATE_AVAILABLE" = "1" ]; then
     # Upstream is ahead of what is deployed. A build compiles what is ON
-    # DISK, so the tree has to already be at the new commit, otherwise the
+    # DISK, so the tree has to be at the new commit, otherwise the
     # "upgrade" would rebuild the old code and label it as the new version.
-    # For a tarball install (no .git) the tree cannot have moved on its own,
-    # so it is by definition still the deployed revision.
+    # The script brings a git checkout up to date itself — there is no
+    # reason to make the operator run `git pull` by hand — but only as a
+    # plain fast-forward, and only when the checkout is clean: local
+    # changes, commits of its own, or a detached HEAD are the operator's
+    # business and must not be decided for them.
     tree="${TREE_COMMIT:-$LOCAL_COMMIT}"
     if [ "$tree" != "$REMOTE_COMMIT" ] && ghcr_unreachable; then
-      warn "upstream is at ${REMOTE_COMMIT:0:12} but the code on disk here is ${tree:0:12}."
-      warn "A local build would just rebuild the old code, so nothing was done."
-      warn "Fetch the new code first:"
-      if [ -d .git ]; then
-        warn "    git pull --ff-only          then re-run: bash scripts/upgrade.sh"
-      else
-        warn "    this is a source-tarball install (no .git): download the new archive,"
-        warn "    replace this directory (keep .env and the data volumes), then re-run."
+      if [ ! -d .git ]; then
+        warn "upstream is at ${REMOTE_COMMIT:0:12} but this is a source-tarball install (no .git),"
+        warn "so it cannot fetch the new code itself. Download the new archive, replace this"
+        warn "directory (keep .env and the data volumes), then re-run. Nothing was done."
+        exit 3
       fi
-      warn "To rebuild the code that IS on disk: CROSSLINK_FORCE=1 bash scripts/upgrade.sh"
-      exit 3
+      fetch_source "$REMOTE_COMMIT" || exit 3
     fi
     say "deployed ${LOCAL_COMMIT:0:12} -> building ${REMOTE_COMMIT:0:12}"
   else
@@ -1102,11 +1213,16 @@ if [ "$DO_GW" -eq 1 ]; then
       warn "  database      : still on the NEW schema, which is safe for the previous release (expand-contract) — docs/rollback.md"
       warn "  backup        : ${LAST_BACKUP:-n/a}"
       [ -n "$FAILED_LOG" ] && warn "  to investigate: less \"$FAILED_LOG\""
+      # The tree goes back with the image, so what is on disk is again the
+      # code that is running. The new commit stays on origin/main; nothing
+      # of it is lost.
+      restore_source
       rm -f "$STATE_FILE.before-upgrade"
       exit 1
     fi
     warn "previous image is unhealthy too — restoring the database from ${LAST_BACKUP:-the backup}"
     restore_database
+    restore_source
     die "automatic recovery failed — the stack needs attention.
   failure log : ${FAILED_LOG:-(not saved)}
   database    : ${LAST_BACKUP:-no backup taken}
@@ -1126,6 +1242,9 @@ if [ "$DO_FE" -eq 1 ]; then NF="$NEW_FE"; fi
 write_state "$NG" "$NF"
 # before-upgrade now names exactly what was replaced: it stays until the next
 # upgrade overwrites it or --rollback consumes it.
+# The tree record, by contrast, is spent: the new code is now what runs, so
+# a later failure must not put it back.
+rm -f "$(git rev-parse --git-dir 2>/dev/null)/crosslink-tree-before" 2>/dev/null
 say "upgrade complete${LAST_BACKUP:+ (database backup: $LAST_BACKUP)}"
 say "to undo: bash scripts/upgrade.sh --rollback"
 show_status

@@ -83,14 +83,28 @@ source always yields the same image and "nothing changed" is detectable.
 
 **Exit codes of `--check`:** `0` up to date, `10` update available, `2` cannot
 tell (upstream unreachable, or the deployed revision is not recorded — the
-case for a source-tarball install). A plain upgrade exits `3` when upstream
-moved but the code on disk did not: fetch it first (`git pull --ff-only`).
+case for a source-tarball install).
+
+**It fetches the code itself.** A local build compiles what is on disk, so
+when the checkout is behind upstream the script fast-forwards it to the new
+commit first. Fast-forward only, and only on a clean checkout on a branch —
+with local modifications, commits of its own or a detached HEAD it stops
+(exit `3`) and leaves them to you, because that is work in progress and not
+its call. This includes a hand-edited `scripts/upgrade.sh`: a script cannot
+fast-forward a tree that modifies itself, so the message tells you to
+`git stash push -- scripts/` first (your copy is kept; `git stash pop`
+restores it). A source-tarball install (no `.git`) cannot be fetched and stops
+the same way. If the upgrade then fails and the previous image is restored,
+the code is put back as well, so the tree is again the code that runs.
+`CROSSLINK_NO_FETCH=1` leaves the checkout alone.
 To opt out of an installed revision that is unknown, set
 `CROSSLINK_SOURCE_COMMIT=<full hash>` in `.crosslink-state`.
 
 **What an upgrade does:**
 
-1. Records the running images as rollback targets.
+1. Fast-forwards the checkout to the new commit (git installs; see
+   *It fetches the code itself* above) and records the running images as
+   rollback targets.
 2. Fetches or builds the new image(s) onto `:staging` — the running
    containers are untouched throughout.
 3. Backs up the configuration (`pg_dump` into `backups/`, newest five kept)
@@ -141,8 +155,11 @@ migrations at startup. Rolling the image back is schema-safe
 standard Dockerfiles instead of the CN-mirror ones, which are the default),
 `CROSSLINK_BACKUP_MODE=full` (complete dump instead of configuration only),
 `CROSSLINK_NO_BACKUP=1` (skip the pre-upgrade backup — not recommended),
-`CROSSLINK_KEEP_BACKUPS` (default 5), `CROSSLINK_FORCE=1` (build the tree on
-disk even when it is behind upstream).
+`CROSSLINK_KEEP_BACKUPS` (default 5), `CROSSLINK_NO_FETCH=1` (do not
+fast-forward the checkout; the upgrade then stops with exit `3` if it is
+behind), `CROSSLINK_FORCE=1` (build even when the tree is behind upstream —
+this installs the code that IS on disk, so use it only when that is what you
+want).
 
 **Limits:** one install per host — two stacks would share the image tags and
 switch each other's images, so the script detects a second CrossLink stack

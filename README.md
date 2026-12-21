@@ -243,9 +243,13 @@ version back if the new one fails to start:
   head in about a second and builds nothing. Exit codes: `0` up to date,
   `10` update available, `2` cannot tell. When there is nothing new, a plain
   upgrade returns immediately — no build, no restart.
-- **Fetch the code before upgrading.** A local build compiles what is on
-  disk; if the tree is behind upstream the script stops (exit `3`) and tells
-  you to `git pull` instead of rebuilding the old code as a "new" version.
+- **It fetches the code itself.** A local build compiles what is on disk,
+  so when the checkout is behind upstream the script fast-forwards it to
+  the new commit first — no `git pull` by hand. Fast-forward only, and only
+  on a clean checkout: if you have local modifications, commits of your own,
+  or a detached HEAD, it stops (exit `3`) and leaves them to you. If the
+  upgrade then fails and the previous image is restored, the code goes back
+  too. Set `CROSSLINK_NO_FETCH=1` to keep the checkout untouched.
 - **Nothing else changes.** An upgrade replaces images only — passwords,
   API keys, `.env` and the data volumes are left as they are.
 - **`.env` is checked first.** It is the one file that cannot be regenerated
