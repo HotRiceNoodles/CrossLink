@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
@@ -123,14 +124,17 @@ func (r *TeamRepo) populateMemberCounts(ctx context.Context, teams []model.Team)
 }
 
 // Member operations
+// AddMember adds a user to a team. A soft-deleted membership is restored, with
+// the role this request gives, instead of creating a duplicate — and stamped
+// afresh, as OrgRepo.AddMember does: a restored row is a join again.
 func (r *TeamRepo) AddMember(ctx context.Context, tm *model.TeamMember) error {
-	// If a soft-deleted membership exists, restore it instead of creating duplicate
 	result := r.db.WithContext(ctx).Unscoped().
 		Model(&model.TeamMember{}).
 		Where("team_id = ? AND user_id = ? AND deleted_at IS NOT NULL", tm.TeamID, tm.UserID).
 		Updates(map[string]interface{}{
 			"deleted_at": nil,
 			"role":       tm.Role,
+			"joined_at":  time.Now().UTC(),
 		})
 	if result.Error != nil {
 		return result.Error

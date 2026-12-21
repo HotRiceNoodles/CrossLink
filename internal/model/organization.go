@@ -36,3 +36,15 @@ type OrgMember struct {
 }
 
 func (OrgMember) TableName() string { return "organization_members" }
+
+// BeforeCreate stamps a join left unstamped. The column's own default never
+// applied — a field with no default of its own is written as it stands, and a
+// zero time went in as year 1 — so the add-member paths and the start-up
+// backfill leave the stamp to this. JoinedAt is no CreatedAt: GORM's own
+// stamping is by name, and does not reach it.
+func (m *OrgMember) BeforeCreate(_ *gorm.DB) error {
+	if m.JoinedAt.IsZero() {
+		m.JoinedAt = time.Now().UTC()
+	}
+	return nil
+}

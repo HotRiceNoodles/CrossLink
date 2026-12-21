@@ -41,3 +41,12 @@ type TeamMember struct {
 }
 
 func (TeamMember) TableName() string { return "team_members" }
+
+// BeforeCreate stamps a join left unstamped, as OrgMember does: GORM's own
+// stamping is by name (CreatedAt), and does not reach JoinedAt.
+func (m *TeamMember) BeforeCreate(_ *gorm.DB) error {
+	if m.JoinedAt.IsZero() {
+		m.JoinedAt = time.Now().UTC()
+	}
+	return nil
+}

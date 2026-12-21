@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"gorm.io/gorm"
@@ -76,6 +77,8 @@ func (r *OrgRepo) Count(ctx context.Context) (int64, error) {
 // the row stays and keeps holding the (org, user) slot under the unique index
 // (000047): that row is restored, with the role this request gives, instead of
 // running into the index. The same thing TeamRepo.AddMember does for teams.
+// A restored row is a join again: its join is stamped anew — a row from before
+// any stamp was written would otherwise go on showing year 1.
 func (r *OrgRepo) AddMember(ctx context.Context, m *model.OrgMember) error {
 	restored := r.db.WithContext(ctx).Unscoped().
 		Model(&model.OrgMember{}).
@@ -83,6 +86,7 @@ func (r *OrgRepo) AddMember(ctx context.Context, m *model.OrgMember) error {
 		Updates(map[string]interface{}{
 			"deleted_at": nil,
 			"role":       m.Role,
+			"joined_at":  time.Now().UTC(),
 		})
 	if restored.Error != nil {
 		return restored.Error
