@@ -504,13 +504,26 @@ func TestUsageWAL_DBOutageThenDrain(t *testing.T) {
 func TestUsageWAL_CapFallsBackToSyncCommit(t *testing.T) {
 	db := newUsageDB(t)
 	dir := t.TempDir()
-	spool := NewUsageSpool(dir, 2048) // ~2KB: fits a couple of lines only
+	spool := NewUsageSpool(dir, 2048) // ~2KB: fills after a couple of lines
 	t.Cleanup(spool.Close)
 	SetUsageSpool(spool)
 	t.Cleanup(func() { SetUsageSpool(nil) })
 	oldWorkers := UsageWorkers
-	UsageWorkers = nil // force the sync path deterministically
+	UsageWorkers = nil
 	t.Cleanup(func() { UsageWorkers = oldWorkers })
+
+	// Take the WAL to its cap before the first submit, with lines the size of
+	// the real ones. A line the WAL does take is written by a fallback
+	// goroutine, not by the caller; only what it refuses is committed before
+	// submit returns, and that is the claim under test.
+	for i := 0; i < 200; i++ {
+		if !spool.Write(&service.UsageEntry{EventID: fmt.Sprintf("%036d", i), RouteType: "openai"}) {
+			break
+		}
+	}
+	if spool.Write(&service.UsageEntry{EventID: fmt.Sprintf("%036d", 999), RouteType: "openai"}) {
+		t.Fatal("WAL unexpectedly accepted a line past its cap — test setup broken")
+	}
 
 	for i := 0; i < 50; i++ {
 		submitUsageEntryFunc(&okLogger{svc: db.svc}, &service.UsageEntry{RouteType: "openai"}, nil)

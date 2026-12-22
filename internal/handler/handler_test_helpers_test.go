@@ -3,6 +3,8 @@ package handler
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,9 +22,6 @@ import (
 // Fixtures shared by the handler tests: a resolver that puts one mapping row
 // in front of any provider, a usage service writing into an in-memory sqlite
 // table, and a wait for the rows its worker pool writes.
-//
-// newUsageSvc opens the shared-cache in-memory database, so tests that call it
-// must not run in parallel with each other: they would share one table.
 
 // stubProviderModelRepo satisfies router.ProviderModelRepo without a DB.
 type stubProviderModelRepo struct {
@@ -33,12 +32,16 @@ func (m *stubProviderModelRepo) FindByModelName(_ context.Context, name string, 
 	return m.data[name], nil
 }
 
-// newUsageSvc returns a UsageService writing into an in-memory sqlite table.
-// A single shared connection is used so the writes from background goroutines
-// are visible to the test's reads.
+var usageSvcDBSeq atomic.Int64
+
+// newUsageSvc returns a UsageService writing into an in-memory sqlite table of
+// the test's own. The database is named, so neither another test nor a usage
+// writer a finished test left behind can write into it; shared cache keeps the
+// rows written from background goroutines visible to the test's reads.
 func newUsageSvc(t *testing.T) (*service.UsageService, *gorm.DB) {
 	t.Helper()
-	sqlDB, err := sql.Open("sqlite", "file::memory:?cache=shared")
+	dsn := fmt.Sprintf("file:usage_logs_%d?mode=memory&cache=shared", usageSvcDBSeq.Add(1))
+	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
@@ -47,7 +50,6 @@ func newUsageSvc(t *testing.T) (*service.UsageService, *gorm.DB) {
 	if err != nil {
 		t.Fatalf("open gorm: %v", err)
 	}
-	db.Exec("DROP TABLE IF EXISTS usage_logs")
 	if err := db.AutoMigrate(&model.UsageLog{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

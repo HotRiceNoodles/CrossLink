@@ -189,6 +189,7 @@ func TestResponses_KeysSpelledUnlikeTheAPI(t *testing.T) {
 			assert.Equal(t, tc.param, err["param"])
 			assert.Contains(t, err["message"], "is not spelled as the API spells it")
 			assert.Equal(t, int64(0), up.calls.Load(), "nothing reaches an upstream")
+			assertRefusedRow(t, f.row(t, 1)[0], "request")
 		})
 	}
 	// A field the gateway does not read is free to be spelled any way: the
@@ -198,6 +199,52 @@ func TestResponses_KeysSpelledUnlikeTheAPI(t *testing.T) {
 		if issue, found := responsesFieldIssueOf([]byte(`{"model":"m","input":"hi","X-Title":"a","metadata":{"userId":"u"}}`)); found {
 			t.Fatalf("refused %q, which reads the same to both sides", issue.field)
 		}
+	})
+}
+
+// assertRefusedRow is the usage row of a request the gateway refused before
+// dispatch: filed under the model, typed as the request's own doing, naming
+// no route — it never reached one.
+func assertRefusedRow(t *testing.T, row model.UsageLog, stage string) {
+	t.Helper()
+	assert.Equal(t, "test-model", row.ModelRequested, "the row names the model")
+	assert.Equal(t, 400, row.StatusCode)
+	assert.Equal(t, "invalid_request_error", row.ErrorType, "not a provider failure")
+	require.NotNil(t, row.ErrorStage)
+	assert.Equal(t, stage, *row.ErrorStage)
+	assert.Nil(t, row.ProviderID, "no route was asked")
+	assert.Nil(t, row.UpstreamStatus, "no upstream answered")
+}
+
+// A request refused for what it asks of the upstream's credential is filed
+// like one refused for its shape. The usage middleware's fallback row would
+// have named no model and said only "bad_request".
+func TestResponses_RefusedRequestsAreFiled(t *testing.T) {
+	t.Run("a reference to the operator's account: stage admission", func(t *testing.T) {
+		up := &responsesScriptedProvider{name: "raw"}
+		f := newResponsesRefusalFixture(t, responsesRouteSpec{name: up.name, prov: up, weight: 1, extra: passthrough})
+		w := f.postBody(t, `{"model":"test-model","input":"hi","prompt":{"type":"prompt","id":"pmpt_someone_elses"}}`)
+		require.Equal(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+		rows := f.row(t, 1)
+		require.Len(t, rows, 1, "exactly one row: the handler's, not the middleware fallback's as well")
+		assertRefusedRow(t, rows[0], "admission")
+		assert.Equal(t, int64(0), up.calls.Load())
+	})
+	t.Run("a built-in tool the mapping does not allow: stage admission", func(t *testing.T) {
+		up := &responsesScriptedProvider{name: "raw"}
+		f := newResponsesRefusalFixture(t, responsesRouteSpec{name: up.name, prov: up, weight: 1, extra: passthrough})
+		w := f.postBody(t, responsesSearchBody)
+		require.Equal(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+		assertRefusedRow(t, f.row(t, 1)[0], "admission")
+		assert.Equal(t, int64(0), up.calls.Load())
+	})
+	t.Run("a background turn: stage request", func(t *testing.T) {
+		up := &responsesScriptedProvider{name: "raw"}
+		f := newResponsesRefusalFixture(t, responsesRouteSpec{name: up.name, prov: up, weight: 1, extra: passthrough})
+		w := f.postBody(t, `{"model":"test-model","input":"hi","background":true}`)
+		require.Equal(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+		assertRefusedRow(t, f.row(t, 1)[0], "request")
+		assert.Equal(t, int64(0), up.calls.Load())
 	})
 }
 
@@ -245,6 +292,7 @@ func TestResponses_BuiltinToolIsAdmittedNotDropped(t *testing.T) {
 			assert.Equal(t, "tools", err["param"])
 			assert.Contains(t, err["message"], tc.message)
 			assert.Equal(t, int64(0), calls, "refused before anything reaches an upstream")
+			assertRefusedRow(t, f.row(t, 1)[0], "admission")
 		})
 	}
 }
@@ -260,9 +308,10 @@ func TestResponses_StoredResponsesCanBeTurnedOff(t *testing.T) {
 	err := responsesErrorOf(t, w)
 	assert.Equal(t, "store", err["param"])
 	assert.Equal(t, int64(0), up.calls.Load())
+	assertRefusedRow(t, f.row(t, 1)[0], "admission")
 
 	w = f.postBody(t, `{"model":"test-model","input":"hi","store":false}`)
-	f.row(t, 1)
+	f.row(t, 2)
 	require.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	assert.Equal(t, int64(1), up.calls.Load())
 }
@@ -504,20 +553,22 @@ func TestResponses_ReplayedReasoningItemIsHeldToItsKey(t *testing.T) {
 	assert.Equal(t, "input", err["param"])
 	assert.Contains(t, err["message"], "rs_9", "the item is named")
 	assert.Equal(t, calls, f.provider.calls.Load(), "nothing reaches the upstream")
+	assertRefusedRow(t, f.row(t, 2)[1], "admission")
 
 	w = f.post(t, 7, replay)
-	f.row(t, 2)
+	f.row(t, 3)
 	assert.Equal(t, http.StatusOK, w.Code, "the key the item was issued to replays it; body=%s", w.Body.String())
 	assert.Equal(t, calls+1, f.provider.calls.Load())
 
 	// An item that carries its own encrypted content needs no lookup.
 	w = f.post(t, 8, `{"model":"test-model","input":[{"type":"reasoning","id":"rs_9","summary":[],"encrypted_content":"self-contained"}],"store":false}`)
-	f.row(t, 3)
+	f.row(t, 4)
 	assert.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 
 	// An id this gateway never issued is nobody's.
 	w = f.post(t, 7, `{"model":"test-model","input":[{"type":"reasoning","id":"rs_never","summary":[]}],"store":false}`)
 	assert.Equal(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+	assertRefusedRow(t, f.row(t, 5)[4], "admission")
 }
 
 func (f *responsesRawFixture) row(t *testing.T, n int) []model.UsageLog {
