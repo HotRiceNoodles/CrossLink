@@ -128,6 +128,8 @@ var responsesKnownFields = map[string][]string{
 	// an input item, and the content parts inside it
 	"input[]":           {"type", "role", "content", "call_id", "name", "arguments", "output", "id", "file_id", "summary", "encrypted_content"},
 	"input[].content[]": {"type", "text", "image_url", "file", "file_id"},
+	// the stream options, which the gateway reads to refuse an obfuscated stream
+	"stream_options": {"include_obfuscation"},
 }
 
 // responsesMisspelled reports whether field is not spelled as the API spells
@@ -155,6 +157,8 @@ func responsesNestedObjects(where, field string) string {
 		return "input[]"
 	case where == "input[]" && field == "content":
 		return "input[].content[]"
+	case where == "" && field == "stream_options":
+		return "stream_options"
 	}
 	return ""
 }

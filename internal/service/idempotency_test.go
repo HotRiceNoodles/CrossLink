@@ -169,6 +169,77 @@ func TestIdempotency_MarkerExpiresWithoutAHolder(t *testing.T) {
 	abandoned()
 }
 
+// A claim whose release never comes — a path that forgot to call it — is not
+// renewed for the life of the process. It used to be: the marker was kept
+// alive forever, and every later request with the same key was answered 409
+// until restart.
+func TestIdempotency_ALeakedClaimStopsBeingRenewed(t *testing.T) {
+	mr, rdb := newIdemStore(t)
+	c := newIdempotencyCache(rdb, renewAtOnce)
+	c.holdMax = 60 * time.Millisecond
+	ctx := context.Background()
+
+	leaked, ok := c.TryAcquire(ctx, 1, "leaked")
+	require.True(t, ok)
+	_ = leaked                         // never called: the leak
+	time.Sleep(200 * time.Millisecond) // past the bound, with renewals still ticking
+
+	mr.FastForward(30 * time.Second)
+	time.Sleep(40 * time.Millisecond) // time enough for a renewal, were there any
+	require.True(t, mr.Exists("idem:proc:1:leaked"), "inside its own life the marker stays")
+	require.LessOrEqual(t, mr.TTL("idem:proc:1:leaked"), 95*time.Second, "the marker was renewed past the bound: the claim is held for good")
+
+	// Its own life over, the marker goes and the key is free again.
+	mr.FastForward(idempotencyProcessingTTL + time.Second)
+	require.False(t, mr.Exists("idem:proc:1:leaked"))
+	again, ok := c.TryAcquire(ctx, 1, "leaked")
+	require.True(t, ok, "the key is reusable after a leaked claim")
+	defer again()
+	leaked() // the release that came far too late
+	if _, ok := c.TryAcquire(ctx, 1, "leaked"); ok {
+		t.Fatal("the stale release dropped the later claim's marker")
+	}
+}
+
+// A claim that is released in time is renewed for as long as it is held: the
+// bound is a backstop for leaks, not a limit on how long a request may take.
+func TestIdempotency_HeldClaimRenewsUntilReleased(t *testing.T) {
+	mr, rdb := newIdemStore(t)
+	c := newIdempotencyCache(rdb, renewAtOnce)
+	c.holdMax = 400 * time.Millisecond
+	ctx := context.Background()
+
+	release, ok := c.TryAcquire(ctx, 1, "slow")
+	require.True(t, ok)
+	for round := 0; round < 3; round++ {
+		mr.FastForward(110 * time.Second)
+		time.Sleep(30 * time.Millisecond)
+		require.GreaterOrEqual(t, mr.TTL("idem:proc:1:slow"), 100*time.Second, "round %d: the marker was not renewed", round)
+	}
+	release()
+	require.False(t, mr.Exists("idem:proc:1:slow"))
+}
+
+// A stream cap configured longer than the bound is honoured: a stream that
+// may legitimately run for that long keeps its claim all the way.
+func TestIdempotency_LongerStreamCapRaisesTheBound(t *testing.T) {
+	mr, rdb := newIdemStore(t)
+	c := newIdempotencyCache(rdb, renewAtOnce)
+	c.holdMax = 60 * time.Millisecond
+	SetStreamMaxDuration(2 * time.Hour)
+	t.Cleanup(func() { SetStreamMaxDuration(0) })
+	ctx := context.Background()
+
+	release, ok := c.TryAcquire(ctx, 1, "long-stream")
+	require.True(t, ok)
+	defer release()
+	time.Sleep(200 * time.Millisecond) // past the plain bound
+
+	mr.FastForward(30 * time.Second)
+	time.Sleep(40 * time.Millisecond)
+	require.GreaterOrEqual(t, mr.TTL("idem:proc:1:long-stream"), 100*time.Second, "the marker stopped being renewed although the stream cap allows the request to run on")
+}
+
 // A holder that was left without its marker — the store was unreachable, the
 // process stalled — and that finishes after a later request claimed the same
 // key does not touch that later request's marker.

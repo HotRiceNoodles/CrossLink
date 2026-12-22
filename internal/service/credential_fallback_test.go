@@ -126,6 +126,9 @@ func TestPreviousKey_IsNotUsedOutsideItsCase(t *testing.T) {
 		{"window closed", func(r *router.RouteResult) { r.PrevKeyUntil = time.Now().Add(-time.Minute) }, errNewKeyRefused},
 		{"no previous key", func(r *router.RouteResult) { r.PrevAPIKey, r.PrevKeyUntil = "", time.Time{} }, errNewKeyRefused},
 		{"another error class", func(r *router.RouteResult) {}, upstreamErr(500, "500", "upstream down", provider.ErrorServer)},
+		// The page came back typed as a refused credential; it says nothing
+		// about the key, so the old one is not worth a second round trip.
+		{"a 403 page from a proxy", func(r *router.RouteResult) {}, provider.ErrorFromResponse(403, []byte("<html><body><h1>403 Forbidden</h1></body></html>"), nil)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

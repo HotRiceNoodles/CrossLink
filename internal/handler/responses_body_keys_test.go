@@ -78,6 +78,7 @@ func TestResponsesPassthrough_RefusesAmbiguousFields(t *testing.T) {
 	assert.Equal(t, "invalid_request_error", body["code"])
 	assert.Equal(t, "Model", body["param"])
 	assert.Equal(t, int64(0), up.calls.Load(), "nothing reaches the upstream")
+	assertRefusedRow(t, waitForUsageRows(t, f.db, 1)[0], "request")
 
 	translated := &responses3BCapturingProvider{}
 	f = newResponsesShapeFixture(t, ``, translated)

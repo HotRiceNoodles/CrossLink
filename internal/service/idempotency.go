@@ -20,6 +20,9 @@ type IdempotencyCache struct {
 	// renewEvery is how often a held processing marker is renewed: well
 	// inside its life, so one failed renewal is not the end of the protection.
 	renewEvery time.Duration
+	// holdMax is how long one claim keeps renewing its marker at most
+	// (idempotencyHoldMax); a field so a test can shorten it.
+	holdMax time.Duration
 }
 
 const MaxIdempotencyKeyLen = 256
@@ -67,7 +70,7 @@ func NewIdempotencyCache(rdb *redis.Client) *IdempotencyCache {
 // not. The interval is a field, not a package variable: nothing a test
 // restores afterwards is read by a renewal still running.
 func newIdempotencyCache(rdb *redis.Client, renewEvery time.Duration) *IdempotencyCache {
-	return &IdempotencyCache{rdb: rdb, ttl: time.Hour, renewEvery: renewEvery}
+	return &IdempotencyCache{rdb: rdb, ttl: time.Hour, renewEvery: renewEvery, holdMax: idempotencyHoldMax}
 }
 
 func (c *IdempotencyCache) Get(ctx context.Context, apiKeyID int64, key string) (*CachedResponse, bool) {
@@ -142,6 +145,15 @@ const idempotencyProcessingTTL = 2 * time.Minute
 // not answer never holds the request that is finishing.
 const idemMarkerTimeout = 5 * time.Second
 
+// idempotencyHoldMax bounds how long one claim renews its marker. A request
+// ends well inside it — the stream cap, the server's timeouts, the client
+// going away — so a claim still held after it was leaked by a path that
+// forgot to release it. Its marker is then left to expire instead of being
+// renewed for the life of the process, during which every later request with
+// the same key was answered 409. A stream cap configured longer is honoured
+// (see hold).
+const idempotencyHoldMax = time.Hour
+
 // A marker is renewed, and released, only by the request that wrote it: each
 // is written with a token, and the scripts act on the marker only while it
 // still carries that token. A request whose marker was left to expire — the
@@ -180,7 +192,7 @@ func (c *IdempotencyCache) TryAcquire(ctx context.Context, apiKeyID int64, key s
 	}
 	redisKey := fmt.Sprintf("idem:proc:%d:%s", apiKeyID, key)
 	token := idemToken()
-	acquired, err := c.rdb.SetNX(ctx, redisKey, token, idempotencyProcessingTTL).Result() //nolint:staticcheck // SA1019 targets go-redis >= 9.7's Set(…, redis.NX); pinned v9.18.0's Set takes no options and SetNX returns the BoolCmd this needs
+	acquired, err := c.rdb.SetNX(ctx, redisKey, token, idempotencyProcessingTTL).Result() //nolint:staticcheck // SA1019 targets go-redis >= 9.7 Set(…, redis.NX); pinned v9.18.0 Set takes no options
 	if err != nil {
 		slog.Warn("idempotency acquire failed", "error", err)
 		return func() {}, true
@@ -192,15 +204,30 @@ func (c *IdempotencyCache) TryAcquire(ctx context.Context, apiKeyID int64, key s
 }
 
 // hold renews the marker until the returned function is called, and then
-// releases it. Calling it more than once is harmless.
+// releases it. Calling it more than once is harmless. Renewal also stops by
+// itself once the claim has been held for its bound (idempotencyHoldMax, or
+// the stream cap plus the marker's life when that is longer): the marker is
+// then left to expire, so a release that never comes does not hold the key
+// for good.
 func (c *IdempotencyCache) hold(redisKey, token string) (release func()) {
+	bound := c.holdMax
+	if max := StreamMaxDuration(); max > 0 && max+idempotencyProcessingTTL > bound {
+		bound = max + idempotencyProcessingTTL
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ticker := time.NewTicker(c.renewEvery)
+	timer := time.NewTimer(bound)
 	go func() {
 		defer ticker.Stop()
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-timer.C:
+				slog.Warn("idempotency claim held past its bound; its marker is left to expire",
+					"bound", bound.String())
+				cancel()
 				return
 			case <-ticker.C:
 				c.runOnMarker(ctx, idemRenewScript, redisKey, token, idempotencyProcessingTTL.Milliseconds())

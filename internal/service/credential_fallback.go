@@ -79,8 +79,8 @@ func (e *FallbackEngine) previousKeyRoute(route *router.RouteResult, err error) 
 	if !ok {
 		return nil
 	}
-	if e.classify(route, err).ErrorType != provider.ErrorAuth {
-		return nil
+	if classified := e.classify(route, err); classified.ErrorType != provider.ErrorAuth || classified.ProxyPage {
+		return nil // a page from a proxy says nothing about the credential
 	}
 	prevRoute := *route
 	row := *route.ProviderRow
