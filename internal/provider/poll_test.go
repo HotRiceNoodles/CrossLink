@@ -73,25 +73,34 @@ func TestPollUntil_CtxCancel(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled, "caller cancellation surfaces as ctx error, not ErrPollTimeout")
 }
 
+// Backoff as documented on PollUntil: the first poll runs after Interval, each
+// later one after 1.5× the previous sleep, capped at MaxInterval. The gaps are
+// read off the wall clock, so the schedule is large enough for a late wake-up
+// to be noise: a loaded machine wakes timers tens to hundreds of milliseconds
+// late, and the 15-50ms margins this test used to allow flaked on that.
 func TestPollUntil_Backoff(t *testing.T) {
 	t.Parallel()
+	cfg := PollConfig{Timeout: 12 * time.Second, Interval: 200 * time.Millisecond, MaxInterval: time.Second}
+	nominal := []time.Duration{
+		200 * time.Millisecond, 300 * time.Millisecond, 450 * time.Millisecond, 675 * time.Millisecond,
+		// 1.5× past 675ms, and every sleep after it: capped.
+		time.Second, time.Second, time.Second, time.Second,
+	}
 	var sleeps []time.Duration
 	// Instrument: track the intervals between check invocations.
 	last := time.Now()
-	err := PollUntil(context.Background(), PollConfig{
-		Timeout: 2 * time.Second, Interval: 30 * time.Millisecond, MaxInterval: 200 * time.Millisecond,
-	}, func(ctx context.Context) (bool, error) {
+	err := PollUntil(context.Background(), cfg, func(ctx context.Context) (bool, error) {
 		now := time.Now()
 		sleeps = append(sleeps, now.Sub(last))
 		last = now
-		return len(sleeps) >= 5, nil
+		return len(sleeps) >= len(nominal), nil
 	})
 	require.NoError(t, err)
-	require.Len(t, sleeps, 5)
-	// First sleep ≈ 30ms; subsequent ones grow (backoff) but ≤ 200ms.
-	assert.InDelta(t, 30*time.Millisecond, float64(sleeps[0]), float64(15*time.Millisecond))
-	for i := 1; i < len(sleeps); i++ {
-		assert.LessOrEqual(t, sleeps[i], 250*time.Millisecond, "backoff capped at MaxInterval")
+	require.Len(t, sleeps, len(nominal))
+	const late = 500 * time.Millisecond // how far behind a timer may fire
+	for i, want := range nominal {
+		assert.GreaterOrEqual(t, sleeps[i], want-5*time.Millisecond, "sleep %d fired early", i)
+		assert.LessOrEqual(t, sleeps[i], want+late, "sleep %d fired late", i)
 	}
 }
 

@@ -23,7 +23,7 @@ func TestRegistrySync_ModelInvalidationCrossInstanceLatency(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
 
-	invalidated := make(chan string, 4)
+	invalidated := make(chan string, 16)
 	syncB := NewRegistrySync(rdb, NewRegistry(), nil, nil)
 	syncB.OnModelInvalidated = func(name string) { invalidated <- name }
 
@@ -33,30 +33,40 @@ func TestRegistrySync_ModelInvalidationCrossInstanceLatency(t *testing.T) {
 
 	syncA := NewRegistrySync(rdb, NewRegistry(), nil, nil)
 
-	// Readiness: subscription must be live before we measure. Probe with a
-	// throwaway model name and drain it.
-	syncA.NotifyModelInvalidated("__probe__")
+	// Readiness: the subscription must be live before we measure. Redis keeps
+	// nothing for a subscriber that is not there yet, so a probe published
+	// before Start has subscribed is simply dropped; keep probing with a
+	// throwaway model name until one comes back.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
+		syncA.NotifyModelInvalidated("__probe__")
 		select {
 		case n := <-invalidated:
 			if n == "__probe__" {
 				goto ready
 			}
-		case <-time.After(time.Until(deadline)):
-			t.Fatal("subscriber not ready within 2s")
+		case <-time.After(20 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("subscriber not ready within 2s")
+			}
 		}
 	}
 ready:
 
 	start := time.Now()
 	syncA.NotifyModelInvalidated("m-target")
-	select {
-	case n := <-invalidated:
-		require.Equal(t, "m-target", n)
-		require.LessOrEqual(t, time.Since(start), 2*time.Second,
-			"cross-instance invalidate_model must apply within the 2s acceptance window")
-	case <-time.After(3 * time.Second):
-		t.Fatal("invalidate_model was not applied within 3s")
+	for {
+		select {
+		case n := <-invalidated:
+			if n == "__probe__" {
+				continue // a readiness probe still in flight
+			}
+			require.Equal(t, "m-target", n)
+			require.LessOrEqual(t, time.Since(start), 2*time.Second,
+				"cross-instance invalidate_model must apply within the 2s acceptance window")
+			return
+		case <-time.After(3 * time.Second):
+			t.Fatal("invalidate_model was not applied within 3s")
+		}
 	}
 }
