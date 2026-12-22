@@ -25,6 +25,22 @@ var incrExpireAlwaysScript = redis.NewScript(`
 	return n
 `)
 
+// GuardExceedHook is told when a dispatch pushes a (provider, model)
+// concurrency or RPM cap over: dim is "conc" or "rpm". Every gateway endpoint
+// that keeps the caps may be handed one (AppDeps.SetGuardExceed); an edition
+// that alerts on exceedances installs it, Community leaves it nil.
+type GuardExceedHook func(orgID int64, providerName, model, dim string)
+
+// BindGuardExceed binds the installed hook to one dispatch of (provider,
+// model) on behalf of orgID. nil when no hook is installed, so
+// AcquireDispatchGuard runs without a callback.
+func BindGuardExceed(fn GuardExceedHook, orgID int64, providerName, model string) func(string) {
+	if fn == nil {
+		return nil
+	}
+	return func(dim string) { fn(orgID, providerName, model, dim) }
+}
+
 // GuardrailConfig is the per-(provider,model) guardrail limits.
 // Zero values disable that dimension. Populated from provider_model ExtraConfig
 // (json fields "concurrency" and "rpm").

@@ -89,6 +89,28 @@ type AppDeps struct {
 	// ExtraGatewayRoutes runs, so the overlay can attach what only its edition
 	// has (guard-cap alerting).
 	ResponsesHandler *handler.ResponsesHandler
+	// SetGuardExceed hands one cap-exceedance hook to every gateway endpoint
+	// that keeps per-(provider, model) dispatch caps — chat, messages,
+	// responses and video — so none is left out by omission (chat and messages
+	// used to be). Set by FullSetup before ExtraGatewayRoutes runs; the
+	// overlay's own endpoints install their hook on their own handlers.
+	SetGuardExceed func(fn service.GuardExceedHook)
+}
+
+// guardExceedTarget is a handler or service whose dispatch caps report
+// their exceedances through service.GuardExceedHook.
+type guardExceedTarget interface {
+	SetGuardExceed(fn service.GuardExceedHook)
+}
+
+// guardExceedInstaller returns the AppDeps.SetGuardExceed for these targets:
+// one call hands the hook to all of them.
+func guardExceedInstaller(targets ...guardExceedTarget) func(fn service.GuardExceedHook) {
+	return func(fn service.GuardExceedHook) {
+		for _, t := range targets {
+			t.SetGuardExceed(fn)
+		}
+	}
 }
 
 // Extensions holds Commercial-only plugins injected at startup.

@@ -462,6 +462,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	anthropicHandler.SetBudgetSvc(svcs.BudgetSvc)
 	videoHandler.SetClassifier(infra.Classifier)
 	videoHandler.SetGuardRDB(rdb)
+	// One hook, every endpoint that keeps the caps: the overlay hands it over
+	// once (AppDeps.SetGuardExceed) instead of reaching into each handler.
+	ext.Deps.SetGuardExceed = guardExceedInstaller(infra.GatewaySvc, openaiHandler, videoHandler, responsesHandler)
 
 	// Census of unmodeled request fields and beta tokens (gateway adaptation
 	// plan §8): fed by the UnknownParams gateway middleware, read by the
