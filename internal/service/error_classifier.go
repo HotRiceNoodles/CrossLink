@@ -188,7 +188,9 @@ func (c *ErrorClassifier) Classify(adapterType string, err error) ClassifiedErro
 		}
 		return ClassifiedError{ErrorType: pe.ErrorType, RequestRejection: true}
 	}
-	if provider.ProxyPage(pe) {
+	// A missing model spelled in plain text is still a missing model: the page
+	// reading must not come first for it.
+	if provider.ProxyPage(pe) && !provider.ModelMissing(pe) {
 		return ClassifiedError{ErrorType: pe.ErrorType, ProxyPage: true}
 	}
 	switch pe.ErrorType {

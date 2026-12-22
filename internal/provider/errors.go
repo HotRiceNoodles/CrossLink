@@ -415,24 +415,28 @@ func RequestRejection(err error) bool {
 	return false
 }
 
-// ProxyPage reports whether an upstream's 400 or 403 is a page from something
-// in front of its API — a proxy's or a WAF's block notice — rather than the
-// API's own JSON. Such an answer is no verdict at all: not on the request,
-// which the API never saw, and not on the credential, which the page says
-// nothing about. What tripped it may well be one client's payload, which is
-// why it must not be held against the route the way a dead key is. A 401 is
-// not a page whatever words it comes in: a refused credential is a fact about
-// the route. An empty body is not one either (see verdictBody). err may wrap
-// the *ProviderError.
+// ProxyPage reports whether an upstream's 400, 403, 413, 415 or 422 is a page
+// from something in front of its API — a proxy's or a WAF's block notice,
+// nginx's "413 Request Entity Too Large" — rather than the API's own JSON.
+// Such an answer is no verdict at all: not on the request, which the API never
+// saw, and not on the credential, which the page says nothing about. What
+// tripped it may well be one client's payload, which is why it must not be
+// held against the route the way a dead key is; and the node behind that proxy
+// is not the only one that could serve the request, which is why the chain
+// moves on. A 401 is not a page whatever words it comes in: a refused
+// credential is a fact about the route. An empty body is not one either (see
+// verdictBody). err may wrap the *ProviderError.
 func ProxyPage(err error) bool {
 	var pe *ProviderError
 	if !errors.As(err, &pe) {
 		return false
 	}
-	if pe.StatusCode != http.StatusBadRequest && pe.StatusCode != http.StatusForbidden {
-		return false
+	switch pe.StatusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusRequestEntityTooLarge,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return !verdictBody(pe.RawBody)
 	}
-	return !verdictBody(pe.RawBody)
+	return false
 }
 
 // verdictBody reports whether an upstream's answer is the JSON object an API
@@ -462,7 +466,31 @@ func ContextLengthRejected(err error) bool {
 			return true
 		}
 	}
+	// The weak wordings answer a request at fault as readily as an over-long
+	// prompt — a max_tokens over the model's cap, an image over a size limit —
+	// and the verdict now moves the whole prompt on to every node of the chain.
+	// They count only when the upstream names no other parameter as the one
+	// at fault.
+	if namesOtherParameter(pe) {
+		return false
+	}
+	for _, m := range contextLengthWeakMarkers {
+		if strings.Contains(msg, m) {
+			return true
+		}
+	}
 	return false
+}
+
+// namesOtherParameter reports whether the upstream's verdict names, in param,
+// a field of the request other than the prompt itself.
+func namesOtherParameter(pe *ProviderError) bool {
+	switch p := strings.ToLower(strings.TrimSpace(pe.Param)); p {
+	case "", "messages", "input", "prompt", "tools", "system":
+		return false
+	default:
+		return true
+	}
 }
 
 // contextLengthMarkers are the wordings openai-protocol and third-party
@@ -478,14 +506,19 @@ var contextLengthMarkers = []string{
 	"prompt is too long",
 	"input is too long",
 	"too long for requested model",
-	"exceeds the maximum",
 	"exceeds the context",
-	"token limit",
 	"max context",
 	"上下文长度",
 	"上下文上限",
 	"输入过长",
 	"超出上下文",
+}
+
+// contextLengthWeakMarkers are wordings an over-long prompt and a request at
+// fault share; see ContextLengthRejected.
+var contextLengthWeakMarkers = []string{
+	"exceeds the maximum",
+	"token limit",
 }
 
 // ModelMissing reports whether an upstream's 4xx blames the model. OpenAI
@@ -528,5 +561,5 @@ var (
 	modelMissingMessage = regexp.MustCompile(`(?i)(?:unknown|invalid|no such|non-?existent)\s+model` +
 		`|\bmodel\b[^.\n]{0,100}?(?:not exist|does not exist|doesn't exist|not found|not available|deprecated|decommissioned|discontinued)` +
 		`|not found the model` +
-		`|模型(?:不存在|未找到|已下线|已停用|已废弃)`)
+		`|模型[^。\n]{0,60}?(?:不存在|未找到|已下线|已停用|已废弃)`)
 )

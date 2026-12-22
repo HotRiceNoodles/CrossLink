@@ -305,7 +305,14 @@ func (e *FallbackEngine) ExecuteNonStream(
 				Success:       false,
 				Skipped:       true,
 			})
-			lastErr = skipErr
+			// A route skipped for its circuit says nothing the client can act
+			// on. Once a route has really answered, its answer is the one to
+			// give: a prompt an earlier node found too long used to turn into
+			// "circuit breaker open" — a 502 — when the node behind it was
+			// skipped.
+			if lastErr == nil {
+				lastErr = skipErr
+			}
 			slog.Warn("skipping provider due to circuit breaker", "provider", name,
 				"reason", skipErr.Error())
 			continue
@@ -475,7 +482,14 @@ func (e *FallbackEngine) ExecuteStream(
 				Success:       false,
 				Skipped:       true,
 			})
-			lastErr = skipErr
+			// A route skipped for its circuit says nothing the client can act
+			// on. Once a route has really answered, its answer is the one to
+			// give: a prompt an earlier node found too long used to turn into
+			// "circuit breaker open" — a 502 — when the node behind it was
+			// skipped.
+			if lastErr == nil {
+				lastErr = skipErr
+			}
 			slog.Warn("skipping provider due to circuit breaker", "provider", name,
 				"reason", skipErr.Error())
 			continue

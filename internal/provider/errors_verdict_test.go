@@ -38,6 +38,16 @@ func TestVerdicts(t *testing.T) {
 		{"a proxy's HTML page on a 400", upstreamAnswer(400, "<html><body>400 Bad Request</body></html>"), false, false, true, false},
 		{"a WAF's HTML page on a 403", upstreamAnswer(403, "<html><body><h1>403 Forbidden</h1></body></html>"), false, false, true, false},
 		{"a 403 in plain text", upstreamAnswer(403, "Forbidden"), false, false, true, false},
+		{"a 413 page", upstreamAnswer(413, "<html><body><h1>413 Request Entity Too Large</h1><body></html>"), false, false, true, false},
+		{"a 415 page", upstreamAnswer(415, "<html><body><h1>415 Unsupported Media Type</h1></body></html>"), false, false, true, false},
+		{"a 422 page", upstreamAnswer(422, "Unprocessable Entity"), false, false, true, false},
+		{"a 404 page is not one: it reads as the model's", upstreamAnswer(404, "<html><body><h1>Not Found</h1></body></html>"), false, false, false, false},
+		// The weak wordings count as an over-long prompt only when the upstream
+		// names no other parameter as the one at fault.
+		{"max_tokens over the model's cap", upstreamAnswer(400, `{"error":{"message":"max_tokens exceeds the maximum allowed value of 8192 for this model","type":"invalid_request_error","param":"max_tokens"}}`), true, false, false, false},
+		{"an image over a size limit", upstreamAnswer(400, `{"error":{"message":"The image exceeds the maximum allowed size of 20 MB","type":"invalid_request_error","param":"image"}}`), true, false, false, false},
+		{"a token limit on the prompt", upstreamAnswer(400, `{"error":{"message":"Input exceeds the token limit of 4096","type":"invalid_request_error","param":"input"}}`), true, true, false, false},
+		{"the maximum, with no parameter named", upstreamAnswer(400, `{"error":{"message":"request exceeds the maximum supported length"}}`), true, true, false, false},
 		{"403 in JSON: the API's own refusal", upstreamAnswer(403, `{"error":{"message":"Country not supported","type":"invalid_request_error"}}`), false, false, false, false},
 		{"401 as an HTML page is still a refused credential", upstreamAnswer(401, "<html><body>401</body></html>"), false, false, false, false},
 		{"an empty body", upstreamAnswer(403, ""), false, false, false, false},

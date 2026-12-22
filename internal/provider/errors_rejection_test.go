@@ -60,6 +60,8 @@ func TestModelMissing(t *testing.T) {
 		{"Zhipu 1211", "1211", "", "", "", true},
 		{"Zhipu 2013 with the model in the wording", "2013", "", "", "invalid params, unknown model 'x' (2013)", true},
 		{"Zhipu 2013 with any other parameter message", "2013", "", "", "invalid params, temperature must be between 0 and 1", false},
+		{"Zhipu 2013 naming the model before saying it is gone", "2013", "", "", "模型 glm-x 不存在", true},
+		{"Zhipu 2013 with a comma between", "2013", "", "", "模型 glm-4.7，不存在或您无权访问", true},
 		{"DeepSeek's wording, no code to match", "invalid_request_error", "invalid_request_error", "", "Model Not Exist", true},
 		{"OpenAI's wording", "", "", "", "The model 'gpt-x' does not exist or you do not have access to it.", true},
 		{"Moonshot's wording", "", "resource_not_found_error", "", "Not found the model moonshot-v1-x", true},

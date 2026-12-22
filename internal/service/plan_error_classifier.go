@@ -88,6 +88,14 @@ func planFailureOf(route *router.RouteResult, err error, base ClassifiedError) p
 		class := refineWindow(provider.QuotaClass5h, pe, msg, route.AccountUsage, route.AccountQuota)
 		return planFailure{Class: class, Cooldown: planCooldown(class, pe, route.AccountQuota)}
 	}
+	// A page from a proxy or a WAF (provider.ProxyPage) says nothing about the
+	// account — not which window ran out, not that the credential was refused.
+	// Read as one, it opened every sibling's model circuit in turn (a 403
+	// page is "model scoped", one that happens to say "unauthorized" parks the
+	// account), from a single client's request. It is counted against no plan.
+	if base.ProxyPage {
+		return planFailure{}
+	}
 
 	// 2. The provider's custom patterns, then 3. its preset's built-in rules.
 	if route.PlanConfig != nil {
