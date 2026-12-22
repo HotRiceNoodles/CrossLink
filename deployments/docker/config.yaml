@@ -21,8 +21,15 @@ gateway:
   auth_key: "lgw-change-me"
 
 rate_limit:
-  rpm: 60
-  tpm: 100000
+  # Global defaults, applied when the API Key / Team / Org has no explicit
+  # RPM/TPM of its own. 0 = unlimited — the same as the code default and as
+  # configs/config.example.yaml, which recommends managing limits per
+  # API Key / Team / Org instead. This file used to ship 60 / 100000, which
+  # made a fresh Docker install answer 429 after 60 requests in a minute
+  # (about 1 req/s) with nothing in the dashboard saying so. Editable at
+  # runtime via Settings; env: CL_RATE_LIMIT_RPM / CL_RATE_LIMIT_TPM.
+  rpm: 0
+  tpm: 0
 
 logging:
   level: info
