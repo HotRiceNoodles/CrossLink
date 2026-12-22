@@ -120,6 +120,7 @@ JSON
 - **401 或 403**：确认当前终端已设置网关密钥，且密钥允许所选模型和协议。
 - **找不到模型或上游报错**：检查 `CROSSLINK_MODEL` 是否与后台的模型名称一致，再核对供应商模型 ID、密钥和余额。
 - **登录失败**：`ADMIN_PASSWORD` 仅用于初始化。改密后以数据库为准，修改 `.env` 不会重置密码。
+- **大请求返回 413**：模型 API（`/v1/`）单个请求上限为 10 MB，其他端点为 50 MB。如果 413 在后台完全查不到记录，说明请求在到达网关之前就被前置的反向代理拒绝了：把它的 `client_max_body_size` 调到不低于网关的上限（nginx 默认只有 1 MB）。
 
 ```bash
 docker compose --env-file .env -f deployments/docker-compose.prod.yaml ps

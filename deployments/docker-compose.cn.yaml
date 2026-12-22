@@ -16,6 +16,10 @@ services:
       - CL_ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - CL_ADMIN_JWT_SECRET=${JWT_SECRET:-}
       - CL_GATEWAY_AUTH_KEY=${GATEWAY_AUTH_KEY:-}
+      # See the prod compose file: without a trusted proxy every client has
+      # the frontend nginx container's address, so the per-IP login and
+      # auth-failure limiters count all users in one bucket.
+      - CL_SERVER_TRUSTED_PROXIES=${TRUSTED_PROXIES:-172.16.0.0/12}
       - CL_DEMO_ENABLED=${DEMO_ENABLED:-}
       - CL_DEMO_API_KEY=${DEMO_API_KEY:-}
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}

@@ -37,6 +37,15 @@ services:
       - CL_REDIS_HOST=redis
       - CL_REDIS_PORT=6379
       - CL_REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      # The gateway is only reachable from inside this Compose network (it
+      # publishes no port); the frontend's nginx is the sole proxy in front.
+      # Without this the gateway trusts no proxy, so EVERY client has the
+      # nginx container's address: the login and auth-failure limiters then
+      # count all users in one bucket and ten failed logins by anyone lock
+      # everybody out. Default = Docker's built-in address pools; set
+      # TRUSTED_PROXIES if the daemon uses another range, and add the address
+      # of any proxy you put in front of nginx (a TLS terminator).
+      - CL_SERVER_TRUSTED_PROXIES=${TRUSTED_PROXIES:-172.16.0.0/12}
       - CL_GATEWAY_AUTH_KEY=${GATEWAY_AUTH_KEY:?Set GATEWAY_AUTH_KEY}
       - CL_ADMIN_JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET}
       - CL_ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}

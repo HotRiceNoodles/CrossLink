@@ -2,6 +2,13 @@
 # (--platform=$BUILDPLATFORM): dist/ is architecture-neutral, so arm64 images
 # reuse it instead of launching a browser under QEMU emulation.
 FROM --platform=$BUILDPLATFORM node:24-slim AS build
+# The type check (vue-tsc) needs more heap than Node's default on a small
+# host. Node sizes its default heap from the machine's memory, so on a
+# 1.6 GB box the cap is ~830 MB and `pnpm build` died with "JavaScript heap
+# out of memory" — the image could no longer be built there. This is a
+# ceiling, not an allocation: the build only uses what it needs, and with
+# swap available it completes.
+ENV NODE_OPTIONS=--max-old-space-size=2560
 # chromium: headless browser for prerendering the public pages at build time.
 # Installed from the Debian archive on purpose — no download from Google's
 # storage, which is unreachable on restricted networks.

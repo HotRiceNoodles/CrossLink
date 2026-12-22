@@ -120,6 +120,7 @@ Look for a reply in `choices[0].message.content`. The default demo returns this 
 - **401 or 403** — check the gateway key in this terminal and its model and protocol permissions.
 - **Model unavailable or upstream error** — match `CROSSLINK_MODEL` to the public model name, then check the upstream ID, credentials and quota.
 - **Login failed** — `ADMIN_PASSWORD` seeds the first login only. After a password change the database is authoritative. Editing `.env` will not reset it.
+- **413 on a large request** — the model API accepts up to 10 MB per request (`/v1/`), other endpoints 50 MB. A 413 that never shows up in the dashboard was rejected before the gateway, by a reverse proxy in front of it: its `client_max_body_size` must be at least the gateway's limit (nginx defaults to 1 MB).
 
 ```bash
 docker compose --env-file .env -f deployments/docker-compose.prod.yaml ps

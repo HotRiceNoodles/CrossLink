@@ -310,6 +310,19 @@ deployments/nginx/frontend-proxy.conf  # frontend only
 
 The SSE config is important: Nginx must disable response buffering (`proxy_buffering off;`) and set a long read timeout, or streaming responses will stall.
 
+**Request size.** The gateway has two limits, and `frontend-proxy.conf` (used by the Compose deployment) enforces the same two so that a request it lets through is one the gateway accepts:
+
+| Paths | Limit | Set by |
+|---|---|---|
+| `/v1/` (model API) | 10 MB per request | `ReadBodyWithBudget(10<<20)` in `internal/app/app.go` |
+| everything else (`/admin/api/`, `/mcp/`) | 50 MB | `http.MaxBytesReader` in the same file |
+
+Nginx's own default is 1 MB. With it left unset, any request between 1 MB and the gateway's limit was rejected by nginx with an HTML `413` and never reached the gateway — so it left no trace in the dashboard. Above the limit nginx now answers with a JSON error in the shape of the API called (OpenAI-style, Anthropic-style for `/v1/messages`, admin-style for `/admin/api/`). If you run your own nginx in front instead, set `client_max_body_size` to match.
+
+**Client address.** The gateway sits behind the frontend's nginx and reads the client address from `X-Forwarded-For` — but only from proxies it trusts. The Compose files set `CL_SERVER_TRUSTED_PROXIES` to Docker's address pool (`172.16.0.0/12`), which is safe because the gateway publishes no port and is reachable only from inside the Compose network. Without it every client has the nginx container's address: the per-address login and auth-failure limiters then count all users together, and ten failed logins by anyone lock everybody out. Override with `TRUSTED_PROXIES` (comma-separated) if your Docker daemon uses another range, and add the address of any proxy you put in front of nginx — a TLS terminator, for example — or all clients will share that proxy's address.
+
+**Timeouts.** `proxy_read_timeout` is 900s. The gateway bounds one upstream attempt at 180s and tries the next provider after a failure, so a slow model behind a fallback chain can legitimately be silent for several times that; nginx's default of 60s cut such requests off, including the admin playground's non-streaming calls. DNS resolution of the gateway fails in 3s when its container is gone, instead of the 30s nginx waits by default.
+
 ### Caddy
 
 A minimal `Caddyfile` (`deployments/Caddyfile`) for automatic HTTPS via Let's Encrypt.
