@@ -22,7 +22,8 @@ type GatewayService struct {
 	activeTracker ProviderLoadTracker
 	budget        *provider.RetryBudget
 	classifier    *ErrorClassifier
-	guardRDB      *redis.Client // P3a per-(provider,model) guardrails; nil = disabled
+	guardRDB      *redis.Client   // P3a per-(provider,model) guardrails; nil = disabled
+	guardExceed   GuardExceedHook // told when a dispatch pushes a cap over; nil = count-only
 }
 
 func NewGatewayService(resolver *router.Resolver, _ *provider.Registry, latencySvc *LatencyService, activeTracker ProviderLoadTracker, budget *provider.RetryBudget) *GatewayService {
@@ -45,6 +46,10 @@ func (s *GatewayService) SetClassifier(c *ErrorClassifier) { s.classifier = c }
 // SetGuardRDB injects the Redis client used for P3a per-(provider,model)
 // guardrail counters (covers the Anthropic dispatch path). nil disables.
 func (s *GatewayService) SetGuardRDB(rdb *redis.Client) { s.guardRDB = rdb }
+
+// SetGuardExceed injects the hook told when a dispatch pushes a
+// per-(provider, model) cap over. nil leaves the counters count-only.
+func (s *GatewayService) SetGuardExceed(fn GuardExceedHook) { s.guardExceed = fn }
 
 type ChatResult struct {
 	Response     *domain.AnthropicResponse
@@ -145,7 +150,9 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		if s.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := AcquireDispatchGuard(ctx, s.guardRDB, pn, route.ProviderModel, GuardrailConfig{Concurrency: conc, RPM: rpm})
+				release := AcquireDispatchGuard(ctx, s.guardRDB, pn, route.ProviderModel, GuardrailConfig{
+					Concurrency: conc, RPM: rpm, OnExceed: BindGuardExceed(s.guardExceed, orgID, pn, route.ProviderModel),
+				})
 				defer release()
 			}
 		}
@@ -322,7 +329,9 @@ func (s *GatewayService) StreamChatWithConnect(ctx context.Context, req *domain.
 		if s.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := AcquireDispatchGuard(ctx, s.guardRDB, pn, route.ProviderModel, GuardrailConfig{Concurrency: conc, RPM: rpm})
+				release := AcquireDispatchGuard(ctx, s.guardRDB, pn, route.ProviderModel, GuardrailConfig{
+					Concurrency: conc, RPM: rpm, OnExceed: BindGuardExceed(s.guardExceed, orgID, pn, route.ProviderModel),
+				})
 				defer release()
 			}
 		}

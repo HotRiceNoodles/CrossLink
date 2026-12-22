@@ -239,7 +239,7 @@ func TestResponses3A_ClientRejectionIsRelayedAndNeverCached(t *testing.T) {
 	rows := f.row(t, 2)
 	for _, row := range rows {
 		assert.Equal(t, 400, row.StatusCode, "the real status, not 200")
-		assert.Equal(t, "provider_error", row.ErrorType)
+		assert.Equal(t, "invalid_request_error", row.ErrorType, "the client's doing, not a provider failure")
 		require.NotNil(t, row.UpstreamStatus)
 		assert.Equal(t, 400, *row.UpstreamStatus)
 		require.NotNil(t, row.UpstreamErrorCode)

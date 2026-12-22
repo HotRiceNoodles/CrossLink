@@ -51,8 +51,8 @@ type ResponsesHandler struct {
 	activeTracker service.ProviderLoadTracker
 	idemCache     *service.IdempotencyCache
 	budget        *provider.RetryBudget
-	guardRDB      *redis.Client // P3a per-(provider,model) guardrails; nil = disabled
-	guardExceed   func(orgID int64, providerName, model, dim string)
+	guardRDB      *redis.Client               // P3a per-(provider,model) guardrails; nil = disabled
+	guardExceed   service.GuardExceedHook     // told when a dispatch pushes a cap over; nil = count-only
 	guardrailSvc  *guardrail.GuardrailService // Agent Shield content guardrail; nil = disabled
 	toolObs       domain.ToolObserver         // agent toolset profiling seam (Pro overlay); nil = disabled
 	budgetSvc     *service.BudgetService      // G-R3: M5 ceiling reservation; nil = disabled
@@ -95,17 +95,8 @@ func (h *ResponsesHandler) SetToolObserver(o domain.ToolObserver) { h.toolObs = 
 // per-(provider, model) concurrency or RPM cap over its limit (dim is "conc"
 // or "rpm"). The handler only knows the hook: the edition that alerts on
 // exceedances installs one, nil (Community) leaves the counters count-only.
-func (h *ResponsesHandler) SetGuardExceed(fn func(orgID int64, providerName, model, dim string)) {
+func (h *ResponsesHandler) SetGuardExceed(fn service.GuardExceedHook) {
 	h.guardExceed = fn
-}
-
-// responsesGuardExceed binds the installed hook to one dispatch. nil when no
-// hook is installed, so AcquireDispatchGuard runs without a callback.
-func responsesGuardExceed(fn func(orgID int64, providerName, model, dim string), orgID int64, providerName, model string) func(string) {
-	if fn == nil {
-		return nil
-	}
-	return func(dim string) { fn(orgID, providerName, model, dim) }
 }
 
 func NewResponsesHandler(resolver *router.Resolver, usageSvc *service.UsageService, latencySvc *service.LatencyService, session *router.SessionAffinity, activeTracker service.ProviderLoadTracker, idemCache *service.IdempotencyCache, budget *provider.RetryBudget) *ResponsesHandler {
@@ -197,7 +188,7 @@ func (h *ResponsesHandler) HandleResponses(c *gin.Context) {
 	c.Set(responsesInputEstimateKey, inputEstimate)
 	c.Set(responsesOutputTallyKey, &token.Tally{})
 	if responsesWantsBackground(rawBody) {
-		responsesError(c, http.StatusBadRequest, "invalid_request_error", responsesBackgroundUnsupported, "background")
+		h.refuseRequest(c, req.Model, http.StatusBadRequest, "request", responsesBackgroundUnsupported, "background")
 		return
 	}
 
@@ -312,7 +303,7 @@ func (h *ResponsesHandler) HandleResponses(c *gin.Context) {
 			}
 		}
 		if len(onlyA) == 0 {
-			responsesError(c, http.StatusPreconditionFailed, "invalid_request_error",
+			h.refuseRequest(c, req.Model, http.StatusPreconditionFailed, "request",
 				"this model does not support session continuation (previous_response_id); use a model with native responses support", "previous_response_id")
 			return
 		}
@@ -336,7 +327,7 @@ func (h *ResponsesHandler) HandleResponses(c *gin.Context) {
 			if issue.misspelled {
 				why = "is not spelled as the API spells it (field names are not case-sensitive)"
 			}
-			responsesError(c, http.StatusBadRequest, "invalid_request_error",
+			h.refuseRequest(c, req.Model, http.StatusBadRequest, "request",
 				fmt.Sprintf("field %q %s", issue.field, why), issue.field)
 			return
 		}
@@ -349,7 +340,7 @@ func (h *ResponsesHandler) HandleResponses(c *gin.Context) {
 	// carry it as written; when none can, the client is told why.
 	kept, refusal := h.responsesAdmit(c, &req, rawBody, routes)
 	if refusal != nil {
-		responsesError(c, http.StatusBadRequest, "invalid_request_error", refusal.message, refusal.param)
+		h.refuseRequest(c, req.Model, http.StatusBadRequest, "admission", refusal.message, refusal.param)
 		return
 	}
 	routes = kept
@@ -393,7 +384,7 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 		if h.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm, OnExceed: responsesGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel)})
+				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm, OnExceed: service.BindGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel)})
 				defer release()
 			}
 		}
@@ -495,7 +486,7 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 			return
 		}
 		noteResponsesRejection(c, result.FinalError)
-		slog.Error("responses: all providers failed", "model", req.Model, "error", result.FinalError)
+		logChainFailure("responses: all providers failed", result.FinalError, "model", req.Model)
 		h.fail(c, req.Model, start, routes, result, totalRetries)
 		return
 	}
@@ -547,12 +538,12 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 			responsesError(c, http.StatusInternalServerError, "server_error", "failed to marshal response", "")
 			return
 		}
-		// Bind a first-turn response id to the route that served it, so a
-		// follow-up carrying it as previous_response_id returns to the same
-		// upstream (the stream path binds in noteResponsesDataEvent).
-		if id := r.ID; id != "" && h.session != nil && req.PreviousResponseID == "" {
-			h.session.BindResponse(context.Background(), id, route.Provider.Name(), apiKeyIDOf(c))
-		}
+		// Deliberately NOT bound to session affinity, unlike the 3A
+		// passthrough (noteIssuedResponse) and the 3B stream path
+		// (noteResponsesDataEvent): r is translator.OpenAIToResponses output —
+		// the upstream spoke chat/completions and returned no response id, so
+		// r.ID is synthesized here. Binding it would send a follow-up's
+		// previous_response_id to an upstream that never issued it.
 		if h.applyResponsesOutputGuardrail(c, req, &body) {
 			return // blocked
 		}
@@ -712,7 +703,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		if h.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				guardRelease = service.AcquireDispatchGuard(c.Request.Context(), h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm, OnExceed: responsesGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel)})
+				guardRelease = service.AcquireDispatchGuard(c.Request.Context(), h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm, OnExceed: service.BindGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel)})
 			}
 		}
 		// The whole stream — the request and every byte after it — runs under
@@ -743,29 +734,31 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 			if guardRelease != nil {
 				guardRelease()
 			}
-			if h.guardRDB != nil {
-				service.RecordDispatchOutcome(context.Background(), h.guardRDB, pn, route.ProviderModel, fmt.Errorf("upstream status %d", status))
-			}
-			if responsesRelaysRefusal(status, refused) {
-				// The upstream rejected the request itself: its answer is the
-				// client's to see, once — here, before any byte went out, as on
-				// the non-stream path. It is not passed on to another route (the
-				// next node would judge the same request the same way, and a
-				// translation would only drop what the upstream objected to),
-				// and nothing is recorded against the route.
-				refusal := provider.ErrorFromResponse(status, refused, header)
+			refusal := provider.ErrorFromResponse(status, refused, header)
+			// The upstream rejected the request itself: its answer is the
+			// client's to see, once — here, before any byte went out, as on
+			// the non-stream path. It is not passed on to another route (the
+			// next node would judge the same request the same way, and a
+			// translation would only drop what the upstream objected to),
+			// and nothing is recorded against the route. A prompt over this
+			// node's context window is not such a verdict: the next node may
+			// well carry it, and the engine moves it on — so does the stream.
+			if responsesRelaysRefusal(status, refused) && !provider.ContextLengthRejected(refusal) {
+				fallbacks := len(streamAttempts) // the passthrough nodes that failed before this one
 				noteResponsesStreamFailure(route, status, refusal)
 				c.Set("responses_attempts", attemptsJSON(streamAttempts))
-				h.relayResponsesRefusal(c, route, req, &responsesRawResult{raw: refused, status: status}, start, 0, 0)
+				h.relayResponsesRefusal(c, route, req, &responsesRawResult{raw: refused, status: status}, start, fallbacks, 0)
 				return
+			}
+			if h.guardRDB != nil {
+				service.RecordDispatchOutcome(context.Background(), h.guardRDB, pn, route.ProviderModel, refusal)
 			}
 			// The same verdict the engine gives a refused connect: the route's
 			// circuit, rate limit and plan-pool state see it.
-			refusal := provider.ErrorFromResponse(status, refused, header)
 			passthroughEngine.RecordRefusal(streamCtx, route, refusal)
 			routeFailure = refusal
 			noteResponsesStreamFailure(route, status, refusal)
-			slog.Warn("responses 3A stream upstream error", "provider", pn, "status", status)
+			logChainFailure("responses 3A stream upstream error", refusal, "provider", pn, "status", status)
 			continue
 		}
 		passthroughEngine.RecordAccepted(c.Request.Context(), route)
@@ -863,7 +856,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		if h.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm, OnExceed: responsesGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel)})
+				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm, OnExceed: service.BindGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel)})
 				defer release()
 			}
 		}
@@ -898,7 +891,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 	c.Set("responses_attempts", attemptsJSON(res.Attempts))
 	if res.FinalError != nil {
 		noteResponsesRejection(c, res.FinalError)
-		slog.Error("responses: stream: all providers failed", "model", req.Model, "error", res.FinalError)
+		logChainFailure("responses: stream: all providers failed", res.FinalError, "model", req.Model)
 		h.fail(c, req.Model, start, routes, res, 0)
 		return
 	}
@@ -967,13 +960,16 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		if gate.strict {
 			ok := true
 			for _, ev := range evs {
-				if !gate.Add(ev.typ, ev.payload) {
+				// Add first (so leaf fragments reference a valid event index),
+				// then record at once: an event's leaves attach to the last
+				// event added. Recording only after the whole chunk was added
+				// attached every leaf to the chunk's last event — a chunk that
+				// carries text and a tool call got its text mask written into
+				// the tool call, and its text went out as it was.
+				if !gate.Add(ev.typ, ev.payload) || !gate.RecordLeaves(extractGateLeaves(ev.typ, ev.payload)) {
 					ok = false
 					break
 				}
-			}
-			if ok {
-				ok = gateRecordEvents(gate, evs)
 			}
 			if !ok {
 				break // cap overflow — Finish fails closed
@@ -1046,6 +1042,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 
 // --- helpers ---
 
+// responsesError is the Responses-API error envelope.
 func responsesError(c *gin.Context, status int, code, message, param string) {
 	c.JSON(status, gin.H{
 		"type":    "error",
@@ -1053,6 +1050,18 @@ func responsesError(c *gin.Context, status int, code, message, param string) {
 		"message": message,
 		"param":   param,
 	})
+}
+
+// refuseRequest answers a request the gateway will not dispatch because of
+// what it asks for — a field the upstream would read otherwise, a reference
+// to the operator's account, a feature the model cannot serve — and files it
+// under the model, with the rule that refused it. Left to the usage
+// middleware, the row would name no model and say only "bad_request": after
+// an upgrade that adds a rule, a wave of these would show per endpoint and
+// nowhere per model.
+func (h *ResponsesHandler) refuseRequest(c *gin.Context, model string, status int, stage, message, param string) {
+	logRequestStageError(h.usageSvc, c, "responses", model, status, "invalid_request_error", stage, message)
+	responsesError(c, status, "invalid_request_error", message, param)
 }
 
 func writeStreamHeader(c *gin.Context) {
@@ -1109,14 +1118,17 @@ func streamRawWithPeek(c *gin.Context, rc io.Reader, session *router.SessionAffi
 				writeResponsesStreamInterrupted(c, "upstream stream line exceeds the size limit")
 				return &responsesRelayError{cause: err, told: true}
 			}
-			if len(line) > 0 {
-				// the trailing partial line, then stop
+			if len(line) > 0 && err == io.EOF {
+				// the last line, which the upstream ended without a newline
 				_ = relayResponsesLine(c, line)
 				return nil
 			}
 			if err == io.EOF {
 				return nil
 			}
+			// A line cut by the failure is not a line the upstream wrote: sent
+			// on as it was, half a JSON event reached the client as a whole
+			// one, and the stream was closed out as if it had ended cleanly.
 			return responsesRelayStopped(err)
 		}
 		if payload, ok := responsesSSEPayloadBytes(line); ok {

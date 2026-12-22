@@ -46,7 +46,8 @@ type VideoHandler struct {
 	idemCache     *service.IdempotencyCache
 	budget        *provider.RetryBudget
 	classifier    *service.ErrorClassifier
-	guardRDB      *redis.Client // P3a per-(provider,model) guardrails; nil = disabled
+	guardRDB      *redis.Client           // P3a per-(provider,model) guardrails; nil = disabled
+	guardExceed   service.GuardExceedHook // told when a dispatch pushes a cap over; nil = count-only
 }
 
 func NewVideoHandler(
@@ -75,6 +76,10 @@ func (h *VideoHandler) SetClassifier(c *service.ErrorClassifier) { h.classifier 
 
 // SetGuardRDB injects the Redis client for P3a per-(provider,model) guardrails.
 func (h *VideoHandler) SetGuardRDB(rdb *redis.Client) { h.guardRDB = rdb }
+
+// SetGuardExceed injects the hook told when a dispatch pushes a
+// per-(provider, model) cap over. nil leaves the counters count-only.
+func (h *VideoHandler) SetGuardExceed(fn service.GuardExceedHook) { h.guardExceed = fn }
 
 // CreateVideo handles POST /v1/videos — submits a video generation task.
 func (h *VideoHandler) CreateVideo(c *gin.Context) {
@@ -223,7 +228,9 @@ func (h *VideoHandler) CreateVideo(c *gin.Context) {
 		if h.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm})
+				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{
+					Concurrency: conc, RPM: rpm, OnExceed: service.BindGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel),
+				})
 				defer release()
 			}
 		}

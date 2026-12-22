@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"time"
@@ -147,12 +148,31 @@ func openAIErrorBody(err error) gin.H {
 }
 
 // failureErrorType is the usage row's error_type for a failed upstream chain.
+// The upstream's verdict on the request itself is the client's doing, not a
+// failure of the provider: typed in the upstream's own vocabulary, as the
+// admission middleware types the rejections it writes, so the two can be told
+// apart where they are counted. Every verdict row used to say provider_error.
 func failureErrorType(err error) string {
 	var ob *service.OverflowBlockedError
 	if errors.As(err, &ob) {
 		return ob.Type()
 	}
+	if provider.RequestRejection(err) {
+		return "invalid_request_error"
+	}
 	return "provider_error"
+}
+
+// logChainFailure reports a dispatch no route served, at the level its cause
+// deserves. The upstream's verdict on the request itself is the client's to
+// act on — no fault of the gateway's or the provider's, and nothing for an
+// operator to be paged for — so it is a warning; everything else is an error.
+func logChainFailure(what string, err error, attrs ...any) {
+	if provider.RequestRejection(err) {
+		slog.Warn(what+": the upstream rejected the request", attrs...)
+		return
+	}
+	slog.Error(what, attrs...)
 }
 
 // errorDetail is everything the usage log needs to diagnose one failure

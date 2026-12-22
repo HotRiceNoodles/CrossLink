@@ -543,6 +543,11 @@ func responsesItemLeaves(item json.RawMessage) []responsesItemLeaf {
 		if action := v["action"]; len(action) > 0 && action[0] == '{' {
 			leaves = append(leaves, responsesItemLeaf{field: "action", text: canonicalRespArgsJSON(string(action)), isJSON: true, object: true})
 		}
+		if queries := v["queries"]; len(queries) > 0 && queries[0] == '[' {
+			// What a file search was told to look for is the model's writing
+			// too, as a web search's query is.
+			leaves = append(leaves, responsesItemLeaf{field: "queries", text: canonicalRespArgsJSON(string(queries)), isJSON: true, object: true})
+		}
 	}
 	return leaves
 }
@@ -803,9 +808,21 @@ func streamRawGuarded(c *gin.Context, rc io.Reader, session *router.SessionAffin
 			}
 			continue
 		}
+		if rerr != nil && rerr != io.EOF {
+			// A line cut by the failure is not a line the upstream wrote: it
+			// is dropped, and the relay ends as one the upstream cut short.
+			return responsesRelayStopped(rerr)
+		}
 		// The gate keeps payloads across reads; the reader's slice is only
 		// good until the next one.
 		text := string(line)
+		if strings.TrimRight(text, "\r\n") == "" {
+			// A blank line dispatches the event (SSE): what follows is unnamed
+			// until an event: line names it again. The last name kept, every
+			// bare data: line after a named event was checked as that event and
+			// sent under its name.
+			curEvent = ""
+		}
 		// SSE makes the space after the field colon optional; demanding it let
 		// "data:{…}" lines slip past the guardrail un-inspected (or vanish
 		// in strict mode).

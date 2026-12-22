@@ -95,15 +95,18 @@ func TestResponsesFailure_IsAnsweredAndFiledLikeChat(t *testing.T) {
 		redacted    bool
 		atMost      int
 		wantRetry   string // Retry-After header
+		// wantErrorType is the usage row's error_type; "" = provider_error.
+		// A verdict on the request is typed as the client's doing instead.
+		wantErrorType string
 	}{
 		{
 			name: "the upstream's 400 is the client's 400, in the upstream's words", wantStatus: 400, wantCode: "invalid_request_error",
-			wantMsg: "Unsupported parameter: foo.",
+			wantMsg: "Unsupported parameter: foo.", wantErrorType: "invalid_request_error",
 			err: &provider.ProviderError{StatusCode: 400, ErrorType: provider.ErrorBadRequest, Message: "provider bad request: Unsupported parameter: foo.",
 				UpstreamMessage: "Unsupported parameter: foo.", Code: "unsupported_parameter", Type: "invalid_request_error", Param: "foo"},
 		},
 		{
-			name: "422 likewise", wantStatus: 422, wantCode: "invalid_request_error", wantMsg: "invalid value",
+			name: "422 likewise", wantStatus: 422, wantCode: "invalid_request_error", wantMsg: "invalid value", wantErrorType: "invalid_request_error",
 			err: &provider.ProviderError{StatusCode: 422, Message: "provider error (422): invalid value", UpstreamMessage: "invalid value"},
 		},
 		{
@@ -167,7 +170,11 @@ func TestResponsesFailure_IsAnsweredAndFiledLikeChat(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, row.StatusCode, "the row carries the status the client got")
 			assert.Equal(t, "responses", row.RouteType)
 			assert.Equal(t, "test-model", row.ModelRequested)
-			assert.Equal(t, "provider_error", row.ErrorType)
+			wantType := tt.wantErrorType
+			if wantType == "" {
+				wantType = "provider_error"
+			}
+			assert.Equal(t, wantType, row.ErrorType)
 			assert.Empty(t, row.ModelUsed, "nothing served the request")
 			assert.Empty(t, row.SessionID)
 			pe := &provider.ProviderError{}

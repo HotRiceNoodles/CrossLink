@@ -39,6 +39,7 @@ type OpenAIHandler struct {
 	guardrailSvc  *guardrail.GuardrailService
 	classifier    *service.ErrorClassifier
 	guardRDB      *redis.Client               // P3a: per-(provider,model) guardrail counters; nil = disabled
+	guardExceed   service.GuardExceedHook     // told when a dispatch pushes a cap over; nil = count-only
 	budgetSvc     *service.BudgetService      // pre-request budget reservation (C5); nil = disabled
 	calibration   *service.CalibrationService // context analysis calibration; nil = disabled (Task 9 wires it)
 	toolObs       domain.ToolObserver         // agent toolset profiling seam (Pro overlay); nil = disabled
@@ -67,6 +68,10 @@ func (h *OpenAIHandler) SetClassifier(c *service.ErrorClassifier) { h.classifier
 // SetGuardRDB injects the Redis client used for P3a per-(provider,model)
 // guardrail counters. nil disables the guardrails (no-op on dispatch).
 func (h *OpenAIHandler) SetGuardRDB(rdb *redis.Client) { h.guardRDB = rdb }
+
+// SetGuardExceed injects the hook told when a dispatch pushes a
+// per-(provider, model) cap over. nil leaves the counters count-only.
+func (h *OpenAIHandler) SetGuardExceed(fn service.GuardExceedHook) { h.guardExceed = fn }
 
 // SetBudgetSvc injects the budget service used for pre-request budget
 // reservation (concurrency-safe enforcement, C5). Optional; nil disables it.
@@ -442,7 +447,9 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		if h.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm})
+				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{
+					Concurrency: conc, RPM: rpm, OnExceed: service.BindGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel),
+				})
 				defer release()
 			}
 		}
@@ -480,7 +487,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 	service.AttachStripsToAttempts(result.Attempts, stripBatches)
 
 	if result.FinalError != nil {
-		slog.Error("all openai providers failed", "model", req.Model, "attempts", len(result.Attempts))
+		logChainFailure("all openai providers failed", result.FinalError, "model", req.Model, "attempts", len(result.Attempts))
 		statusCode := mapProviderErrorStatus(result.FinalError)
 		h.logFailure(c, req.Model, statusCode, start, routes, result, totalRetries, sessionID)
 		providerRetryAfterHeader(c, result.FinalError)
@@ -836,7 +843,9 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		if h.guardRDB != nil {
 			conc, rpm := router.ParseGuardrailConfig(route.ExtraConfig)
 			if conc > 0 || rpm > 0 {
-				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{Concurrency: conc, RPM: rpm})
+				release := service.AcquireDispatchGuard(ctx, h.guardRDB, pn, route.ProviderModel, service.GuardrailConfig{
+					Concurrency: conc, RPM: rpm, OnExceed: service.BindGuardExceed(h.guardExceed, c.GetInt64("org_id"), pn, route.ProviderModel),
+				})
 				defer release()
 			}
 		}
@@ -874,7 +883,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	service.AttachStripsToAttempts(result.Attempts, stripBatches)
 
 	if result.FinalError != nil {
-		slog.Error("all stream providers failed", "model", req.Model, "attempts", len(result.Attempts))
+		logChainFailure("all stream providers failed", result.FinalError, "model", req.Model, "attempts", len(result.Attempts))
 		statusCode := mapProviderErrorStatus(result.FinalError)
 		h.logFailure(c, req.Model, statusCode, start, routes, result, totalRetries, sessionID)
 		providerRetryAfterHeader(c, result.FinalError)

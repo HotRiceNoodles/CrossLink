@@ -1044,7 +1044,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 			h.writeError(c, err, req.Model)
 			return
 		}
-		slog.Error("stream error", "error", err, "model", req.Model)
+		logChainFailure("stream error", err, "model", req.Model)
 		h.logFailure(c, req.Model, gatewayErrorStatus(err), start, err, sessionID)
 		// The SSE error event carries the error object under "error" (the
 		// shape every other site and the Anthropic SDKs read); a flat
@@ -1271,7 +1271,7 @@ func requestEnvelope(c *gin.Context) *domain.ProtocolExtensions {
 }
 
 func (h *AnthropicHandler) writeError(c *gin.Context, err error, model string) {
-	slog.Error("gateway error", "error", err, "model", model)
+	logChainFailure("gateway error", err, "model", model)
 	// Upstream 429 must surface as rate_limit_error + Retry-After so clients
 	// can back off with correct semantics instead of treating it as a generic
 	// API failure.

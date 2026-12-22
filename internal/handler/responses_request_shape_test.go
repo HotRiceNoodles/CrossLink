@@ -99,6 +99,7 @@ func TestResponses_BackgroundIsRefused(t *testing.T) {
 				assert.Contains(t, err["message"], "not supported through the gateway")
 				assert.Equal(t, int64(0), up.calls.Load(), "the upstream is not asked to run it")
 				assert.Nil(t, translated.got, "on either route")
+				assertRefusedRow(t, waitForUsageRows(t, f.db, 1)[0], "request")
 			}
 		})
 	}

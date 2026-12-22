@@ -83,6 +83,13 @@ func RecordDispatchOutcome(ctx context.Context, rdb *redis.Client, providerName,
 	if rdb == nil {
 		return
 	}
+	// The upstream's verdict on the request itself is the client's doing, not
+	// a dispatch that went wrong: the upstream answered, and the same client
+	// asking again would be answered the same way. Counted, a handful of such
+	// requests was enough to de-weight the route for everybody.
+	if provider.RequestRejection(err) {
+		return
+	}
 	minute := currentMinuteKeySuffix()
 	totalKey := fmt.Sprintf("guard:total:%s:%s:%s", providerName, model, minute)
 	if e := rdb.Incr(ctx, totalKey).Err(); e != nil {
