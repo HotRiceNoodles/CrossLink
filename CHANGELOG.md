@@ -5,6 +5,272 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-22
+### Added
+- **guardrail:** Span masking in incremental streams with cross-rule composing
+- **guardrail:** Stream hold diagnostics and per-rule capability reporting
+- **captcha:** Photo backgrounds and procedural scenes for the slider
+- **admin:** Carry display_name in the JWT
+- **license:** Gate guardrail CRUD and error rules behind Pro (2026-11-09)
+- **provider:** Implement ModelsLister for the Anthropic adapter
+- **admin:** One-click model sync for saved providers
+- **admin:** Onboarding commit as one all-or-nothing transaction
+- **admin:** Runtime circuit view with force-recover
+- **admin:** Per-key usage summary across day/week/month windows
+- **playground:** Failover-chain visibility and shared classifier wiring
+- **auth:** Enforce tenant disablement on the gateway key path
+- **audit:** Failure-path coverage and audit-center query filters
+- **admin:** Self-service profile (GET/PUT /user/profile)
+- **license:** Move audit center down to Pro (2026-11-12)
+- **debug:** Config quartet, chain diagnostics, and view auditing
+- **guardrail:** Zone-aware foundation for detection evidence (M0 freeze v1.3)
+- **guardrail:** Kb substrate round 2 — items, zones plumbing, enforce fail-closed, sanitize
+- **behavior:** Entity baseline aggregation and anomaly ledger (M1/M2, frozen v4.0)
+- **guardrail:** Stable event identity and the tuning config seam (M1, v1.7)
+- **guardrail:** Rule key-scoping, security profiles, and review services (96-98)
+- **guardrail:** Model review merges into composite prompt-injection rules
+- **guard:** Bind ingest tokens to gateway keys
+- **admission:** Pre-cache admission gate (M3.4)
+- **router:** Epoch invalidation and model-level extension overrides (M1/M3.2)
+- **dialect:** Foreign-version migration guard and slot reconciliation
+- **admin:** Onboarding authorization, org-scope guard, and wizard hardening
+- **translator:** Image blocks in tool results, both directions
+- **app:** DataLens manual aggregate refresh seam
+- **translator:** Thinking fidelity, cache_control carry, and cache_creation accounting
+- **admin:** Model surface gaps — max_context, routing bounds, generation params
+- **auth:** API key time-window control seam (000112, unified numbering)
+- **admin:** Single-tenant semantics for prompt-security key scoping
+- **gateway:** Effort admission, idempotency body binding, error capture (Phase-1)
+- **admin:** Protocol capabilities view and Phase-2 translator fidelity
+- **gateway:** Async polling bridge and reverse-mapping effort gates
+- **usage:** Responses observability — service_tier and tools_used (000113)
+- **install:** Preflight checklist and the interactive installer
+- **billing:** Single-currency platform with a write-once currency row
+- **router:** Modality gating as a post-resolve filter (P3, 000114)
+- **admin:** Onboarding currency selection and install summary
+- **datalens:** Billing observability columns (000115)
+- **handler:** Stream-path cache accounting and effort gate hardening
+- **secret:** Master-key rotation command
+- **billing:** Prompt-cache pricing and responses usage (000118)
+- **billing:** Cache-hit multiplier pricing on served rows
+- **usage:** Cache 1h tier, prompt-cache input, and billable backfills (000119-000122)
+- **auth:** Constant-time key admission and estimator consistency
+- **translator:** Thinking-block consistency and responses shape fidelity
+- **billing:** Usage consistency across surfaces and playground video
+- **provider:** Plan-pool accounts behind one provider row (000123)
+- **router:** Per-account route expansion with affinity and cooldowns
+- **service:** Plan-pool execution, error classes, and settlement
+- **handler:** Plan-aware handlers and error surfaces
+- **middleware:** Protocol-aware error envelopes
+- **admin:** Key ownership transfer and usage display-name resolution
+- **admin:** Audit coverage wave-0 and misc
+- **admission:** Reasoning.effort ≡ reasoning_effort on chat completions
+- **gateway:** Output_config forwards by default (2026-12-06)
+- **demo:** Auto-generate the demo API key when demo mode is on
+- **install:** One-script bootstrap + publishable prebuilt images
+- **install:** Reuse-first reinstall flow with upfront credential verification
+- **billing:** Plan overflow origin attribution (000125)
+- **admin:** Cost-perspective usage view and self password change
+- **install:** -version/-healthcheck modes, apidocs switch, blank-env guards
+- **dialect:** PostgreSQL-only convergence (ADR 005) (**BREAKING**)
+- **gateway:** Unknown-parameter census and carry (Claude Code adaptation §8)
+- **router:** Tiered capability member routing (000127)
+- **handler:** Capability-alias modality guard
+- **governance:** Projects, cost centers, and key filing (000128-000129)
+- **datalens:** Attribution levels and on-the-fly aggregation (000130-000131)
+- **deploy:** Single-node hardening — baked nginx tuning, mem caps, safer Redis eviction, backup docs
+- **usage:** Engine-cache token accounting (000132)
+- **thinking:** Unified reasoning wire names and the thinking dialect
+- **admin:** Session-device binding visibility and auth hardening round
+- **datalens:** Schedule delivery history (000133)
+- **admin:** Key request workflow for non-key-admin members (000134)
+- **pricing:** Time-window, tiered, and volume pricing rules (000135-000136)
+- **billing:** Finance foundations — upstream request ids and monthly statements (000137, 000139)
+- **alerts:** Budget alert channels, loop detection, and usage signals (000138)
+- **creds:** Upstream credential lifecycle and account allocation (000140)
+- **router:** Rule-based routing with compute zones and shadow classifiers (000141, 000144)
+- **admin:** Summary-viewer role and usage:detail split (000142)
+- **provider:** Compute-source discovery (000143)
+- **health:** Per-model probe loop and guarded drain
+- **admin:** Status=error usage filter (4xx+5xx in one value)
+- **admin:** Playground chat/stream responses carry the settled cost
+- **governance:** Project owner (000145)
+- **admin:** Aggregate-only read actions for summary viewers
+- **datalens:** Tool-metric catalog, today-bucket and zone fixes
+- **scripts:** Upgrade.sh — scoped upgrades with rollback, fast update checks and a protected .env
+- **handler:** /v1/responses first-party handler
+- **session:** Response-id affinity and idempotent replay hardening
+- **scripts:** Upgrade.sh fast-forwards the checkout itself
+### Documentation
+- **readme:** Refresh the three-language READMEs
+- Sync README/deployment init invocation with the fixed interactive form
+- **readme:** Measured concurrency across all three READMEs + full benchmark report
+- **readme:** Restructure for onboarding, add migration highlights and Korean edition
+- Refresh multilingual READMEs and quick starts with the new CrossLink logo
+- Feature GEEKHONER as a sponsor in all four READMEs
+### Fixed
+- **tests:** Journal/budget suites hardcoded the 2026-10 period key
+- **datalens:** Hour-aligned window replacement, ported to mysql/sqlite
+- **admin:** Guardrail rule action validation and an inverted sanitize check
+- **ci:** Track the guard console placeholder
+- **ci:** Close the migration sequence gaps
+- **lint:** Errcheck and staticcheck findings from the last rounds
+- **guardapp:** Bootstrap permission test asserts a superset
+- **migrations:** Insights org-identity unique key with a replay pair
+- **fallback:** Built-in 4xx are persistent, fail over instead of dying
+- **license:** Compile verify_mode=off out of production builds
+- **ci:** Reserved-gap allowlist and numeric gap check in the migration checker
+- **provider:** Version registry, sampling rules, and sync latency bounds
+- **provider:** Sampling_policy decouples official semantics from the wire version
+- **tests:** Last hardcoded 2026-10 period keys in the settle-audit family
+- **tests:** Restore reverted date/period and probe-action fixes
+- **security:** Server-side session revocation (audit #15, 000116)
+- **security:** MCP method policy, user stream limits, tenant concurrency
+- **dialect:** Organizations sequence sync after seeded rows (000117)
+- **admin:** Audit-round hardening — scoping, ownership, redaction
+- **repo:** CreateKeepingFalse and misc round-out
+- **billing:** Journal close-rename and migration-guard integration
+- **secret:** Rotation hardening and boot-key convergence
+- **deploy:** Make first-install path actually bootable end to end
+- **install:** Interactive init prompts were swallowed into .env
+- **deploy:** Make the stale-pgdata password trap self-explanatory (P11)
+- **guardapp:** Frozen sqlite-shape baseline for unit tests (ADR 005)
+- **budget:** Calibration detects externally-raised counters (2026-12-17 live)
+- **datalens:** GetTimeRange answers zero times, not 500, on an empty org
+- **dialect:** Quiet routine not-found and unique-violation DB log lines
+- **governance:** Member joined_at backfill and default-org member prune (000146-000147)
+- **fallback:** Upstream request-rejections are the client's verdict, not the route's failure
+- **datalens:** Schedules claim their run before delivering
+- **timezone:** PostgreSQL session zone resolution when the process zone has no IANA name
+- **fallback:** A proxy's block page is no verdict — move the chain on
+- **handler:** Request-verdict rows are typed as the client's, not provider_error
+- **guardrail:** One cap-exceedance hook for every gateway endpoint
+- **idempotency:** A leaked claim stops renewing and lets the key expire
+- **deploy:** Make the frontend nginx pass what the gateway accepts, and forward every gateway endpoint
+- **deploy:** The image's default rate limit is unlimited, like everywhere else
+- **ci:** Publish versioned frontend image and v-prefixed tags on release
+### Miscellaneous
+- Usage fallback composite index (pg/sqlite) and repo funding
+- DTO/format alignment across debug, usage, and services
+- Captcha wiring alignment, config example, lint-fix round
+- **frontend:** Prerender public pages in the image build
+- **frontend:** Fail the image build when the prerender is skipped
+### Performance
+- **dialect:** SkipDefaultTransaction and PrepareStmt on every GORM handle
+- **behavior:** Streaming aggregation, unchanged-hour skip, and status endpoint
+### Tests
+- Align suites with the 2026-11-09 Pro gating of guardrail CRUD
+- **dialect:** Behavior tables migration regression (community chain)
+- Tiered test targets and package-wide parallelization (2026-11-20 speedup)
+- **provider:** De-flake the cross-instance invalidation latency test
+- **guardapp:** Real PostgreSQL for the guard unit suite (ADR 005)
+- Governance and datalens suites — attribution, quotas, on-the-fly
+- **ci:** De-flake convergence windows, retry once, align make test with CI
+- **handler:** Responses acceptance suites and wiring seams
+- **dialect:** In-place reset tests must name the database they migrate
+- **provider:** De-flake poll-backoff and sync-latency timing
+- **handler:** Shared test helpers, responses passthrough coverage
+
+## [0.2.1] - 2026-10-29
+### Added
+- **admin:** Add usage detail endpoint and slim list responses
+- **migrations:** Add error observability columns to usage_logs
+- **usage:** Persist error detail and attempts in usage logs
+- **fallback:** Record provider model and upstream status per attempt
+- **handler:** Log sanitized error detail and attempt timeline on failure
+- **provider:** Parse upstream error.param into ProviderError
+- **usage:** Persist upstream error type/param and failure stage
+- **handler:** Classify failure stage and log pre-routing rejections
+- **worker:** Bounded overflow allowance and drop metrics for the pool
+- **keys:** Register existing vendor keys as gateway keys (equal-value import)
+- **admin:** POST /keys/import batch endpoint with key:import permission
+- **dialect:** Full migration chains for MySQL/SQLite and M3 schema
+- **guardrail:** Span masking, truncation observability, and live metrics
+- **admin:** Guardrail rule versioning with history and rollback
+- **gateway:** Field-level guardrail masking on the request path
+- **mcp:** Content guardrail gate for tool calls
+- **admin:** Guardrail the playground responses path
+- **migrations:** Ssrf_allowlist_configs singleton table (B5)
+- **guardrail:** Revocable SSRF allowlist on the egress path
+- **service:** Hot-reloadable SSRF allowlist with versioned CAS writes
+- **admin:** SSRF allowlist page APIs with sensitive-op re-auth
+- **usage:** WAL-backed billing durability with idempotent replay (F34)
+- **stream:** Idle watchdog and per-write deadlines keep streams bounded
+- **ops:** Body budget, calibration lock, and operational controls
+- **usage:** Billing-integrity gate blocks new billable traffic on double failure (loss_policy=block)
+- **license:** Ed25519 signature verification for license tokens (U-37)
+- **usage:** Emergency overflow WAL and capacity-model block engage (r53/r58)
+- **billing:** Durable settle journal, shadow quarantine, fail-closed reserve (D-R1/r78q/r78u/r78v)
+- **license:** Persistent node identity and fail-closed verify_mode=auto
+- **compliance:** Incident store and manual-review action (content_compliance)
+- **guardrail:** Context-aware response checks via CheckContext.Prompt
+- **guardrail:** Per-request PII vault with reversible masking
+- **guardrail:** Incremental streaming checks via a shared SSE writer
+- **guard:** Standalone crosslink-guard bypass detection service (DD-5/6/7)
+- **toolset:** Per-key agent toolset profiling with an observer seam
+- **datalens:** Tool-daily pre-aggregation
+- **toolset:** Wire the MCP tool observer and regenerate the API doc
+- **toolset:** Disappeared-tool detection from complete MCP inventories (M2)
+### Changed
+- Gofmt the tree
+- **guardrail:** Extract protocol-aware body extraction into the guardrail package
+### Documentation
+- **changelog:** Fold v0.2.0 release notes
+- **readme:** Add contributor ahfkfdkhdkfka-afk
+- **readme:** Add contributor OldHunter0
+### Fixed
+- **configio:** Count new providers' models in dry-run imports
+- **stream:** Propagate client disconnects and cap whole-stream duration
+- **idempotency:** Reject concurrent duplicates of an in-flight key
+- **budget:** Atomically reserve calls and settle budgets in the reserved period
+- **translator:** Stream parallel tool calls in valid Anthropic order
+- **translator:** Handle developer and function roles in reverse requests
+- **auth:** Stop serving disabled keys from the auth cache
+- **middleware:** Login limiter returns an above-limit sentinel on rejection
+- **video:** Duplicate guard, unknown-length download cap, rune-safe truncation
+- **keys:** Harden import duplicates, protocol scoping, and rotation
+- **provider:** Synthesize SSE terminal when upstream omits [DONE]
+- **admin:** Reauth token consume via GETDEL-equivalent Lua for Redis < 6.2
+- **admin:** Parse reauth consume script result correctly
+- **router:** Serve circuit-open rejections from cache, 503 on degraded resolve
+- **usage:** Spool group-commit fsync and batched replay
+- **middleware:** Slot gate for unknown-length body reads
+- **config:** Register DB pool defaults so env overrides resolve
+- **provider:** One bounded-JSON contract for every non-stream body (U-35)
+- **router:** Single-flight resolve probes with a bounded negative cache
+- **license:** Refuse commercial tiers on dialects without their schema (U-01)
+- Review sweep — partition renewal, abuse surfaces, period bounds
+- **auth:** Backend failures are 503s, not credential verdicts
+- **provider:** Make the upstream idle pool configurable (r12c/r13)
+- **service:** Bound circuit-prober concurrency and cover the whole probe chain
+- **budget:** Request-idempotent reservations and settle-once (F1')
+- **app:** Disable go-redis command retries; CL_LOG_LEVEL=debug switch
+- **license:** Mirror the issuance trust chain in token verification
+- **budget:** Close the r33c never-settled cohort and re-reserve window
+- **usage:** Integrity-block recovery with active probes and restart persistence (r34)
+- **budget:** Close the r35/r44 drift shapes (repros T1-T4)
+- **budget:** Server-minted request ids, reap loop, fail-safe metadata (2026-10-21)
+- **cache:** Bill semantic-cache HITs through the full ledger chain (r63)
+- **availability:** Bound metadata/resolve DB lookups under outage (r61/r78)
+- **availability:** Bound the remaining request-path DB lookups (r78e)
+- **billing:** Close journal file handles for Windows segment removal
+- **migrations:** Sqlite api_keys parity for key_source and price_multiplier
+- **app:** Wire the response-direction guardrail service into handlers
+- **security:** Disable UI encryption-key generation by default
+- **migrations:** Drop the stale adapter_type whitelist constraint
+- **guardrail:** Detect OpenAI project and service-account key formats
+- **dialect:** Schema-parity and timestamp-declaration migrations for mysql/sqlite
+- **security:** Replace the loopback-heuristic replay bypass with single-use tokens (reported 2026-10-28)
+### Miscellaneous
+- **make:** Add fmt and fmt-check targets
+- Add .editorconfig enforcing LF
+### Performance
+- **usage:** Composite indexes and the stats chain they enable (U-08/U-12)
+### Tests
+- **worker:** Close the queue-full race in the overflow test
+- **handler:** Codex acceptance suite for the gateway guard path
+- **dialect:** Verify the mock-adapter migration against real PostgreSQL
+
 ## [0.2.0] - 2026-10-06
 ### Documentation
 - **changelog:** Regenerate for v0.2.0 release cycle
