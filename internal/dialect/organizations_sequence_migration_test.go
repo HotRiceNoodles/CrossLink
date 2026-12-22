@@ -11,17 +11,15 @@ import (
 )
 
 // 在全新 PostgreSQL 上验证迁移 000117：000047 用显式 id 种下 default 组织，序列却停在 1，
-// 修复前应用新建的第一个组织必然撞主键。需要显式提供 PG_TEST_DSN，并且会清空该库的 public。
+// 修复前应用新建的第一个组织必然撞主键。需要显式提供 PG_TEST_DSN，并且会清空 PG_TEST_DBNAME
+// 所指库的 public。
 func TestPostgresOrganizationSequenceCoversSeededRow(t *testing.T) {
-	dsn := os.Getenv("PG_TEST_DSN")
-	if dsn == "" {
-		t.Skip("需要显式提供 PG_TEST_DSN")
-	}
+	requirePGTestDSN(t)
 	root := migrationDirFor(t)
 	// The dialect resolves its migration directory relative to the working directory.
 	t.Chdir(filepath.Dir(root))
 
-	admin, err := sql.Open("postgres", dsn)
+	admin, err := sql.Open("postgres", pgTestDSN())
 	require.NoError(t, err)
 	t.Cleanup(func() { admin.Close() })
 	_, err = admin.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public")

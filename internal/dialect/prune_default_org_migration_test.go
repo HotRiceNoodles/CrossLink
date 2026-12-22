@@ -17,14 +17,11 @@ import (
 // whose only other org is deleted or who only belong to default, and keeping
 // earlier deleted_at timestamps intact on re-run.
 func TestPostgresPruneDefaultOrgMembersMigration(t *testing.T) {
-	dsn := os.Getenv("PG_TEST_DSN")
-	if dsn == "" {
-		t.Skip("需要显式提供 PG_TEST_DSN")
-	}
+	requirePGTestDSN(t)
 	root := migrationDirFor(t)
 	t.Chdir(filepath.Dir(root))
 
-	admin, err := sql.Open("postgres", dsn)
+	admin, err := sql.Open("postgres", pgTestDSN())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = admin.Close() })
 	_, err = admin.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public")

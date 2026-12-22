@@ -2,11 +2,16 @@ package dialect
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/crosslink/internal/dialect/pgscratch"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -28,12 +33,102 @@ func envIntOr(key string, fallback int) int {
 	return fallback
 }
 
-// pgTestDSN returns the PostgreSQL connection URL from the environment.
+// pgTestDSN is the connection URL of the database the integration tests reset
+// in place — the one PG_TEST_DBNAME names — built from the fields the dialect
+// itself connects with. A test that resets through this DSN therefore resets
+// the database it migrates next; reading PG_TEST_DSN here let the two drift
+// apart whenever the variables named different databases.
 func pgTestDSN() string {
-	if dsn := os.Getenv("PG_TEST_DSN"); dsn != "" {
-		return dsn
+	cfg := pgTestDBConfig()
+	u := &url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(cfg.User, cfg.Password),
+		Host:   net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
+		Path:   "/" + cfg.DBName,
 	}
-	return "postgres://crosslink:crosslink_test@localhost:5433/crosslink_test_pg?sslmode=disable&timezone=UTC"
+	q := url.Values{}
+	if cfg.SSLMode != "" {
+		q.Set("sslmode", cfg.SSLMode)
+	}
+	if cfg.Timezone != "" {
+		q.Set("timezone", cfg.Timezone)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// requirePGTestDSN gates the tests that reset the integration database in
+// place: PG_TEST_DSN is their explicit opt-in. It has to name the same
+// database as PG_TEST_DBNAME, the one they reset and migrate — a DSN pointing
+// elsewhere is refused, where it used to leave the real target as the previous
+// run had it.
+func requirePGTestDSN(t *testing.T) {
+	t.Helper()
+	dsn := os.Getenv("PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("需要显式提供 PG_TEST_DSN")
+	}
+	if named, ok := dsnDatabase(dsn); ok && named != pgTestDBConfig().DBName {
+		t.Fatalf("PG_TEST_DSN names database %q but PG_TEST_DBNAME names %q: these tests reset and migrate the latter", named, pgTestDBConfig().DBName)
+	}
+}
+
+// dsnDatabase is the database a postgres:// URL names. ok is false for the
+// keyword=value form, which is not checked.
+func dsnDatabase(dsn string) (named string, ok bool) {
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		return "", false
+	}
+	return strings.TrimPrefix(u.Path, "/"), true
+}
+
+// The reset DSN follows PG_TEST_DBNAME, never PG_TEST_DSN: on 2026-12-21 the
+// two named different databases and the wipe missed the one being migrated.
+func TestPgTestDSN_NamesTheDatabaseTheDialectMigrates(t *testing.T) {
+	t.Setenv("PG_TEST_DSN", "postgres://ignored:ignored@localhost:5433/somewhere_else")
+	t.Setenv("PG_TEST_HOST", "db.internal")
+	t.Setenv("PG_TEST_PORT", "6543")
+	t.Setenv("PG_TEST_USER", "someone")
+	t.Setenv("PG_TEST_PASSWORD", "a secret")
+	t.Setenv("PG_TEST_DBNAME", "the_integration_one")
+	t.Setenv("PG_TEST_SSLMODE", "require")
+	t.Setenv("PG_TEST_TIMEZONE", "Asia/Shanghai")
+
+	u, err := url.Parse(pgTestDSN())
+	require.NoError(t, err)
+	assert.Equal(t, "the_integration_one", strings.TrimPrefix(u.Path, "/"))
+	assert.Equal(t, "db.internal:6543", u.Host)
+	assert.Equal(t, "someone", u.User.Username())
+	password, set := u.User.Password()
+	assert.True(t, set)
+	assert.Equal(t, "a secret", password)
+	assert.Equal(t, "require", u.Query().Get("sslmode"))
+	assert.Equal(t, "Asia/Shanghai", u.Query().Get("timezone"))
+}
+
+func TestPgTestDSN_DefaultsAreUnchanged(t *testing.T) {
+	for _, key := range []string{"PG_TEST_DSN", "PG_TEST_HOST", "PG_TEST_PORT", "PG_TEST_USER", "PG_TEST_PASSWORD", "PG_TEST_DBNAME", "PG_TEST_SSLMODE", "PG_TEST_TIMEZONE"} {
+		t.Setenv(key, "")
+	}
+	assert.Equal(t, "postgres://crosslink:crosslink_test@localhost:5433/crosslink_test_pg?sslmode=disable&timezone=UTC", pgTestDSN())
+}
+
+func TestDSNDatabase(t *testing.T) {
+	cases := map[string]struct {
+		named string
+		ok    bool
+	}{
+		"postgres://u:p@h:5432/crosslink_test_pg?sslmode=disable":  {"crosslink_test_pg", true},
+		"postgresql:///crosslink_test_pg?host=/var/run/postgresql": {"crosslink_test_pg", true},
+		"postgres://u:p@h:5432":                                    {"", true},
+		"host=localhost dbname=crosslink_test_pg":                  {"", false},
+	}
+	for dsn, want := range cases {
+		named, ok := dsnDatabase(dsn)
+		assert.Equal(t, want.ok, ok, dsn)
+		assert.Equal(t, want.named, named, dsn)
+	}
 }
 
 // pgTestDBConfig builds a DBConfig for the database PG_TEST_DBNAME names on

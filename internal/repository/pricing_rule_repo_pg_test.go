@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -115,8 +116,11 @@ func TestModelCatalogRepo_Postgres(t *testing.T) {
 
 	p := &model.Provider{Name: "catalog-pg", DisplayName: "catalog", AdapterType: "openai_compatible", BaseURL: "https://api.openai.com/v1", APIKey: "k", Status: 1}
 	require.NoError(t, db.Create(p).Error)
-	for _, name := range []string{"m-b", "m-a", "m-a"} {
-		require.NoError(t, db.Create(&model.ProviderModel{ProviderID: p.ID, ModelName: name, ProviderModel: "up-" + name + time.Now().Format("150405.000000000"), Weight: 1, Priority: 1, Status: 1, RoutingStrategy: "weighted_random"}).Error)
+	// Two mappings of one model: (provider, model, upstream name) is the unique
+	// key, so the two upstream names differ by index — not by a clock reading,
+	// which is the same on Windows for two inserts inside one 0.5ms tick.
+	for i, name := range []string{"m-b", "m-a", "m-a"} {
+		require.NoError(t, db.Create(&model.ProviderModel{ProviderID: p.ID, ModelName: name, ProviderModel: fmt.Sprintf("up-%s-%d", name, i), Weight: 1, Priority: 1, Status: 1, RoutingStrategy: "weighted_random"}).Error)
 	}
 	live, err := repo.ListLiveModels(ctx, 0)
 	require.NoError(t, err)
