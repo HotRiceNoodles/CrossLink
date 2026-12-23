@@ -2,7 +2,9 @@ package middleware
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -224,6 +226,17 @@ func budgetExhausted(c *gin.Context) {
 	c.Abort()
 }
 
+// rejectTooLarge answers a body over its per-request limit. Typed and logged:
+// the bare status this used to answer left the client with the status text
+// alone and the operator with nothing to find afterwards.
+func rejectTooLarge(c *gin.Context, limit, requestBytes int64) {
+	slog.Info("request body exceeds the per-request limit",
+		"method", c.Request.Method, "path", c.Request.URL.Path,
+		"limit_bytes", limit, "request_bytes", requestBytes)
+	writeGatewayError(c, http.StatusRequestEntityTooLarge, "request_too_large",
+		fmt.Sprintf("request body of %d bytes exceeds the limit of %d bytes", requestBytes, limit))
+}
+
 // ReadBodyWithBudget is ReadBody plus an in-flight body-bytes budget with
 // admission BEFORE the expensive buffering:
 //
@@ -298,7 +311,7 @@ func ReadBodyWithBudget(maxSize int64, budget *InflightBodyBudget, multipartRese
 		// Oversized known-length bodies are rejected BEFORE any reservation:
 		// a 40MB Content-Length must neither consume budget nor be read.
 		if cl := c.Request.ContentLength; cl > maxSize {
-			c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+			rejectTooLarge(c, maxSize, cl)
 			return
 		}
 
@@ -333,7 +346,7 @@ func ReadBodyWithBudget(maxSize int64, budget *InflightBodyBudget, multipartRese
 				return
 			}
 			if int64(len(b)) > maxSize {
-				c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+				rejectTooLarge(c, maxSize, int64(len(b)))
 				return
 			}
 			bodyBytes = b
@@ -396,7 +409,7 @@ func ReadBodyWithBudget(maxSize int64, budget *InflightBodyBudget, multipartRese
 					if n > 0 {
 						if total+int64(n) > ceil {
 							c.Request.Body.Close()
-							c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+							rejectTooLarge(c, ceil, total+int64(n))
 							return nil, false
 						}
 						// Reserve BEFORE any allocation, covering the chain
@@ -564,6 +577,9 @@ func SetBodyBytes(c *gin.Context, body []byte) bool {
 		}
 	}
 	c.Set(BodyKey, body)
+	// The body changed: whatever middlewares learned by parsing the old one
+	// (RequestProbeFor) no longer describes it.
+	c.Set(requestProbeKey, (*RequestProbe)(nil))
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	return true
 }

@@ -188,7 +188,7 @@ func AuthenticateAPIKey(c *gin.Context, cfg KeyAuthConfig) KeyAuthOutcome {
 			if denial := CheckKeyAdmission(c, key, cfg.Policies); denial != nil {
 				return KeyAuthOutcome{Status: KeyAuthDenied, Key: key, Denial: denial}
 			}
-			ClearAuthFailures(cfg.RDB, c.ClientIP(), "")
+			clearAuthFailuresAfterSuccess(c, cfg.RDB)
 			return KeyAuthOutcome{Status: KeyAuthOKDatabase, Key: key}
 		}
 		if errors.Is(err, service.ErrAuthUnavailable) {
@@ -208,10 +208,28 @@ func AuthenticateAPIKey(c *gin.Context, cfg KeyAuthConfig) KeyAuthOutcome {
 			args = append([]any{"surface", cfg.Policies.Surface}, args...)
 		}
 		slog.Warn("gateway request authenticated via config auth key (not a database key); consider migrating to database-managed API keys", args...)
-		ClearAuthFailures(cfg.RDB, c.ClientIP(), "")
+		clearAuthFailuresAfterSuccess(c, cfg.RDB)
 		return KeyAuthOutcome{Status: KeyAuthOKConfig}
 	}
 
 	RecordAuthFailure(cfg.RDB, c.ClientIP(), 15*time.Minute, "")
 	return KeyAuthOutcome{Status: KeyAuthInvalid}
+}
+
+// clearAuthFailuresAfterSuccess resets the address's auth-failure counter
+// once a request authenticated. The Redis DEL goes out only when there is a
+// counter to delete: the limiter reads it on the way in, and for an address
+// without failures — nearly every request — that read already said there is
+// none. When it could not read (no Redis, a Redis error) the DEL is sent as
+// it always was.
+func clearAuthFailuresAfterSuccess(c *gin.Context, rdb *redis.Client) {
+	ip := c.ClientIP()
+	authFailFallback.clear(ip)
+	if rdb == nil {
+		return
+	}
+	if seen, known := c.Get(ctxAuthFailCounter); known && !seen.(bool) {
+		return
+	}
+	rdb.Del(context.Background(), authFailKey("", ip))
 }

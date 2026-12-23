@@ -48,6 +48,21 @@ func ContextAssembler(reg *service.TemplateRegistry, hook AssemblerHook) gin.Han
 			c.Next()
 			return
 		}
+		// Escapes elsewhere in the body (\n in any multi-line message) put
+		// almost every real request on the slow path above. Before paying
+		// for a generic decode, ask the top level only: same parser, same
+		// verdict on escaped keys, a third of the allocations.
+		if !bytes.Contains(body, []byte(`"x_context"`)) {
+			var top map[string]json.RawMessage
+			if json.Unmarshal(body, &top) != nil {
+				c.Next() // not valid JSON — let downstream handle/report
+				return
+			}
+			if _, has := top["x_context"]; !has {
+				c.Next() // no template — passthrough
+				return
+			}
+		}
 		var raw map[string]any
 		if json.Unmarshal(body, &raw) != nil {
 			c.Next() // not valid JSON — let downstream handle/report

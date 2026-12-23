@@ -117,11 +117,8 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 			c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
 
-		var probe struct {
-			Stream bool   `json:"stream"`
-			Model  string `json:"model"`
-		}
-		if json.Unmarshal(bodyBytes, &probe) != nil {
+		probe := RequestProbeFor(c, bodyBytes)
+		if !probe.Valid {
 			c.Next()
 			return
 		}

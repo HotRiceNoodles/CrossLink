@@ -205,10 +205,8 @@ func RequireModel() gin.HandlerFunc {
 			c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
 
-		var body struct {
-			Model string `json:"model"`
-		}
-		if json.Unmarshal(bodyBytes, &body) != nil || body.Model == "" {
+		probe := RequestProbeFor(c, bodyBytes)
+		if !probe.Valid || probe.Model == "" {
 			c.Next()
 			return
 		}
@@ -216,7 +214,7 @@ func RequireModel() gin.HandlerFunc {
 		// Entries may be patterns ("glm-*", "*") as well as exact names.
 		allowed := false
 		for _, m := range models {
-			if router.MatchModelPattern(m, body.Model) {
+			if router.MatchModelPattern(m, probe.Model) {
 				allowed = true
 				break
 			}

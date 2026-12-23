@@ -81,14 +81,12 @@ func GuardrailsRequest(svc *guardrail.GuardrailService, toolObs domain.ToolObser
 			c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
 
-		var probe struct {
-			Model  string `json:"model"`
-			Stream bool   `json:"stream"`
-		}
-		if json.Unmarshal(bodyBytes, &probe) != nil && !multipartFile {
+		probe := RequestProbeFor(c, bodyBytes)
+		if !probe.Valid && !multipartFile {
 			c.Next()
 			return
 		}
+		// The playground's endpoint decides streaming; its body may not say.
 		switch c.Request.URL.Path {
 		case "/admin/api/playground/stream":
 			probe.Stream = true

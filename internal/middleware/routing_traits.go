@@ -90,10 +90,8 @@ func routingReadBodyTraits(c *gin.Context, traits *router.RequestTraits) {
 		_ = c.Request.Body.Close()
 		c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	var probe struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(body, &probe) == nil {
+	probe := RequestProbeFor(c, body)
+	if probe.Valid {
 		traits.Model = probe.Model
 	}
 	if ex := guardrail.ExtractContent(body, c.Request.URL.Path); ex != nil && ex.Text != "" {
@@ -102,7 +100,7 @@ func routingReadBodyTraits(c *gin.Context, traits *router.RequestTraits) {
 	} else {
 		traits.Prompt = routingFallbackPrompt(body)
 	}
-	traits.ToolCount = routingToolCount(body)
+	traits.ToolCount = probe.Tools
 }
 
 // routingFallbackPrompt collects the text parts a tolerant walk finds: the
@@ -154,16 +152,4 @@ func appendRoutingTextPart(b *strings.Builder, raw json.RawMessage) {
 			b.WriteString(blk.Text)
 		}
 	}
-}
-
-// routingToolCount counts the body's tools array; 0 when absent or not an
-// array (a wrong-typed tools must not turn into a match on a tool_count rule).
-func routingToolCount(body []byte) int {
-	var probe struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	if json.Unmarshal(body, &probe) != nil {
-		return 0
-	}
-	return len(probe.Tools)
 }
