@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/crosslink/internal/dialect"
 	"github.com/crosslink/internal/model"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -121,10 +122,16 @@ func (r *GuardEventRepo) ListByTrace(ctx context.Context, orgID int64, traceID s
 	return events, err
 }
 
-// DeleteOlderThan 留存清理（平台级后台任务，无 org 维度）。
+// DeleteOlderThan 留存清理（平台级后台任务，无 org 维度）。到期行积得多时
+// 这一条 DELETE 本身就会跑很久，所以不受语句上限约束。
 func (r *GuardEventRepo) DeleteOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
-	res := r.db.WithContext(ctx).Where("created_at < ?", cutoff).Delete(&model.GuardEvent{})
-	return res.RowsAffected, res.Error
+	var rows int64
+	err := dialect.WithoutStatementTimeout(ctx, r.db, func(tx *gorm.DB) error {
+		res := tx.Where("created_at < ?", cutoff).Delete(&model.GuardEvent{})
+		rows = res.RowsAffected
+		return res.Error
+	})
+	return rows, err
 }
 
 // GuardTraceRepo trace 元数据存取。配对竞争采用 last-write-wins：元数据
@@ -153,9 +160,15 @@ func (r *GuardTraceRepo) Save(ctx context.Context, tr *model.GuardTrace) error {
 	return r.db.WithContext(ctx).Save(tr).Error
 }
 
+// DeleteOlderThan 同 GuardEventRepo.DeleteOlderThan：不受语句上限约束。
 func (r *GuardTraceRepo) DeleteOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
-	res := r.db.WithContext(ctx).Where("created_at < ?", cutoff).Delete(&model.GuardTrace{})
-	return res.RowsAffected, res.Error
+	var rows int64
+	err := dialect.WithoutStatementTimeout(ctx, r.db, func(tx *gorm.DB) error {
+		res := tx.Where("created_at < ?", cutoff).Delete(&model.GuardTrace{})
+		rows = res.RowsAffected
+		return res.Error
+	})
+	return rows, err
 }
 
 func (r *GuardTokenRepo) BoundKeyActive(ctx context.Context, org, id int64) bool {

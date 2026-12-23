@@ -76,10 +76,11 @@ func (s *PgMetricsStore) SetOnTheFlySource(src OnTheFlySource) { s.onTheFly = sr
 const OnTheFlyMaxDays = 90
 
 // DailyFoldLookbackDays is how many complete days — whole days in the
-// database session's time zone — the daily fold re-aggregates each cycle
-// (service.aggregateDaily). Day-granularity queries
-// read the last this many days plus today from the hourly table, so they
-// never depend on whether the fold has run for a day yet.
+// database session's time zone — the daily fold covers when it runs its full
+// window: once per day; the other cycles fold yesterday alone
+// (service.aggregateDaily). Day-granularity queries read the last this many
+// days plus today from the hourly table, so they never depend on whether the
+// fold has run for a day yet.
 const DailyFoldLookbackDays = 3
 
 // onTheFlyOnlyDimensions exist in usage_logs but in no pre-aggregation

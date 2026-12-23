@@ -30,6 +30,9 @@ type DataLensAggregatorService struct {
 	hourlyDays   int
 	dailyDays    int
 	rawLogsDays  int // informational only (U-14): raw usage_logs are never deleted
+	// fullFoldFor is the day boundary (aggregateDaily's dayEnd) for which the
+	// full daily window was last folded; guarded by mu. See aggregateDaily.
+	fullFoldFor time.Time
 	// rawLogsWarned guards the one-shot U-14 honesty warning per process.
 	rawLogsWarned atomic.Bool
 	// settings, when wired (SetRetentionProvider), supplies the retention
@@ -432,9 +435,11 @@ func (s *DataLensAggregatorService) aggregateHourly(ctx context.Context) error {
 // processes racing on a dialect without that unique key could in principle
 // duplicate window rows — single-node deployments (the norm) are unaffected,
 // and PG keeps its unique index as the backstop.
+// The transaction runs without the pool's statement cap: over a large usage
+// table one INSERT ... SELECT is legitimately long.
 func (s *DataLensAggregatorService) replaceWindow(ctx context.Context, level string, delSQL string, delArgs []any, insert func(tx *gorm.DB) (int64, error)) (int64, error) {
 	var rows int64
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := dialect.WithoutStatementTimeout(ctx, s.db, func(tx *gorm.DB) error {
 		if err := tx.Exec(delSQL, delArgs...).Error; err != nil {
 			return err
 		}
@@ -498,27 +503,48 @@ func (s *DataLensAggregatorService) windowDelete(table string, dayStart, dayEnd 
 		" AND day_bucket < " + s.dayOfBound(), []any{dayStart, dayEnd}
 }
 
-// aggregateDaily runs the two-step daily aggregation.
+// aggregateDaily runs the two-step daily aggregation over the complete days
+// the cycle re-folds.
+//
+// Which days those are. A day's hourly rows stop changing once the hourly
+// aggregation's look-back no longer reaches them — with the default
+// three-hour look-back that is every day but yesterday. The full look-back
+// window (repository.DailyFoldLookbackDays days,
+// the window day-granularity queries read from the hourly table instead, so
+// the two must agree on its length) is folded once per day — the first cycle
+// after the day turned, and the first after a start — which keeps the
+// self-heal a missed run needs. Every other cycle folds yesterday alone.
+// A look-back longer than a day leaves one more day still changing: the
+// next full fold catches it up, and day-granularity queries read that day
+// from the hourly table meanwhile.
+//
+// The two steps cover the same days on purpose. The fold writes the distinct
+// columns as zero (they cannot be summed from hourly rows), and the second
+// step reads them back from the raw usage logs — ten scans per day, the
+// expensive half of the cycle. Folding a final day without recomputing its
+// distinct counts would leave them at zero.
 func (s *DataLensAggregatorService) aggregateDaily(ctx context.Context) error {
 	now := time.Now().UTC()
 	dayEnd := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	// Re-aggregate the last few complete days each cycle — aggregation is a
-	// per-day UPSERT (idempotent), so a wider window self-heals a missed run
-	// (process down across midnight, transient failure) instead of leaving a
-	// permanent gap. Steady-state used to touch only yesterday. Day-granularity
-	// queries read this window plus today from the hourly table instead
-	// (repository.preAggSource), so the two must agree on its length.
-	dayStart := dayEnd.Add(-repository.DailyFoldLookbackDays * 24 * time.Hour)
+	fullWindow := !s.fullFoldFor.Equal(dayEnd)
+	days := 1
+	if fullWindow {
+		days = repository.DailyFoldLookbackDays
+	}
+	dayStart := dayEnd.Add(-time.Duration(days) * 24 * time.Hour)
 
 	// Step 1: Aggregate from hourly_metrics to daily_metrics (SUM/MIN/MAX).
 	if err := s.aggregateDailyFromHourly(ctx, dayStart, dayEnd); err != nil {
 		return fmt.Errorf("daily from hourly: %w", err)
 	}
 
-	// Step 2: Update distinct_sessions and distinct_keys from raw usage_logs per level.
+	// Step 2: distinct_sessions and distinct_keys from raw usage_logs per level.
 	if err := s.updateDailyDistinctCounts(ctx, dayStart, dayEnd); err != nil {
 		return fmt.Errorf("daily distinct counts: %w", err)
 	}
+	// A failed round leaves fullFoldFor where it was: the full window is
+	// retried by every cycle until one succeeds.
+	s.fullFoldFor = dayEnd
 	return nil
 }
 
@@ -675,22 +701,27 @@ func (s *DataLensAggregatorService) updateDailyDistinctCounts(ctx context.Contex
 			strings.Join(joinConds, " AND "),
 		)
 
-		result := s.db.WithContext(ctx).Exec(sql, args...)
+		// One statement over several days of raw rows: it may legitimately
+		// run long, so it is not subject to the pool's statement cap.
+		var rows int64
+		execErr := dialect.WithoutStatementTimeout(ctx, s.db, func(tx *gorm.DB) error {
+			result := tx.Exec(sql, args...)
+			if result.RowsAffected >= 0 {
+				rows = result.RowsAffected
+			}
+			return result.Error
+		})
 		elapsed := time.Since(t0)
-		rows := 0
-		if result.RowsAffected >= 0 {
-			rows = int(result.RowsAffected)
-		}
-		if result.Error != nil {
+		if execErr != nil {
 			slog.Warn("datalens aggregator: daily distinct counts failed",
-				"level", level.Name, "error", result.Error, "elapsed_ms", elapsed.Milliseconds())
-			s.updateAggStatus(ctx, level.Name, "daily_distinct", int(elapsed.Milliseconds()), rows, result.Error)
+				"level", level.Name, "error", execErr, "elapsed_ms", elapsed.Milliseconds())
+			s.updateAggStatus(ctx, level.Name, "daily_distinct", int(elapsed.Milliseconds()), int(rows), execErr)
 			if firstErr == nil {
-				firstErr = fmt.Errorf("daily distinct %s: %w", level.Name, result.Error)
+				firstErr = fmt.Errorf("daily distinct %s: %w", level.Name, execErr)
 			}
 			continue
 		}
-		s.updateAggStatus(ctx, level.Name, "daily_distinct", int(elapsed.Milliseconds()), rows, nil)
+		s.updateAggStatus(ctx, level.Name, "daily_distinct", int(elapsed.Milliseconds()), int(rows), nil)
 	}
 	return firstErr
 }

@@ -63,6 +63,20 @@ type modelCacheEntry struct {
 	expiresAt     time.Time
 }
 
+// cacheIndexPrefix keys the per-model index of cached responses: a ZSET
+// whose members are cache keys and whose scores are their expiry instants.
+// FlushByModel reads it to drop a model's entries at once. The index holds
+// only entries that may still be alive — every write sheds the expired
+// members, and the key itself lives exactly as long as its longest-lived
+// member — so its size follows the traffic of one TTL window. It replaces a
+// SET (legacyCacheIndexPrefix) whose TTL every write pushed 24h out and
+// whose members were never removed: on a busy model that one grew without
+// end. The prefixes differ so a key can never be both types.
+const (
+	cacheIndexPrefix       = "cl:cache:zidx:"
+	legacyCacheIndexPrefix = "cl:cache:idx:"
+)
+
 type CacheService struct {
 	rdb           *redis.Client
 	db            *gorm.DB
@@ -73,6 +87,7 @@ type CacheService struct {
 	modelCache    sync.Map
 
 	statsScript *redis.Script
+	indexScript *redis.Script
 
 	// modelConfigReader isolates the single provider_models lookup so its
 	// bound is unit-testable without a live DB (r78e: fourth unbounded
@@ -112,6 +127,21 @@ func NewCacheService(rdb *redis.Client, db *gorm.DB, cfg config.CacheConfig) *Ca
 			end
 		end
 		return {tostring(liveCount), tostring(totalSize), unpack(models)}
+	`)
+
+	// indexScript files one cached entry in its model's index and sheds the
+	// index's expired members with it. KEYS[1] = the index; ARGV[1] = the
+	// entry's expiry (epoch seconds), ARGV[2] = its cache key, ARGV[3] = now
+	// (epoch seconds). Returns the index's remaining lifetime in seconds.
+	s.indexScript = redis.NewScript(`
+	redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+	redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[3])
+	local top = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+	local need = math.ceil(tonumber(top[2]) - tonumber(ARGV[3])) + 1
+	if redis.call('TTL', KEYS[1]) < need then
+		redis.call('EXPIRE', KEYS[1], need)
+	end
+	return need
 	`)
 
 	s.modelConfigReader = func(ctx context.Context, modelName string) (*model.ProviderModel, error) {
@@ -309,13 +339,15 @@ func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, bod
 	}
 	pipe := s.rdb.Pipeline()
 	pipe.Set(ctx, key, data, ttl)
-	pipe.SAdd(ctx, "cl:cache:idx:"+model, key)
 	pipe.HIncrBy(ctx, "cl:cache:stats:counts", model, 1)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return err
 	}
-	// Set TTL on index set to prevent unbounded growth; 24h covers typical cache TTL range
-	s.rdb.Expire(ctx, "cl:cache:idx:"+model, 24*time.Hour)
+	now := time.Now()
+	if _, err := s.indexScript.Run(ctx, s.rdb, []string{cacheIndexPrefix + model},
+		now.Add(ttl).Unix()+1, key, now.Unix()).Result(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -355,31 +387,49 @@ func (s *CacheService) FlushAll(ctx context.Context) {
 	}
 }
 
+// FlushByModel drops every cached entry of one model, in batches, taking
+// each batch out of its index as it is deleted so a crash mid-flush leaves a
+// consistent index. The index lists only entries that may still be alive, so
+// it is as small as one TTL window of traffic. Entries filed by versions
+// before the index became a ZSET sit in a SET under the old name; they are
+// drained the same way and age out on their own.
 func (s *CacheService) FlushByModel(ctx context.Context, modelName string) int {
-	// U-20: SSCAN with cursor batches + chunked DEL. SMembers materialized
-	// the whole index set (unbounded for high-frequency models whose members
-	// include long-expired keys) and a single Del(members...) could carry
-	// millions of arguments. SREM the batch as it is deleted so a crash
-	// mid-flush leaves a consistent index; the index key itself is dropped
-	// at the end.
-	idxKey := "cl:cache:idx:" + modelName
 	const batch = 500
-	var cursor uint64
 	deleted := int64(0)
+
+	idxKey := cacheIndexPrefix + modelName
 	for {
-		members, next, err := s.rdb.SScan(ctx, idxKey, cursor, "", batch).Result()
+		members, err := s.rdb.ZRange(ctx, idxKey, 0, batch-1).Result()
+		if err != nil {
+			slog.Warn("flush by model: zrange failed", "error", err, "model", modelName)
+			break
+		}
+		if len(members) == 0 {
+			break
+		}
+		n, ok := s.deleteIndexed(ctx, members, func(pipe redis.Pipeliner, members []interface{}) {
+			pipe.ZRem(ctx, idxKey, members...)
+		})
+		if !ok {
+			break // the batch stayed indexed: reading again would return it
+		}
+		deleted += n
+	}
+	s.rdb.Del(ctx, idxKey)
+
+	legacyKey := legacyCacheIndexPrefix + modelName
+	var cursor uint64
+	for {
+		members, next, err := s.rdb.SScan(ctx, legacyKey, cursor, "", batch).Result()
 		if err != nil {
 			slog.Warn("flush by model: sscan failed", "error", err, "model", modelName)
 			break
 		}
 		if len(members) > 0 {
-			pipe := s.rdb.Pipeline()
-			delCmd := pipe.Del(ctx, members...)
-			pipe.SRem(ctx, idxKey, members)
-			if _, err := pipe.Exec(ctx); err != nil {
-				slog.Warn("flush by model: batch del failed", "error", err, "model", modelName, "batch", len(members))
-			} else {
-				deleted += delCmd.Val()
+			if n, ok := s.deleteIndexed(ctx, members, func(pipe redis.Pipeliner, members []interface{}) {
+				pipe.SRem(ctx, legacyKey, members...)
+			}); ok {
+				deleted += n
 			}
 		}
 		if next == 0 {
@@ -387,9 +437,28 @@ func (s *CacheService) FlushByModel(ctx context.Context, modelName string) int {
 		}
 		cursor = next
 	}
-	s.rdb.Del(ctx, idxKey)
+	s.rdb.Del(ctx, legacyKey)
+
 	s.rdb.HDel(ctx, "cl:cache:stats:counts", modelName)
 	return int(deleted)
+}
+
+// deleteIndexed deletes one batch of cached entries and takes them out of
+// their index in a single round trip. ok is false when the batch did not go
+// through.
+func (s *CacheService) deleteIndexed(ctx context.Context, members []string, unindex func(pipe redis.Pipeliner, members []interface{})) (deleted int64, ok bool) {
+	args := make([]interface{}, len(members))
+	for i, m := range members {
+		args[i] = m
+	}
+	pipe := s.rdb.Pipeline()
+	del := pipe.Del(ctx, members...)
+	unindex(pipe, args)
+	if _, err := pipe.Exec(ctx); err != nil {
+		slog.Warn("flush by model: batch del failed", "error", err, "batch", len(members))
+		return 0, false
+	}
+	return del.Val(), true
 }
 
 func (s *CacheService) Stats(ctx context.Context) (*CacheStats, error) {
