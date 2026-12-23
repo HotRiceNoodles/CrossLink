@@ -34,3 +34,6 @@ RELEASE_NOTES.md
 !internal/guardapp/console/dist/
 
 data/
+
+# Local drafts for the GitHub Wiki; published by pushing to CrossLink.wiki.git
+/wiki/

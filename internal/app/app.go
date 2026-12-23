@@ -530,16 +530,27 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	if len(cfg.Server.TrustedProxies) > 0 {
-		if err := r.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+	trustedProxies := cfg.Server.TrustedProxies
+	if len(trustedProxies) > 0 {
+		if err := r.SetTrustedProxies(trustedProxies); err != nil {
 			// gin keeps its trusted set empty after a parse error: every client then looks like the proxy
-			slog.Error("server.trusted_proxies not applied: each entry must be an IP address or CIDR; X-Forwarded-For is ignored until it is fixed", "error", err, "proxies", cfg.Server.TrustedProxies)
+			slog.Error("server.trusted_proxies not applied: each entry must be an IP address or CIDR; X-Forwarded-For is ignored until it is fixed", "error", err, "proxies", trustedProxies)
+			trustedProxies = nil
 		} else {
-			slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", cfg.Server.TrustedProxies)
+			slog.Warn("TrustedProxies configured — ensure only known proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", trustedProxies)
 		}
 	} else {
 		r.SetTrustedProxies(nil)
 	}
+	// CookieSecure asks the same question about the DIRECT peer: the mirror
+	// holds exactly what the engine accepted, never more.
+	if err := middleware.SetTrustedProxies(trustedProxies); err != nil {
+		slog.Error("trusted proxies not mirrored for cookie security", "error", err, "proxies", trustedProxies)
+		_ = middleware.SetTrustedProxies(nil)
+	}
+	// Must follow the trusted-proxy setup above: it reads ClientIP(). Behind
+	// the compose ingress the safe default above makes every client the proxy.
+	r.Use(middleware.ObserveProxyTrust())
 
 	// Global middleware
 	r.Use(func(c *gin.Context) {
@@ -1243,13 +1254,17 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// The maintenance method existed but had ZERO production callers — from
 	// 2027-01 inserts would pile into p_future with no warning. Dialects:
 	// pg/kingbase add partitions idempotently; sqlite's implementation is
-	// archive cleanup (harmless to call).
+	// archive cleanup (harmless to call). usage_logs is renewed on the same
+	// schedule, when the operator has partitioned it (partitions.go).
 	go func() {
 		ensure := func() {
 			ctx, cancel := context.WithTimeout(appCtx, 2*time.Minute)
 			defer cancel()
 			if err := dia.EnsureMonthlyPartitions(ctx, db, "mcp_tool_call_logs", 6); err != nil {
 				slog.Error("partition renewal failed (mcp_tool_call_logs) — inserts may fail when the horizon is reached", "error", err)
+			}
+			if err := renewUsageLogsPartitions(ctx, db, dia); err != nil {
+				slog.Error("partition renewal failed (usage_logs) — rows fall into the default partition once the horizon is reached", "error", err)
 			}
 		}
 		ensure()

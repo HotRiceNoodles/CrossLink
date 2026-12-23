@@ -420,7 +420,7 @@ func JWTAuthMiddlewareWithRevocation(cfg config.AdminConfig, db *gorm.DB, cp cry
 			}
 			if err == nil {
 				c.Header("X-Token-Refresh", newToken)
-				c.SetCookie("admin_token", newToken, cfg.TokenExpiry*3600, "/", "", true, true)
+				c.SetCookie("admin_token", newToken, cfg.TokenExpiry*3600, "/", "", middleware.CookieSecure(c), true)
 			}
 		}
 
@@ -571,7 +571,7 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 		}
 
 		// Set httpOnly cookie
-		c.SetCookie("admin_token", result.Token, cfg.TokenExpiry*3600, "/", "", true, true)
+		c.SetCookie("admin_token", result.Token, cfg.TokenExpiry*3600, "/", "", middleware.CookieSecure(c), true)
 
 		// Set device-memory trust cookie so future logins skip the captcha.
 		if gate != nil && gate.Enabled() {
@@ -580,7 +580,7 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 				if d := gate.TrustMaxAgeSeconds(); d > 0 {
 					maxAge = d
 				}
-				c.SetCookie(captcha.TrustCookieName, trust, maxAge, "/", "", true, true)
+				c.SetCookie(captcha.TrustCookieName, trust, maxAge, "/", "", middleware.CookieSecure(c), true)
 			}
 		}
 
@@ -905,7 +905,7 @@ func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService, rdb *
 				CreatedAt:    time.Now().UTC(),
 			})
 		}
-		c.SetCookie("admin_token", "", -1, "/", "", true, true)
+		c.SetCookie("admin_token", "", -1, "/", "", middleware.CookieSecure(c), true)
 		c.JSON(http.StatusOK, gin.H{"message": "logged out"})
 	}
 }
@@ -1081,7 +1081,7 @@ func ChangeForcedPasswordHandler(userRepo *repository.UserRepo, roleRepo *reposi
 			return
 		}
 
-		c.SetCookie("admin_token", result.Token, cfg.TokenExpiry*3600, "/", "", true, true)
+		c.SetCookie("admin_token", result.Token, cfg.TokenExpiry*3600, "/", "", middleware.CookieSecure(c), true)
 
 		if auditSvc != nil {
 			auditSvc.Log(&model.AuditLog{
