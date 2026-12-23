@@ -25,6 +25,11 @@ var authFailIncrScript = redis.NewScript(`
 
 const defaultAuthFailPrefix = "auth_fail:"
 
+// ctxAuthFailCounter carries what AuthFailureLimit read for the request's
+// address into the success path: true when a failure counter exists, false
+// when none does, unset when it could not tell (no Redis, or a Redis error).
+const ctxAuthFailCounter = "auth_fail_counter"
+
 // authFailKey resolves the Redis key for an IP's auth-failure counter, applying
 // the default prefix when the caller passes none.
 func authFailKey(keyPrefix, ip string) string {
@@ -139,10 +144,16 @@ func AuthFailureLimit(rdb *redis.Client, maxFailures int, window time.Duration, 
 					tooManyAuthFailures(c)
 					return
 				}
+			} else {
+				// Read fine, no counter: remembered for the success path (see
+				// clearAuthFailuresAfterSuccess). A Redis error leaves it
+				// unset — the counter's state is then unknown.
+				c.Set(ctxAuthFailCounter, false)
 			}
 			c.Next()
 			return
 		}
+		c.Set(ctxAuthFailCounter, true)
 		if count >= maxFailures {
 			tooManyAuthFailures(c)
 			return
