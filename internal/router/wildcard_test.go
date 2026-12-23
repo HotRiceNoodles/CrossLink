@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
@@ -256,6 +257,12 @@ func TestResolver_WildcardRandomNamesKeepTheCachesBounded(t *testing.T) {
 	pool := planProvider(1, "pool", wildcardOn)
 	repo := &wildcardRepoFake{wildcard: []model.ProviderModel{poolMapping(1, "glm-*", "glm-*", 100, pool, "")}}
 	r := newWildcardResolver(t, repo, "pool")
+	// The loop below is 4×exactMissCap resolves; on a loaded machine that
+	// outlasts the default 30s resolver TTL, and the cache legitimately
+	// expiring mid-loop reloads the rules — a second load that is correct
+	// behavior, not a leak. The count under test is "the cache serves every
+	// name", so give it a TTL no plausible run can reach.
+	r.ttl = time.Hour
 	rng := rand.New(rand.NewSource(1))
 
 	names := 4 * exactMissCap
