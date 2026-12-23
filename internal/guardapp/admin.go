@@ -472,5 +472,5 @@ func (a *App) handleStats(c *gin.Context) {
 // setAdminCookie 与网关登录同款：HttpOnly cookie 供浏览器控制台，token 明文
 // 也在 JSON 里返回供 Bearer 使用（JWT 中间件 cookie 优先、Bearer 兜底）。
 func (a *App) setAdminCookie(c *gin.Context, token string) {
-	c.SetCookie("admin_token", token, a.Cfg.Admin.TokenExpiry*3600, "/", "", true, true)
+	c.SetCookie("admin_token", token, a.Cfg.Admin.TokenExpiry*3600, "/", "", middleware.CookieSecure(c), true)
 }

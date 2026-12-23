@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The API docs switch defaults to on (the deployments that already serve the
@@ -85,6 +86,12 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 	if cfg.Redis.Port != 6379 {
 		t.Errorf("default redis port = %d, want 6379", cfg.Redis.Port)
+	}
+	// The fallback engine's own constant is 30s; a deployment that sets
+	// nothing must still get the documented 180s — reasoning models routinely
+	// run past 30s on non-streaming calls.
+	if cfg.Gateway.ProviderTimeout != 180*time.Second {
+		t.Errorf("default gateway.provider_timeout = %v, want 180s", cfg.Gateway.ProviderTimeout)
 	}
 }
 

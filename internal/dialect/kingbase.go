@@ -51,10 +51,10 @@ func (k *KingbaseDialect) PartitionSupport() PartitionSupport { return k.pg.Part
 // InitDB opens a GORM connection via lib/pq to bypass pgx version string parsing.
 //
 // Connection flow:
-//  1. sql.Open("postgres", dsnURL) — uses lib/pq, no version check
+//  1. sql.Open("postgres", runtimeDSNURL) — uses lib/pq, no version check
 //  2. gorm.Open(postgres.New(postgres.Config{Conn: sqlDB})) — wraps existing connection
 func (k *KingbaseDialect) InitDB() (*gorm.DB, error) {
-	sqlDB, err := sql.Open("postgres", k.dsnURL())
+	sqlDB, err := sql.Open("postgres", k.runtimeDSNURL())
 	if err != nil {
 		return nil, fmt.Errorf("open kingbase connection: %w", err)
 	}
@@ -170,9 +170,18 @@ func (k *KingbaseDialect) Shutdown(db *gorm.DB) error {
 }
 
 // dsnURL returns the postgres:// URL format (compatible with KingbaseES).
+// It is the migration and advisory-lock connection: waiting for another
+// replica's migration and building an index on a big table are legitimate
+// there, so it carries no statement cap.
 func (k *KingbaseDialect) dsnURL() string {
 	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s",
 		k.cfg.User, k.cfg.Password, k.cfg.Host, k.cfg.Port, k.cfg.DBName, k.cfg.SSLMode)
+}
+
+// runtimeDSNURL is dsnURL plus the runtime pool's two caps (see the
+// constants in postgres.go), in the URL form.
+func (k *KingbaseDialect) runtimeDSNURL() string {
+	return k.dsnURL() + k.pg.timeoutParams("&")
 }
 
 // Suppress unused import warning for strings (used by delegated pg methods).

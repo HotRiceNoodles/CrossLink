@@ -3,6 +3,7 @@ package dialect
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -196,4 +197,23 @@ func applyPoolOverrides(pool PoolConfig, cfg DBConfig) PoolConfig {
 		pool.ConnMaxIdleTime = cfg.ConnMaxIdleTime
 	}
 	return pool
+}
+
+// WithoutStatementTimeout runs fn on a transaction whose statements are not
+// subject to the runtime cap (CL_DB_STATEMENT_TIMEOUT, see PostgresDialect).
+// It is for work that is legitimately long and ran unbounded before the cap
+// existed — the hourly aggregation over a large usage table, a retention
+// delete — so that the cap protects the pool without changing that work.
+// SET LOCAL lifts the cap for this transaction only: the connection goes
+// back to the pool as it came. A database without the cap (the unit tests'
+// SQLite) gets the same transaction and no SET.
+func WithoutStatementTimeout(ctx context.Context, db *gorm.DB, fn func(tx *gorm.DB) error) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if tx.Name() == "postgres" {
+			if err := tx.Exec("SET LOCAL statement_timeout = 0").Error; err != nil {
+				return fmt.Errorf("lift statement timeout: %w", err)
+			}
+		}
+		return fn(tx)
+	})
 }

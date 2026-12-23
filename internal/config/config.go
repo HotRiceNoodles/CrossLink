@@ -212,8 +212,8 @@ type DatabaseConfig struct {
 	// (DATE(created_at)) and the day boundaries of usage statistics. Empty =
 	// server process local time. IANA name, e.g. "Asia/Shanghai".
 	Timezone string `mapstructure:"timezone"`
-	// Pool overrides. Zero = dialect built-in defaults (100 open / 50 idle /
-	// 5m lifetime / 1m idle-time). Set these when running multiple replicas
+	// Pool overrides. Zero = dialect built-in defaults (60 open / 60 idle /
+	// 1h lifetime / 30m idle-time). Set these when running multiple replicas
 	// against a shared postgres: total steady connections = replicas x
 	// MaxOpenConns, which must fit the server's max_connections with headroom
 	// for admin tooling, migrations and surge capacity during rolling updates.
@@ -878,7 +878,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("database.sslmode", "disable")
 	// Pool keys MUST have defaults or viper silently ignores their env
 	// overrides (CL_DATABASE_*) — same trap as inflight_body_budget_bytes.
-	// 0 keeps the dialect built-ins (100 open / 50 idle / 5m lifetime / 1m
+	// 0 keeps the dialect built-ins (60 open / 60 idle / 1h lifetime / 30m
 	// idle-time).
 	v.SetDefault("database.max_open_conns", 0)
 	v.SetDefault("database.max_idle_conns", 0)

@@ -21,11 +21,19 @@ import (
 // PostgresDialect implements the Dialect interface for PostgreSQL.
 type PostgresDialect struct {
 	cfg DBConfig
+	// The two caps the runtime pool's connections carry (see the constants
+	// below); 0 leaves the server default (no cap) for each.
+	statementTimeout time.Duration
+	idleTxTimeout    time.Duration
 }
 
 // NewPostgresDialect creates a new PostgresDialect with the given config.
 func NewPostgresDialect(cfg DBConfig) *PostgresDialect {
-	return &PostgresDialect{cfg: cfg}
+	return &PostgresDialect{
+		cfg:              cfg,
+		statementTimeout: runtimeTimeout(pgStatementTimeoutEnv, pgStatementTimeoutDefault),
+		idleTxTimeout:    runtimeTimeout(pgIdleTxTimeoutEnv, pgIdleTxTimeoutDefault),
+	}
 }
 
 // Name returns the dialect identifier.
@@ -48,12 +56,19 @@ func (p *PostgresDialect) Capabilities() Capabilities {
 }
 
 // PoolConfig returns the recommended connection pool settings for PostgreSQL.
+// They are the 5000-user soak-validated shape, and they are the built-in
+// default because most deployments (offline package, systemd, bare metal)
+// never set the pool keys: idle == open, so a burst that ebbs does not close
+// and reopen connections; long lifetimes, so the pool does not oscillate and
+// churn PG connections and ephemeral ports under load. Multi-replica
+// deployments: replicas x 60 must fit the server's max_connections (PG's
+// default of 100 fits one replica).
 func (p *PostgresDialect) PoolConfig() PoolConfig {
 	return PoolConfig{
-		MaxOpenConns:    100,
-		MaxIdleConns:    50,
-		ConnMaxLifetime: 5 * time.Minute,
-		ConnMaxIdleTime: 1 * time.Minute,
+		MaxOpenConns:    60,
+		MaxIdleConns:    60,
+		ConnMaxLifetime: time.Hour,
+		ConnMaxIdleTime: 30 * time.Minute,
 	}
 }
 
@@ -97,7 +112,8 @@ or recreate the database volume (docker compose down -v -- WARNING: destroys all
 	// divergence diagnosable per-process instead of inferential).
 	slog.Info("postgres pool armed",
 		"max_open", pool.MaxOpenConns, "max_idle", pool.MaxIdleConns,
-		"conn_max_lifetime", pool.ConnMaxLifetime.String(), "conn_max_idle_time", pool.ConnMaxIdleTime.String())
+		"conn_max_lifetime", pool.ConnMaxLifetime.String(), "conn_max_idle_time", pool.ConnMaxIdleTime.String(),
+		"statement_timeout", p.statementTimeout.String(), "idle_in_transaction_session_timeout", p.idleTxTimeout.String())
 
 	return db, nil
 }
@@ -149,15 +165,34 @@ func (p *PostgresDialect) AcquireMigrationLock() (func(), error) {
 
 // EnsureMonthlyPartitions creates monthly partitions for the given table,
 // covering from the current month through months-1 months ahead, plus a default partition.
+//
+// A partition named for a month covers exactly that month, from the 1st to the
+// next 1st — the bounds migration 000039 created the first twelve with. They
+// are date literals, which the server reads in the connection's time zone, so
+// a month starts at midnight on the 1st of the statistics zone — the zone the
+// migrator's connections run in too, which is what keeps this in step with the
+// first twelve.
+//
+// Run on any other day, this used to create the months ahead from that day's
+// date (on the 19th, January's partition covered January 19 to February 19):
+// the month's first days had no partition of their own and landed in the
+// default one, where queries cannot prune by time — and the whole months it
+// builds now overlapped those. Migration 000149 corrects the partitions built
+// that way; this function leaves an existing partition as it is.
+//
+// The statistics zone is meant to be set at install time and left. Changing it
+// afterwards moves the month boundaries of the partitions built from then on,
+// not of the ones already there: the first new month overlaps the last old one
+// and is refused, and its rows fall into the default partition.
 func (p *PostgresDialect) EnsureMonthlyPartitions(ctx context.Context, db *gorm.DB, table string, months int) error {
-	now := time.Now()
+	first := utcMonthStart(time.Now())
 	for i := 0; i < months; i++ {
-		t := now.AddDate(0, i, 0)
-		next := t.AddDate(0, 1, 0)
-		partName := fmt.Sprintf("%s_%d_%02d", table, t.Year(), t.Month())
+		from := first.AddDate(0, i, 0)
+		to := from.AddDate(0, 1, 0)
+		partName := fmt.Sprintf("%s_%d_%02d", table, from.Year(), from.Month())
 		sql := fmt.Sprintf(
 			"CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')",
-			partName, table, t.Format("2006-01-02"), next.Format("2006-01-02"),
+			partName, table, from.Format("2006-01-02"), to.Format("2006-01-02"),
 		)
 		if err := db.WithContext(ctx).Exec(sql).Error; err != nil {
 			if !strings.Contains(err.Error(), "already exists") {
@@ -174,6 +209,13 @@ func (p *PostgresDialect) EnsureMonthlyPartitions(ctx context.Context, db *gorm.
 		}
 	}
 	return nil
+}
+
+// utcMonthStart is the first instant of t's UTC month. Only its date is used:
+// a partition is named by the month of that date and bounded by its literal.
+func utcMonthStart(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
 }
 
 // DateTrunc returns a date_trunc expression for PostgreSQL.
@@ -261,13 +303,81 @@ var pgConnectTimeout = func() string {
 	return "5"
 }()
 
+// Two caps ride every connection of the RUNTIME pool (gateway, config
+// tools, key rotation, Guard app). The request path shares that pool, so
+// anything that holds a connection for good is everyone's problem.
+//
+//   - pgStatementTimeoutEnv, per statement: a statement stuck on a lock, or
+//     a runaway analytics query, otherwise pins a connection for good. Five
+//     minutes is well above what the request path itself waits for (its
+//     lookups carry 2–30s deadlines). Work that is legitimately longer — the
+//     hourly aggregation over the usage table, a retention delete — lifts
+//     the cap where it runs (WithoutStatementTimeout), and a maintenance
+//     tool opens uncapped (NewUncapped); anything else the cap cancels fails
+//     visibly and its owner retries.
+//   - pgIdleTxTimeoutEnv, per connection: how long it may sit inside an open
+//     transaction without running a statement. Fifteen minutes clears the
+//     one transaction that is legitimately idle for long — the budget
+//     calibration's exported snapshot, held open for at most ten minutes
+//     (absSnapshotMaxHold) while its snapshot is paged — and still reaps a
+//     transaction some code path forgot to finish.
+//
+// Both are seconds, integers only; 0 turns one off. They ride dsn() only:
+// migrations and the advisory lock dial with dsnURL(), where waiting for
+// another replica's migration and building an index on a big table are
+// legitimate. KingbaseES dials its runtime pool the same way (runtimeDSNURL).
+const (
+	pgStatementTimeoutEnv     = "CL_DB_STATEMENT_TIMEOUT"
+	pgStatementTimeoutDefault = 5 * time.Minute
+	pgIdleTxTimeoutEnv        = "CL_DB_IDLE_TRANSACTION_TIMEOUT"
+	pgIdleTxTimeoutDefault    = 15 * time.Minute
+)
+
+// runtimeTimeout reads one of the two caps: empty keeps def, 0 turns the cap
+// off, anything else must be whole seconds (at most a day). A value that is
+// none of these is ignored with a warning, never guessed at.
+func runtimeTimeout(name string, def time.Duration) time.Duration {
+	d, ok := parseTimeout(os.Getenv(name), def)
+	if !ok {
+		slog.Warn(name+" ignored: whole seconds only, 0 to turn the cap off — using the default",
+			"value", os.Getenv(name), "default", def.String())
+		return def
+	}
+	return d
+}
+
+func parseTimeout(raw string, def time.Duration) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > 86400 {
+		return 0, false
+	}
+	return time.Duration(n) * time.Second, true
+}
+
+// timeoutParams renders the two caps as connection parameters, each
+// prefixed with sep: " " for the keyword=value DSN, "&" for the URL form.
+func (p *PostgresDialect) timeoutParams(sep string) string {
+	s := ""
+	if p.statementTimeout > 0 {
+		s += fmt.Sprintf("%sstatement_timeout=%d", sep, p.statementTimeout.Milliseconds())
+	}
+	if p.idleTxTimeout > 0 {
+		s += fmt.Sprintf("%sidle_in_transaction_session_timeout=%d", sep, p.idleTxTimeout.Milliseconds())
+	}
+	return s
+}
+
 func (p *PostgresDialect) dsn() string {
 	s := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s application_name=%s connect_timeout=%s",
 		p.cfg.Host, p.cfg.Port, p.cfg.User, p.cfg.Password, p.cfg.DBName, p.cfg.SSLMode, pgApplicationName, pgConnectTimeout)
 	if p.cfg.Timezone != "" {
 		s += fmt.Sprintf(" timezone=%s", p.cfg.Timezone)
 	}
-	return s
+	return s + p.timeoutParams(" ")
 }
 
 // dsnURL returns the postgres:// URL format for golang-migrate.

@@ -303,15 +303,22 @@ func Run(migrateOnly bool, configDir string) error {
 func (a *App) newRouter() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	if len(a.Cfg.Server.TrustedProxies) > 0 {
-		if err := r.SetTrustedProxies(a.Cfg.Server.TrustedProxies); err != nil {
+	trustedProxies := a.Cfg.Server.TrustedProxies
+	if len(trustedProxies) > 0 {
+		if err := r.SetTrustedProxies(trustedProxies); err != nil {
 			// gin keeps its trusted set empty after a parse error: every client then looks like the proxy
-			slog.Error("server.trusted_proxies not applied: each entry must be an IP address or CIDR; X-Forwarded-For is ignored until it is fixed", "error", err, "proxies", a.Cfg.Server.TrustedProxies)
+			slog.Error("server.trusted_proxies not applied: each entry must be an IP address or CIDR; X-Forwarded-For is ignored until it is fixed", "error", err, "proxies", trustedProxies)
+			trustedProxies = nil
 		} else {
-			slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", a.Cfg.Server.TrustedProxies)
+			slog.Warn("TrustedProxies configured — ensure only known reverse proxy IPs are listed to prevent X-Forwarded-For spoofing", "proxies", trustedProxies)
 		}
 	} else {
 		r.SetTrustedProxies(nil)
+	}
+	// CookieSecure asks the same question about the DIRECT peer (setAdminCookie).
+	if err := middleware.SetTrustedProxies(trustedProxies); err != nil {
+		slog.Error("trusted proxies not mirrored for cookie security", "error", err, "proxies", trustedProxies)
+		_ = middleware.SetTrustedProxies(nil)
 	}
 	r.GET("/healthz", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
