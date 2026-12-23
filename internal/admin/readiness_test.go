@@ -193,6 +193,59 @@ func TestReadiness_ContentLog(t *testing.T) {
 	assert.Equal(t, SeverityInfo, findCheck(report, "content_log_enabled").Severity)
 }
 
+// Not parallel: it swaps the package-level signal. Behind a reverse proxy
+// whose forwarding headers are ignored every client is the proxy, so the
+// check must warn rather than shrug with the generic "may be wrong" info.
+func TestReadiness_TrustedProxies_BehindUntrustedProxy(t *testing.T) {
+	db := setupReadinessTestDB(t)
+	orig := proxiedUntrustedSeen
+	proxiedUntrustedSeen = func() bool { return true }
+	t.Cleanup(func() { proxiedUntrustedSeen = orig })
+
+	report, err := newReadinessCheckerForTest(db, nil).Evaluate(context.Background())
+	require.NoError(t, err)
+	c := findCheck(report, "trusted_proxies")
+	require.NotNil(t, c)
+	assert.Equal(t, SeverityWarn, c.Severity)
+	assert.Equal(t, "doctor.check.proxies.proxied", c.DetailKey)
+	assert.Equal(t, FixDocs, c.FixAction)
+
+	// No untrusted proxy in front: a configured list is ok.
+	cfg := &config.Config{Server: config.ServerConfig{TrustedProxies: []string{"172.28.0.0/24"}}}
+	proxiedUntrustedSeen = func() bool { return false }
+	report, err = newReadinessCheckerForTest(db, cfg).Evaluate(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, SeverityOK, findCheck(report, "trusted_proxies").Severity)
+
+	// A list that leaves the real proxy out is the same collapse, and the
+	// gateway keeps ignoring X-Forwarded-For: still a warning, never "ok".
+	proxiedUntrustedSeen = func() bool { return true }
+	report, err = newReadinessCheckerForTest(db, cfg).Evaluate(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, SeverityWarn, findCheck(report, "trusted_proxies").Severity)
+}
+
+// A public URL on plain HTTP (anywhere but the host itself) earns a warning;
+// the check must not mistake loopback or https for that.
+func TestReadiness_BaseURLPlainHTTP(t *testing.T) {
+	db := setupReadinessTestDB(t)
+	cases := []struct{ base, severity, detail string }{
+		{"http://gw.example.com", SeverityWarn, "doctor.check.baseUrl.http"},
+		{"http://localhost:8080", SeverityOK, "doctor.check.baseUrl.ok"},
+		{"http://127.0.0.1:8080", SeverityOK, "doctor.check.baseUrl.ok"},
+		{"https://gw.example.com", SeverityOK, "doctor.check.baseUrl.ok"},
+	}
+	for _, tc := range cases {
+		cfg := &config.Config{Gateway: config.GatewayConfig{BaseURL: tc.base}}
+		report, err := newReadinessCheckerForTest(db, cfg).Evaluate(context.Background())
+		require.NoError(t, err)
+		c := findCheck(report, "gateway_base_url")
+		require.NotNil(t, c)
+		assert.Equal(t, tc.severity, c.Severity, tc.base)
+		assert.Equal(t, tc.detail, c.DetailKey, tc.base)
+	}
+}
+
 func TestSetupNeeded_FalseOnError(t *testing.T) {
 	t.Parallel()
 	// DB without migrated tables must not blow up or force the wizard.

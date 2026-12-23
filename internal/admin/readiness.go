@@ -3,12 +3,16 @@ package admin
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/license"
+	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/secret"
 	"github.com/crosslink/internal/settings"
@@ -323,16 +327,37 @@ func (r *ReadinessChecker) checkTimezone(inp *readinessInputs) ReadinessCheck {
 
 func (r *ReadinessChecker) checkBaseURL(inp *readinessInputs) ReadinessCheck {
 	c := ReadinessCheck{ID: "gateway_base_url", TitleKey: "doctor.check.baseUrl.title"}
-	if r.cfg.Gateway.BaseURL == "" && inp.settings["gateway_base_url"] == "" {
+	base := inp.settings["gateway_base_url"]
+	if r.cfg.Gateway.BaseURL == "" && base == "" {
 		c.Severity = SeverityInfo
 		c.DetailKey = "doctor.check.baseUrl.unset"
 		c.FixHintKey = "doctor.check.baseUrl.hint"
 		c.FixAction = FixOpenSettings
 	} else {
-		c.Severity = SeverityOK
-		c.DetailKey = "doctor.check.baseUrl.ok"
+		if base == "" {
+			base = r.cfg.Gateway.BaseURL
+		}
+		if u, err := url.Parse(base); err == nil && u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+			// Reachable over plain HTTP from anywhere but the host itself:
+			// console sessions, API keys and prompts travel unencrypted.
+			c.Severity = SeverityWarn
+			c.DetailKey = "doctor.check.baseUrl.http"
+			c.FixHintKey = "doctor.check.baseUrl.tlsHint"
+			c.FixAction = FixDocs
+		} else {
+			c.Severity = SeverityOK
+			c.DetailKey = "doctor.check.baseUrl.ok"
+		}
 	}
 	return c
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (r *ReadinessChecker) checkSMTP(inp *readinessInputs) ReadinessCheck {
@@ -371,16 +396,30 @@ func (r *ReadinessChecker) checkCORS(inp *readinessInputs) ReadinessCheck {
 	return c
 }
 
+// proxiedUntrustedSeen reports whether traffic has arrived through a reverse
+// proxy whose forwarding headers ClientIP() ignores (middleware.ObserveProxyTrust).
+var proxiedUntrustedSeen = middleware.ProxiedUntrustedSeen
+
 func (r *ReadinessChecker) checkTrustedProxies(inp *readinessInputs) ReadinessCheck {
 	c := ReadinessCheck{ID: "trusted_proxies", TitleKey: "doctor.check.proxies.title"}
-	if len(r.cfg.Server.TrustedProxies) == 0 {
+	switch {
+	case proxiedUntrustedSeen():
+		// Not a hypothetical: every client already shares the proxy's address,
+		// so one visitor's failed logins lock the console for all the others.
+		// Seen first: a list that leaves the real proxy out (or failed to
+		// parse) collapses clients exactly like an empty one.
+		c.Severity = SeverityWarn
+		c.DetailKey = "doctor.check.proxies.proxied"
+		c.FixHintKey = "doctor.check.proxies.hint"
+		c.FixAction = FixDocs
+	case len(r.cfg.Server.TrustedProxies) > 0:
+		c.Severity = SeverityOK
+		c.DetailKey = "doctor.check.proxies.ok"
+	default:
 		c.Severity = SeverityInfo
 		c.DetailKey = "doctor.check.proxies.unset"
 		c.FixHintKey = "doctor.check.proxies.hint"
 		c.FixAction = FixDocs
-	} else {
-		c.Severity = SeverityOK
-		c.DetailKey = "doctor.check.proxies.ok"
 	}
 	return c
 }
