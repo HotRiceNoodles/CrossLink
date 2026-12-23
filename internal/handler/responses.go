@@ -538,12 +538,12 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 			responsesError(c, http.StatusInternalServerError, "server_error", "failed to marshal response", "")
 			return
 		}
-		// Deliberately NOT bound to session affinity, unlike the 3A
-		// passthrough (noteIssuedResponse) and the 3B stream path
-		// (noteResponsesDataEvent): r is translator.OpenAIToResponses output —
-		// the upstream spoke chat/completions and returned no response id, so
-		// r.ID is synthesized here. Binding it would send a follow-up's
-		// previous_response_id to an upstream that never issued it.
+		// 3B synthesized ids are not upstream state; do not bind. r is
+		// translator.OpenAIToResponses output — the upstream spoke
+		// chat/completions and returned no response id — so r.ID was made here,
+		// and binding it would send a follow-up's previous_response_id to an
+		// upstream that never issued it. (The 3A passthrough and the stream
+		// path bind real ids: noteIssuedResponse / noteResponsesDataEvent.)
 		if h.applyResponsesOutputGuardrail(c, req, &body) {
 			return // blocked
 		}
@@ -947,6 +947,9 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		if len(chunk.Chunk.Choices) > 0 {
 			responsesContentOf(c).noteText(chunk.Chunk.Choices[0].Delta.Content)
 			responsesNoteStreamOutput(c, chunk.Chunk.Choices[0].Delta)
+			if responsesChunkWrote(chunk.Chunk.Choices[0].Delta) {
+				noteResponsesFirstToken(c)
+			}
 			invokedTools = append(invokedTools, streamToolCallNames(chunk.Chunk.Choices[0].Delta)...)
 		}
 		if len(chunk.Chunk.Choices) > 0 && chunk.Chunk.Choices[0].FinishReason != nil {
@@ -1215,6 +1218,11 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 	// wrote is output — text, reasoning, refusals, what went into a tool call.
 	if responsesTextDelta[ev.Type] || responsesArgumentsDelta[ev.Type] {
 		responsesOutputTallyOf(c).Add(ev.Delta)
+	}
+	// The clock of the time to first token starts with the first thing the
+	// model wrote; checked only until then.
+	if _, arrived := c.Get(responsesFirstTokenKey); !arrived && responsesFirstTokenEvent(ev.Type, payload) {
+		noteResponsesFirstToken(c)
 	}
 	if !peek.bound && ev.Type == "response.created" && ev.Response.ID != "" {
 		// Recorded as this key's: only it may continue the response.
@@ -1675,6 +1683,7 @@ func (h *ResponsesHandler) logSuccess(c *gin.Context, route *router.RouteResult,
 		PricingDetail:            datatypes.JSON(route.PricingDetail(inputTokens)),
 		StatusCode:               http.StatusOK,
 		LatencyMs:                latency,
+		FirstTokenMs:             responsesFirstTokenMs(c, start),
 		FallbackCount:            fallbackCount,
 		RetryCount:               retryCount,
 		Attempts:                 attempts,

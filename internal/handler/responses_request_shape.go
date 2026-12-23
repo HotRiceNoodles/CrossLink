@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	"time"
+
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/pkg/token"
 	"github.com/gin-gonic/gin"
@@ -25,7 +27,50 @@ func responsesWantsBackground(raw []byte) bool {
 const (
 	responsesInputEstimateKey = "responses_input_estimate"
 	responsesOutputTallyKey   = "responses_output_tally"
+	// responsesFirstTokenKey holds the moment the model's first output of a
+	// stream reached the gateway.
+	responsesFirstTokenKey = "responses_first_token_at"
 )
+
+// noteResponsesFirstToken records, once, that the model's first output of a
+// stream has arrived. It is the stream's time to first token — the usage
+// row's first_token_ms, as the chat and messages streams record theirs; the
+// endpoint recorded none, so the dashboards, DataLens and the resilience
+// matrix had nothing for the Responses protocol. The time is taken when the
+// output reaches the gateway, not the client: under a strict guardrail the
+// client receives the whole stream at its end, and a first-token time equal
+// to the latency would say nothing about the upstream.
+func noteResponsesFirstToken(c *gin.Context) {
+	if _, ok := c.Get(responsesFirstTokenKey); !ok {
+		c.Set(responsesFirstTokenKey, time.Now())
+	}
+}
+
+// responsesFirstTokenMs is the time from start to the model's first output of
+// the stream; 0 when none arrived, which the usage row carries as none.
+func responsesFirstTokenMs(c *gin.Context, start time.Time) int64 {
+	v, ok := c.Get(responsesFirstTokenKey)
+	if !ok {
+		return 0
+	}
+	at, _ := v.(time.Time)
+	return firstTokenMsValue(start, at)
+}
+
+// responsesChunkWrote reports whether a translated-stream delta carries
+// anything the model wrote — the chat stream's own rule for its first token:
+// reply text, reasoning, a tool call's name or arguments.
+func responsesChunkWrote(delta domain.OpenAIChunkDelta) bool {
+	if delta.Content != "" || delta.ReasoningContent != "" || delta.Reasoning != "" {
+		return true
+	}
+	for i := range delta.ToolCalls {
+		if delta.ToolCalls[i].Function.Name != "" || delta.ToolCalls[i].Function.Arguments != "" {
+			return true
+		}
+	}
+	return false
+}
 
 func responsesOutputTallyOf(c *gin.Context) *token.Tally {
 	v, ok := c.Get(responsesOutputTallyKey)

@@ -33,6 +33,23 @@ const (
 	renewNever  = time.Hour
 )
 
+// waitRenewed waits for a claim's renewal to set its marker's life again. A
+// fixed sleep is not enough on a loaded machine: the renewal goroutine needs
+// its turn and a store round trip, and under a full suite that took longer
+// than the test's tens of milliseconds (seen once, with two binaries being
+// built alongside).
+func waitRenewed(t *testing.T, mr *miniredis.Miniredis, key string) bool {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		renewed := mr.TTL(key) >= 100*time.Second
+		if renewed || time.Now().After(deadline) {
+			return renewed
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // TestIdempotency_TryAcquireExclusive verifies the processing marker admits
 // exactly one concurrent execution per (apiKeyID, key).
 func TestIdempotency_TryAcquireExclusive(t *testing.T) {
@@ -136,8 +153,7 @@ func TestIdempotency_MarkerOutlivesALongRequest(t *testing.T) {
 	for round := 0; round < 4; round++ {
 		mr.FastForward(110 * time.Second) // nearly the marker's whole life...
 		require.True(t, mr.Exists("idem:proc:1:slow"), "round %d: the marker is gone before its life is up", round)
-		time.Sleep(40 * time.Millisecond) // ...and the renewal has set it again
-		require.GreaterOrEqual(t, mr.TTL("idem:proc:1:slow"), 100*time.Second, "round %d: the marker was not renewed", round)
+		require.True(t, waitRenewed(t, mr, "idem:proc:1:slow"), "round %d: the marker was not renewed", round) // ...and the renewal sets it again
 	}
 	// More than seven minutes in: still held.
 	if _, ok := c.TryAcquire(ctx, 1, "slow"); ok {
@@ -213,8 +229,7 @@ func TestIdempotency_HeldClaimRenewsUntilReleased(t *testing.T) {
 	require.True(t, ok)
 	for round := 0; round < 3; round++ {
 		mr.FastForward(110 * time.Second)
-		time.Sleep(30 * time.Millisecond)
-		require.GreaterOrEqual(t, mr.TTL("idem:proc:1:slow"), 100*time.Second, "round %d: the marker was not renewed", round)
+		require.True(t, waitRenewed(t, mr, "idem:proc:1:slow"), "round %d: the marker was not renewed", round)
 	}
 	release()
 	require.False(t, mr.Exists("idem:proc:1:slow"))

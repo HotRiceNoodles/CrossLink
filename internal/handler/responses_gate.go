@@ -598,6 +598,37 @@ var responsesTextDelta = map[string]bool{
 	"response.code_interpreter_call_code.delta": true,
 }
 
+// responsesCallItems are the output items whose name the model chose: the
+// first token of a tool-only stream is the tool's name, as it is for chat.
+var responsesCallItems = map[string]bool{
+	"function_call":    true,
+	"custom_tool_call": true,
+	"mcp_call":         true,
+}
+
+// responsesFirstTokenEvent reports whether one passthrough-stream event
+// carries the first thing the model wrote: what the gate reads as the model's
+// text — reply, reasoning, a refusal, what went into a tool call — or, for a
+// call item being added, the name the model gave it. The bookkeeping events
+// before it (created, in_progress, empty parts) carry nothing.
+func responsesFirstTokenEvent(typ string, payload []byte) bool {
+	for _, leaf := range extractGateLeaves(typ, payload) {
+		if leaf.text != "" {
+			return true
+		}
+	}
+	if typ != "response.output_item.added" {
+		return false
+	}
+	var ev struct {
+		Item struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"item"`
+	}
+	return json.Unmarshal(payload, &ev) == nil && ev.Item.Name != "" && responsesCallItems[ev.Item.Type]
+}
+
 // extractGateLeaves collects the checkable text leaves of one Responses SSE
 // event. Delta events contribute their delta string keyed by item; the done
 // and terminal events contribute the complete texts they carry as per-event
