@@ -174,9 +174,9 @@ type CheckResponse struct {
 	// MaskedSpans carries the composed span replacements (byte offsets into
 	// the checked content) so protocol-aware callers can mask fields in place.
 	MaskedSpans []Span `json:"masked_spans,omitempty"`
-	// Truncated reports that the checked content exceeded maxCheckContent and
-	// only its prefix was inspected. A pass with Truncated=true is partial
-	// coverage, never a clean pass.
+	// Truncated reports that the checked content exceeded the inspection
+	// limit (inspectionLimitFor) and only its prefix was inspected. A pass
+	// with Truncated=true is partial coverage, never a clean pass.
 	Truncated bool `json:"truncated,omitempty"`
 	// Matched attributes every rule that actually participated in the
 	// decision (evaluated and matched, up to and including the rule that

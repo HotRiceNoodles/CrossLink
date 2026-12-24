@@ -200,8 +200,10 @@ func TestCodexRetestIdemReplayRejectsDecodedToolArgumentsWithoutReexec(t *testin
 func TestCodexRetestNonStreamSurfacesTruncatedFlag(t *testing.T) {
 	t.Parallel()
 	gin.SetMode(gin.TestMode)
-	db, gs := retestSetup(t, "keyword_filter", "log", `{"blocklist":["SECRET"]}`)
-	huge := strings.Repeat("x", 500001+10) // > maxCheckContent (500K runes)
+	// A regex keyword list keeps the base inspection limit (500K runes); a word
+	// list is a local scan and inspects up to 5M.
+	db, gs := retestSetup(t, "keyword_filter", "log", `{"blocklist":["SECRET"],"use_regex":true}`)
+	huge := strings.Repeat("x", 500001+10) // > the base inspection limit (500K runes)
 	p := &fakeNonStreamProvider{name: "retest", resp: &domain.OpenAIResponse{
 		Choices: []domain.OpenAIChoice{{Message: domain.OpenAIMessage{Role: "assistant", Content: huge}}},
 	}}

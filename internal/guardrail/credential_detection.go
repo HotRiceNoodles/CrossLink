@@ -167,6 +167,14 @@ func NewCredentialDetectionEngineFromConfig(raw json.RawMessage) (GuardrailEngin
 
 func (e *credentialDetectionEngine) Name() string { return e.name }
 
+// ScanCost: one regex pass per active pattern, about 2 ms per pattern per MB
+// (the built-in 26 run at 20 MB/s, BenchmarkInspection), over the text and at
+// most 4× its size in decoded copies — one unit per 32 patterns. Custom
+// patterns count like built-in ones.
+func (e *credentialDetectionEngine) ScanCost() int {
+	return max(1, (len(e.activePatterns)+credentialPatternsPerUnit-1)/credentialPatternsPerUnit)
+}
+
 func (e *credentialDetectionEngine) Check(_ context.Context, content string, _ Direction, _ string) (*GuardrailResult, error) {
 	processed := preprocessCredentialContent(content)
 

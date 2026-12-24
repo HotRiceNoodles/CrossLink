@@ -39,6 +39,9 @@ func NewLengthEngineFromConfig(raw json.RawMessage) (GuardrailEngine, error) {
 
 func (e *LengthEngine) Name() string { return e.name }
 
+// ScanCost: a rune count — the smallest unit there is.
+func (e *LengthEngine) ScanCost() int { return 1 }
+
 func (e *LengthEngine) Check(_ context.Context, content string, direction Direction, _ string) (*GuardrailResult, error) {
 	length := len([]rune(content))
 

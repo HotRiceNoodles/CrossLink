@@ -66,6 +66,18 @@ func NewKeywordEngineFromConfig(raw json.RawMessage) (GuardrailEngine, error) {
 
 func (e *KeywordEngine) Name() string { return e.name }
 
+// ScanCost: a word list is one strings.Index pass per word, about 0.4 ms per
+// word per MB with the default case-insensitive matching — one unit per 200
+// words. A regex list is 20× that per pattern (about 1 MB/s with the default
+// case-insensitive patterns, BenchmarkInspection): no cheap local scan, so it
+// reports 0 and keeps the base inspection limit.
+func (e *KeywordEngine) ScanCost() int {
+	if e.useRegex {
+		return 0
+	}
+	return max(1, (len(e.blocklist)+keywordWordsPerUnit-1)/keywordWordsPerUnit)
+}
+
 func (e *KeywordEngine) Check(_ context.Context, content string, _ Direction, _ string) (*GuardrailResult, error) {
 	spans, reason := e.matchSpans(content)
 	if len(spans) == 0 {

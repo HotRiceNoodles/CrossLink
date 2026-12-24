@@ -518,39 +518,6 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 		return &CheckResponse{Blocked: false}, nil
 	}
 
-	// Oversized content: either fail closed (reject) or inspect the prefix and
-	// flag the result as partial coverage. Never a silent clean pass.
-	truncated := false
-	if utf8.RuneCountInString(req.Content) > maxCheckContent {
-		if s.OversizeAction() == "reject" || s.StrictCoverage() || (s.StreamModeFor(ctx) == "strict" && req.Direction == DirectionResponse) {
-			s.emitEvent(ctx, GuardrailEvent{
-				EngineType: "guardrail_service",
-				Direction:  string(req.Direction),
-				Severity:   "high",
-				Action:     "blocked",
-				Reason:     fmt.Sprintf("content exceeds guardrail inspection limit (%d runes); oversize policy=reject", maxCheckContent),
-				Model:      req.Model,
-				APIKeyID:   req.APIKeyID,
-				TeamID:     req.TeamID,
-				OrgID:      req.OrgID,
-				Timestamp:  time.Now(),
-			})
-			return &CheckResponse{
-				Blocked:  true,
-				Action:   "block",
-				RuleName: "guardrail_oversize",
-				Reason:   fmt.Sprintf("content exceeds guardrail inspection limit (%d runes) and oversize policy is reject", maxCheckContent),
-			}, nil
-		}
-		runes := []rune(req.Content)
-		if req.Input == nil {
-			req.Input = PlainDetectionInput(req.Content)
-		}
-		req.Content = string(runes[:maxCheckContent])
-		truncated = true
-		s.emitEvent(ctx, GuardrailEvent{RuleName: "guardrail_partial_coverage", EngineType: "guardrail_service", Direction: string(req.Direction), Severity: "medium", Action: "log", Reason: "partial coverage: only the content prefix was inspected", Model: req.Model, APIKeyID: req.APIKeyID, TeamID: req.TeamID, OrgID: req.OrgID, Timestamp: time.Now()})
-	}
-
 	mc := s.getModelConfig(ctx, req.Model)
 	if mc != nil && !mc.Enabled {
 		return &CheckResponse{Blocked: false}, nil
@@ -588,6 +555,46 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 			}
 			rules = filtered
 		}
+	}
+
+	if len(rules) == 0 {
+		// Nothing is going to inspect the text: its size is not a verdict on it.
+		return &CheckResponse{Blocked: false}, nil
+	}
+
+	// Oversized content: either fail closed (reject) or inspect the prefix and
+	// flag the result as partial coverage. Never a silent clean pass. What is
+	// oversized depends on the engines about to run (inspectionLimitFor).
+	truncated := false
+	whole := req.Content // as sent, for the rule that judges its length
+	if limit := s.inspectionLimitFor(rules); utf8.RuneCountInString(req.Content) > limit {
+		if s.OversizeAction() == "reject" || s.StrictCoverage() || (s.StreamModeFor(ctx) == "strict" && req.Direction == DirectionResponse) {
+			s.emitEvent(ctx, GuardrailEvent{
+				EngineType: "guardrail_service",
+				Direction:  string(req.Direction),
+				Severity:   "high",
+				Action:     "blocked",
+				Reason:     fmt.Sprintf("content exceeds guardrail inspection limit (%d runes); oversize policy=reject", limit),
+				Model:      req.Model,
+				APIKeyID:   req.APIKeyID,
+				TeamID:     req.TeamID,
+				OrgID:      req.OrgID,
+				Timestamp:  time.Now(),
+			})
+			return &CheckResponse{
+				Blocked:  true,
+				Action:   "block",
+				RuleName: "guardrail_oversize",
+				Reason:   fmt.Sprintf("content exceeds guardrail inspection limit (%d runes) and oversize policy is reject", limit),
+			}, nil
+		}
+		runes := []rune(req.Content)
+		if req.Input == nil {
+			req.Input = PlainDetectionInput(req.Content)
+		}
+		req.Content = string(runes[:limit])
+		truncated = true
+		s.emitEvent(ctx, GuardrailEvent{RuleName: "guardrail_partial_coverage", EngineType: "guardrail_service", Direction: string(req.Direction), Severity: "medium", Action: "log", Reason: "partial coverage: only the content prefix was inspected", Model: req.Model, APIKeyID: req.APIKeyID, TeamID: req.TeamID, OrgID: req.OrgID, Timestamp: time.Now()})
 	}
 
 	sort.SliceStable(rules, func(i, j int) bool {
@@ -681,7 +688,15 @@ func (s *GuardrailService) Check(ctx context.Context, req *CheckRequest) (respon
 			continue
 		}
 
-		result, err := checkEngine(ctx, eng, req)
+		engineReq := req
+		if rule.Type == "content_length" {
+			// A length rule judges the text as sent, not the inspected prefix:
+			// handed the prefix it measured the prefix, and let a text longer
+			// than its own maximum through.
+			engineReq = &CheckRequest{Content: whole, Direction: req.Direction, Model: req.Model}
+		}
+
+		result, err := checkEngine(ctx, eng, engineReq)
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -950,8 +965,6 @@ func modelInFilter(model, filter string) bool {
 	}
 	return false
 }
-
-const maxCheckContent = 500000 // 500K runes
 
 func (s *GuardrailService) RefreshSettings(ctx context.Context) {
 	var settings []struct {
