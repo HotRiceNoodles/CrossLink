@@ -63,6 +63,14 @@ func main() {
 		os.Exit(code)
 	}
 
+	// `crosslink -partition-usage-logs` turns usage_logs into a table
+	// partitioned by month (partition.go) — for a table that held rows when
+	// migration 000150 ran. Dispatched the same way; the server is never
+	// started in this mode.
+	if handled, code := partitionUsageLogsCommand(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+
 	// -migrate-only: one-shot schema migration for the controlled Job flow
 	// (templates/kubernetes/migrate-job.yaml). Exit contract: 0 = migrations
 	// applied (or already up to date — idempotent), non-zero = failure. The

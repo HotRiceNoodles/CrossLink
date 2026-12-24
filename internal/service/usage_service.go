@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync/atomic"
+	"time"
 
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
@@ -114,6 +115,14 @@ type UsageEntry struct {
 	// Empty for legacy direct-Log callers (admin playground), which have no
 	// replay path and fall back to a one-shot UUID inside buildUsageLog.
 	EventID string
+	// EventTime is when the event happened, written to the row's created_at.
+	// It is fixed together with EventID and travels with it through the disk
+	// spool: usage_logs is partitioned by month on PostgreSQL, where the
+	// unique index is (event_id, created_at), so a replay is only recognised
+	// as the same event if it writes the same created_at. Zero on a spool
+	// line from before the time was recorded, and on a direct Log caller's
+	// entry; buildUsageLog then gives the entry the current time.
+	EventTime time.Time
 	// GinRequestID carries the gateway request id (the SAME id the budget
 	// reserve/settle markers and the request log line use). Persisted into
 	// usage_logs.request_id so a row is AUDITABLY joinable to its marks,
@@ -259,6 +268,13 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	if eventID == "" {
 		eventID = uuid.New().String()
 	}
+	// The row's created_at is the event's own time, so that every write of
+	// this entry carries the same one (see UsageEntry.EventTime). An entry
+	// that has none is given the current time, and keeps it: writing the same
+	// entry again writes the same created_at.
+	if entry.EventTime.IsZero() {
+		entry.EventTime = time.Now().UTC()
+	}
 	// Strings that come from a request header, a request body or an upstream
 	// answer are cut to their column on the way in (ledgerString): a value the
 	// database refuses would not be stored at all.
@@ -272,6 +288,7 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		OutputTokens:   entry.OutputTokens,
 		Cost:           upstreamCost,
 		BillableCost:   upstreamCost * mult,
+		CreatedAt:      entry.EventTime,
 		// Single-currency: the row currency is the deployment-wide fixed
 		// billing_currency (write-once), never a per-request choice.
 		Currency:                 settings.PlatformCurrency(),
@@ -413,21 +430,38 @@ func (s *UsageService) Log(ctx context.Context, entry *UsageEntry) {
 // durably stored. The usage spill replay relies on this ack — a row leaves
 // the spool only when this returns nil.
 func (s *UsageService) LogChecked(ctx context.Context, entry *UsageEntry) error {
-	log := buildUsageLog(entry)
+	kept, err := s.withoutStored(ctx, []*UsageEntry{entry})
+	if err != nil {
+		slog.Error("could not check whether the usage event is already stored", "error", err)
+		return err
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	log := buildUsageLog(kept[0])
 	if err := s.repo.Create(ctx, log); err != nil {
 		slog.Error("failed to write usage log", "error", err)
 		return err
 	}
-	s.countPricingVolume(ctx, entry)
+	s.countPricingVolume(ctx, kept[0])
 	return nil
 }
 
-// LogBatchChecked is LogChecked for a WAL replay round: one multi-values
-// INSERT (one commit/fsync) instead of one transaction per row. nil means
-// EVERY row in entries is durably present — conflict-noop rows count as
-// present (EventID unique index), which is exactly the spool's ack
+// LogBatchChecked is LogChecked for rows written together — a WAL replay
+// round, or live rows that piled up behind a busy usage pool: one
+// multi-values INSERT (one commit/fsync) instead of one transaction per row.
+// nil means EVERY row in entries is durably present — conflict-noop rows
+// count as present (EventID unique index), which is exactly the spool's ack
 // semantics. A non-nil error means the whole batch must stay in the WAL.
 func (s *UsageService) LogBatchChecked(ctx context.Context, entries []*UsageEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	entries, err := s.withoutStored(ctx, entries)
+	if err != nil {
+		slog.Error("could not check whether replayed usage events are already stored", "error", err)
+		return err
+	}
 	if len(entries) == 0 {
 		return nil
 	}
@@ -443,6 +477,40 @@ func (s *UsageService) LogBatchChecked(ctx context.Context, entries []*UsageEntr
 		s.countPricingVolume(ctx, e)
 	}
 	return nil
+}
+
+// withoutStored drops the entries an insert could not recognise as already
+// stored: an event with an id but no time of its own — a spool line from
+// before the time was recorded — would be written with a new created_at, and
+// on a partitioned usage_logs, whose unique index is (event_id, created_at),
+// that would be a second row of the same event. For those the table is asked
+// whether the row is there. Entries with a time of their own are left to the
+// index.
+//
+// An error means it is not known: the caller keeps the rows in the WAL for
+// the next round rather than risk writing one twice.
+func (s *UsageService) withoutStored(ctx context.Context, entries []*UsageEntry) ([]*UsageEntry, error) {
+	var ids []string
+	for _, e := range entries {
+		if e.EventID != "" && e.EventTime.IsZero() {
+			ids = append(ids, e.EventID)
+		}
+	}
+	if len(ids) == 0 {
+		return entries, nil
+	}
+	stored, err := s.repo.StoredEventIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]*UsageEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.EventID != "" && e.EventTime.IsZero() && stored[e.EventID] {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept, nil
 }
 
 // firstNonEmpty returns the first argument that is non-empty.

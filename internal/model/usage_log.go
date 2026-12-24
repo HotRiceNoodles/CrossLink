@@ -9,13 +9,22 @@ import (
 type UsageLog struct {
 	ID        int64  `gorm:"primaryKey" json:"id"`
 	RequestID string `gorm:"size:64;not null;index" json:"request_id"`
-	// EventID is the stable idempotency key of the billing event: minted once
-	// per UsageEntry at submit time and carried through the disk spool, so a
-	// replay of an already-committed row collides on the unique index and is
-	// ignored instead of double-billing (the ONLY accounting side effect of
-	// Log() is this row — budget numbers are derived from usage_logs). NULL
-	// for legacy rows written before the column existed; new rows always set it.
-	EventID    *string `gorm:"size:36;uniqueIndex" json:"event_id,omitempty"`
+	// EventID is one half of the idempotency key of the billing event: minted
+	// once per UsageEntry at submit time and carried through the disk spool,
+	// so a replay of an already-committed row collides on the unique index
+	// and is ignored instead of double-billing (the ONLY accounting side
+	// effect of Log() is this row — budget numbers are derived from
+	// usage_logs). NULL for legacy rows written before the column existed;
+	// new rows always set it.
+	//
+	// The other half is CreatedAt. On PostgreSQL usage_logs is partitioned by
+	// month (internal/usagepart), and a partitioned table's unique index has
+	// to carry the partition key: there the key is (event_id, created_at),
+	// which is why an event's time is fixed when the event is minted
+	// (UsageEntry.EventTime). A usage_logs that is still a plain table keeps
+	// the unique index on event_id alone, which is stricter and serves as
+	// well. Any unique index added to usage_logs has to include created_at.
+	EventID    *string `gorm:"size:36;uniqueIndex:idx_usage_logs_event_id_created_at,priority:1" json:"event_id,omitempty"`
 	APIKeyID   *int64  `gorm:"index" json:"api_key_id"`
 	ProviderID *int64  `gorm:"index" json:"provider_id"`
 	// ProviderAccountID is the plan-pool account that served the request
@@ -174,7 +183,7 @@ type UsageLog struct {
 	ProjectID     *int64    `gorm:"index:idx_usage_logs_project_id,where:project_id IS NOT NULL" json:"project_id,omitempty"`
 	ApplicationID *int64    `json:"application_id,omitempty"`
 	CostCenterID  *int64    `gorm:"index:idx_usage_logs_cost_center_id,where:cost_center_id IS NOT NULL" json:"cost_center_id,omitempty"`
-	CreatedAt     time.Time `gorm:"not null;index" json:"created_at"`
+	CreatedAt     time.Time `gorm:"not null;index;uniqueIndex:idx_usage_logs_event_id_created_at,priority:2" json:"created_at"`
 }
 
 func (UsageLog) TableName() string { return "usage_logs" }

@@ -40,27 +40,55 @@ func (r *UsageLogRepo) SumProjectTokens(ctx context.Context, projectID int64, si
 func (r *UsageLogRepo) Create(ctx context.Context, log *model.UsageLog) error {
 	if log.EventID != nil && *log.EventID != "" {
 		// Idempotent billing insert (F34): a replay of an already-committed
-		// event collides on the unique event_id index. DoNothing makes the
+		// event collides on the unique event index. DoNothing makes the
 		// duplicate a silent no-op (no error, RowsAffected 0) — the row is
 		// durably present either way, which is exactly the ack semantics the
 		// spool replay needs. This row is the ONLY accounting side effect of
 		// a usage event; budget figures are derived from usage_logs, so
 		// suppressing the duplicate suppresses the whole side effect.
-		return r.db.WithContext(ctx).Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "event_id"}},
-			DoNothing: true,
-		}).Create(log).Error
+		//
+		// No index is named (see idempotentConflict).
+		return r.db.WithContext(ctx).Clauses(idempotentConflict).Create(log).Error
 	}
 	return r.db.WithContext(ctx).Create(log).Error
 }
 
-// CreateBatch inserts a WAL replay round in ONE multi-values statement.
-// Per-row Create commits one transaction per row — under real load that is
-// one fsync round trip per row (~70-140ms measured through the gateway),
-// capping drain at ~10 rows/s; batching amortizes the commit so a 200-row
-// round costs one round trip. Rows without event_id (legacy) mint their UUID
-// in buildUsageLog; conflict-noop rows are durably present, so the batch is
-// all-or-nothing for ack purposes.
+// idempotentConflict makes an insert of an event that is already stored a
+// no-op. It names no index on purpose: on a plain usage_logs the unique
+// index is (event_id), on a partitioned one — what PostgreSQL installs are,
+// see internal/usagepart — it has to be (event_id, created_at). ON CONFLICT
+// DO NOTHING matches either.
+var idempotentConflict = clause.OnConflict{DoNothing: true}
+
+// StoredEventIDs reports which of the event ids already have a row. It is
+// for events that carry no time of their own: on a partitioned usage_logs
+// their key is (event_id, created_at), so an insert alone cannot tell a
+// replay from a new event.
+func (r *UsageLogRepo) StoredEventIDs(ctx context.Context, ids []string) (map[string]bool, error) {
+	stored := map[string]bool{}
+	if len(ids) == 0 {
+		return stored, nil
+	}
+	var found []string
+	err := r.db.WithContext(ctx).Model(&model.UsageLog{}).
+		Where("event_id IN ?", ids).Pluck("event_id", &found).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range found {
+		stored[id] = true
+	}
+	return stored, nil
+}
+
+// CreateBatch inserts a set of rows in ONE multi-values statement: a WAL
+// replay round, or billing rows that piled up behind a busy usage pool
+// (handler/usage_queue.go). Per-row Create commits one transaction per row —
+// under real load that is one fsync round trip per row (~70-140ms measured
+// through the gateway), capping drain at ~10 rows/s; batching amortizes the
+// commit so a 200-row set costs one round trip. Rows without event_id
+// (legacy) mint their UUID in buildUsageLog; conflict-noop rows are durably
+// present, so the batch is all-or-nothing for ack purposes.
 func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) error {
 	if len(logs) == 0 {
 		return nil
@@ -105,10 +133,7 @@ func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) 
 // mixed rows with and without upstream_status then stayed in the spill for good. One commit either
 // way, which is what the batching is for.
 func (r *UsageLogRepo) insertBatch(ctx context.Context, logs []*model.UsageLog, idempotent bool) error {
-	onConflict := clause.OnConflict{
-		Columns:   []clause.Column{{Name: "event_id"}},
-		DoNothing: true,
-	}
+	onConflict := idempotentConflict
 	db := r.db.WithContext(ctx)
 	if r.db.Dialector.Name() != "sqlite" {
 		if idempotent {
