@@ -131,14 +131,37 @@ func TestMCPAuth_AuthFailuresLockTheIPLikeTheGateway(t *testing.T) {
 	r := mcpLockedRouter(t, &mockKeyValidator{err: errNotADatabaseKey})
 
 	var got []int
-	for i := 0; i < 3; i++ {
-		got = append(got, serveLocked(t, r, "wrong-key").Code)
+	for _, key := range []string{"wrong-key-1", "wrong-key-2", "wrong-key-3"} {
+		got = append(got, serveLocked(t, r, key).Code)
 	}
 
-	// Two failures fill the limit; the third request is refused before the
-	// credential check.
+	// Two DIFFERENT wrong keys fill the limit; the third request is refused
+	// before the credential check.
 	if want := []int{http.StatusUnauthorized, http.StatusUnauthorized, http.StatusTooManyRequests}; got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("statuses = %v, want %v", got, want)
+	}
+}
+
+// One stale key is one credential, however often it is retried. It is
+// refused on its own after five tries, while a valid key from the same
+// address keeps working: the batch job still holding a revoked key no longer
+// takes the whole address down with it.
+func TestMCPAuth_OneStaleKeyDoesNotLockTheAddress(t *testing.T) {
+	r := mcpLockedRouter(t, &keyedValidator{valid: "good-key"})
+
+	var got []int
+	for i := 0; i < 5; i++ {
+		got = append(got, serveLocked(t, r, "revoked-key").Code)
+	}
+	got = append(got,
+		serveLocked(t, r, "revoked-key").Code,
+		serveLocked(t, r, "good-key").Code,
+	)
+	want := []int{401, 401, 401, 401, 401, 429, 200}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("statuses = %v, want %v", got, want)
+		}
 	}
 }
 

@@ -156,7 +156,8 @@ func rateLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, org
 		// Ensure gin.Engine.SetTrustedProxies() is set correctly to prevent IP spoofing
 		// that could bypass rate limits. When TrustedProxies is empty, ClientIP() uses
 		// the direct connection IP (RemoteAddr), which is safe.
-		limitKey := c.ClientIP()
+		// An IPv6 client counts under its /64 (rateLimitAddr).
+		limitKey := rateLimitAddr(c.ClientIP())
 		apiKey := GetAPIKeyFromContext(c)
 		if keyID, exists := c.Get("api_key_id"); exists {
 			if id, ok := keyID.(int64); ok && id > 0 {
@@ -438,7 +439,7 @@ func tpmLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgC
 
 		res := &tpmReservations{}
 		// WARNING: See RateLimit() comment about TrustedProxies and ClientIP().
-		tpmKey := c.ClientIP()
+		tpmKey := rateLimitAddr(c.ClientIP())
 		apiKey := GetAPIKeyFromContext(c)
 		if apiKey != nil && apiKey.TPMLimit > 0 {
 			limit = apiKey.TPMLimit
