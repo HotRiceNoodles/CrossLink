@@ -207,6 +207,11 @@ func ParseAndValidate(key string, raw json.RawMessage) (string, error) {
 		if err := checkRange(key, d, float64(v)); err != nil {
 			return "", err
 		}
+		if d.Validate != nil {
+			if err := d.Validate(v); err != nil {
+				return "", fmt.Errorf("%s: %s", key, err.Error())
+			}
+		}
 		return strconv.FormatInt(v, 10), nil
 	case TypeFloat:
 		var v float64

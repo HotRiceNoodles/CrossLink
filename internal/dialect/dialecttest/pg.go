@@ -23,6 +23,7 @@ import (
 
 	"github.com/crosslink/internal/dialect"
 	"github.com/crosslink/internal/dialect/pgscratch"
+	"github.com/golang-migrate/migrate/v4"
 	"gorm.io/gorm"
 )
 
@@ -100,6 +101,23 @@ func PG(t testing.TB, opts ...Option) *PGDB {
 		}
 	}
 	return &PGDB{DB: db, Dia: dia, Cfg: cfg, scratch: scratch}
+}
+
+// Migrator is golang-migrate over the repository's migration chain, aimed at
+// the scratch database: for a test that drives the chain to a version of its
+// own choosing instead of taking what PG applied — take PG(NoMigrate()) and
+// Migrator, then Migrate to a version, lay out rows, migrate on. It moves
+// the working directory to the repository root, so the calling test must not
+// be parallel.
+func (p *PGDB) Migrator(t testing.TB) *migrate.Migrate {
+	t.Helper()
+	t.Chdir(repoRoot(t))
+	m, err := migrate.New("file://migrations/postgres", p.URL())
+	if err != nil {
+		t.Fatalf("open the migration chain for %s: %v", p.scratch.Name, err)
+	}
+	t.Cleanup(func() { _, _ = m.Close() })
+	return m
 }
 
 // repoRoot is the nearest directory at or above the working one that holds

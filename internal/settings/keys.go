@@ -44,9 +44,10 @@ type KeyDef struct {
 	hasRange bool
 	Min      float64
 	Max      float64
-	// Validate optionally checks non-numeric shapes (e.g. duration strings,
-	// origins). Receives the parsed Go value (string, int, float64, bool,
-	// []string).
+	// Validate optionally checks what the range cannot: non-numeric shapes
+	// (duration strings, origins), or a gap in the allowed numbers (an int
+	// that is either 0 or at least some minimum). Receives the parsed Go
+	// value (string, int, float64, bool, []string).
 	Validate func(v any) error
 	// Normalize optionally canonicalizes a string value BEFORE validation and
 	// storage (billing_currency: " eur " → "EUR"), so that two spellings of
@@ -178,6 +179,21 @@ func writeOnce(d KeyDef) KeyDef {
 	return d
 }
 
+// rawLogsRetention is the raw usage-log retention in days: 0 keeps the rows
+// for good, anything else has to be at least the shortest retention that is
+// enforced. A value in between would be stored and then ignored, which is
+// worse than refusing it.
+func rawLogsRetention() KeyDef {
+	d := kRange(KeyDataLensRawLogs, TypeInt, SectionDataLens, 0, 0)
+	d.Validate = func(v any) error {
+		if days, _ := v.(int64); days != 0 && days < config.RawLogsMinRetentionDays {
+			return fmt.Errorf("must be 0 (keep the raw usage logs for good) or at least %d", config.RawLogsMinRetentionDays)
+		}
+		return nil
+	}
+	return d
+}
+
 // kEnum builds a string key restricted to the given values.
 func kEnum(name, section string, vals ...string) KeyDef {
 	d := k(name, TypeString, section)
@@ -253,7 +269,7 @@ var Registry = []KeyDef{
 	restart(k(KeyDataLensInterval, TypeString, SectionDataLens)),
 	restart(k(KeyDataLensLookback, TypeString, SectionDataLens)),
 	restart(kRange(KeyDataLensBackfill, TypeInt, SectionDataLens, 0, 0)),
-	kRange(KeyDataLensRawLogs, TypeInt, SectionDataLens, 0, 0),
+	rawLogsRetention(),
 	kRange(KeyDataLensHourly, TypeInt, SectionDataLens, 0, 0),
 	kRange(KeyDataLensDaily, TypeInt, SectionDataLens, 0, 0),
 	k(KeyDataLensFromName, TypeString, SectionDataLens),

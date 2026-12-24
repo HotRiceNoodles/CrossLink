@@ -737,7 +737,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// window on purpose: LoginRateLimit clears its counter on any 200, so
 	// sharing it with login let one captcha-issue call reset the failed-login
 	// counter (audit #4).
-	r.GET("/admin/api/auth/captcha/issue", middleware.AdminRateLimit(rdb, 30, time.Minute, "captcha_issue:"), admin.CaptchaIssueHandler(captchaGate, repos.UserRepo))
+	r.GET("/admin/api/auth/captcha/issue", middleware.AdminRateLimit(rdb, 30, time.Minute, "captcha_issue:"), admin.CaptchaIssueHandler(captchaGate, repos.UserRepo, rdb))
 	r.POST("/admin/api/auth/login", middleware.LoginRateLimit(rdb, 10, 15*time.Minute, "login"), admin.LoginHandler(repos.UserRepo, repos.TeamRepo, repos.RoleRepo, repos.OrgRepo, cfg.Admin, ext.Deps.AuditSvc, cryptoProvider, captchaGate, loginReadiness))
 	r.POST("/admin/api/auth/logout", admin.LogoutHandler(cfg.Admin, ext.Deps.AuditSvc, rdb))
 
@@ -1254,8 +1254,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// The maintenance method existed but had ZERO production callers — from
 	// 2027-01 inserts would pile into p_future with no warning. Dialects:
 	// pg/kingbase add partitions idempotently; sqlite's implementation is
-	// archive cleanup (harmless to call). usage_logs is renewed on the same
-	// schedule, when the operator has partitioned it (partitions.go).
+	// archive cleanup (harmless to call). usage_logs' months are renewed on
+	// the same schedule (partitions.go); on PostgreSQL the table is
+	// partitioned from the start.
 	go func() {
 		ensure := func() {
 			ctx, cancel := context.WithTimeout(appCtx, 2*time.Minute)
@@ -1264,7 +1265,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 				slog.Error("partition renewal failed (mcp_tool_call_logs) — inserts may fail when the horizon is reached", "error", err)
 			}
 			if err := renewUsageLogsPartitions(ctx, db, dia); err != nil {
-				slog.Error("partition renewal failed (usage_logs) — rows fall into the default partition once the horizon is reached", "error", err)
+				slog.Error("partition renewal failed (usage_logs) — rows of a month without a partition land in the default partition, where no month can be dropped whole", "error", err)
 			}
 		}
 		ensure()
@@ -1292,7 +1293,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 				var relkind string
 				db.Raw("SELECT relkind FROM pg_class WHERE relname = 'usage_logs'").Scan(&relkind)
 				if relkind != "p" {
-					slog.Warn("usage_logs is not partitioned. Run 'crosslink migrate-partition' to enable partitioning. DataLens aggregation will use unpartitioned table (slower).")
+					slog.Warn("usage_logs is not partitioned: run 'crosslink -partition-usage-logs' to partition it. Until then DataLens aggregation scans the whole table (slower) and raw_logs_days cannot drop a month.")
 				}
 			}
 			// Retention day counts hot-reload via runtime settings (interval /

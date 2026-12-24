@@ -565,10 +565,25 @@ type DataLensConfig struct {
 	FromAddr  string            `mapstructure:"from_address"`
 }
 
+// RawLogsMinRetentionDays is the shortest retention of raw usage logs that
+// is enforced (DataLensRetention.RawLogsDays).
+const RawLogsMinRetentionDays = 90
+
 type DataLensRetention struct {
+	// RawLogsDays is how long the raw usage_logs rows are kept. 0 — the
+	// default — keeps them for good: they are the financial audit trail, and
+	// everything that reads rows instead of aggregates (the usage pages, the
+	// routing statistics, the behaviour baseline, the pricing volume tiers)
+	// only sees the time it covers. A value has to be 0 or at least
+	// RawLogsMinRetentionDays, and only acts on a usage_logs that is
+	// partitioned by month: then every month that lies entirely before the
+	// retention is exported to ExportDir, checked, and dropped.
 	RawLogsDays int `mapstructure:"raw_logs_days"`
-	HourlyDays  int `mapstructure:"hourly_metrics_days"`
-	DailyDays   int `mapstructure:"daily_metrics_days"`
+	// ExportDir is where the rows of a dropped month are written first, as
+	// <month partition>.copy.gz. The gateway never deletes a copy.
+	ExportDir  string `mapstructure:"export_dir"`
+	HourlyDays int    `mapstructure:"hourly_metrics_days"`
+	DailyDays  int    `mapstructure:"daily_metrics_days"`
 }
 
 type DataLensAggConfig struct {
@@ -1046,7 +1061,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("crypto.mode", "standard")
 
 	v.SetDefault("datalens.enabled", true)
-	v.SetDefault("datalens.retention.raw_logs_days", 365)
+	v.SetDefault("datalens.retention.raw_logs_days", 0)
+	v.SetDefault("datalens.retention.export_dir", "data/usage-export")
 	v.SetDefault("datalens.retention.hourly_metrics_days", 90)
 	v.SetDefault("datalens.retention.daily_metrics_days", 730)
 	v.SetDefault("datalens.aggregation.interval", "1h")

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/crosslink/internal/dialect"
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
+	"github.com/crosslink/internal/usagepart"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -29,12 +31,18 @@ type DataLensAggregatorService struct {
 	backfillDays int
 	hourlyDays   int
 	dailyDays    int
-	rawLogsDays  int // informational only (U-14): raw usage_logs are never deleted
+	rawLogsDays  int    // raw usage-log retention in days; 0 keeps the rows for good
+	exportDir    string // where the rows of a month that is dropped are written first
+	// startedAt and retentionWarmup keep the raw-log retention out of the
+	// first warmup after a start (see enforceRawLogsRetention).
+	startedAt       time.Time
+	retentionWarmup time.Duration
 	// fullFoldFor is the day boundary (aggregateDaily's dayEnd) for which the
 	// full daily window was last folded; guarded by mu. See aggregateDaily.
 	fullFoldFor time.Time
-	// rawLogsWarned guards the one-shot U-14 honesty warning per process.
-	rawLogsWarned atomic.Bool
+	// retentionWarned guards the one-shot warnings about a raw-log retention
+	// that is set but cannot act.
+	retentionWarned atomic.Bool
 	// settings, when wired (SetRetentionProvider), supplies the retention
 	// day counts per cleanup cycle (hot-reload via PUT /system/config).
 	// nil ⇒ boot values. The interval/lookback/backfill remain boot-pinned.
@@ -72,8 +80,8 @@ func (s *DataLensAggregatorService) effRetention() (hourly, daily int) {
 	return s.hourlyDays, s.dailyDays
 }
 
-// effRawLogsDays returns the configured raw-log retention day count. It is
-// informational only (U-14): no code path deletes raw usage_logs.
+// effRawLogsDays returns the configured raw-log retention in day counts: 0
+// keeps the raw usage_logs rows for good.
 func (s *DataLensAggregatorService) effRawLogsDays() int {
 	if s.settings != nil {
 		return s.settings.DataLens().Retention.RawLogsDays
@@ -81,10 +89,18 @@ func (s *DataLensAggregatorService) effRawLogsDays() int {
 	return s.rawLogsDays
 }
 
-// rawLogsWarnSwap flips the one-shot warn flag, returning true exactly once
-// per process for the U-14 honesty log.
-func (s *DataLensAggregatorService) rawLogsWarnSwap(_ bool) bool {
-	return s.rawLogsWarned.CompareAndSwap(false, true)
+// effExportDir is where the rows of a dropped month are written first.
+func (s *DataLensAggregatorService) effExportDir() string {
+	if s.settings != nil {
+		return s.settings.DataLens().Retention.ExportDir
+	}
+	return s.exportDir
+}
+
+// retentionWarnSwap flips the one-shot warn flag, returning true exactly
+// once per process.
+func (s *DataLensAggregatorService) retentionWarnSwap(_ bool) bool {
+	return s.retentionWarned.CompareAndSwap(false, true)
 }
 
 func NewDataLensAggregatorService(db *gorm.DB, d dialect.Dialect, cfg config.DataLensConfig) *DataLensAggregatorService {
@@ -97,17 +113,25 @@ func NewDataLensAggregatorService(db *gorm.DB, d dialect.Dialect, cfg config.Dat
 		lookback = 3 * time.Hour
 	}
 	return &DataLensAggregatorService{
-		db:           db,
-		d:            d,
-		levels:       DefaultLevels(),
-		interval:     interval,
-		lookback:     lookback,
-		backfillDays: cfg.Agg.BackfillDays,
-		hourlyDays:   cfg.Retention.HourlyDays,
-		dailyDays:    cfg.Retention.DailyDays,
-		rawLogsDays:  cfg.Retention.RawLogsDays,
+		db:              db,
+		d:               d,
+		levels:          DefaultLevels(),
+		interval:        interval,
+		lookback:        lookback,
+		backfillDays:    cfg.Agg.BackfillDays,
+		hourlyDays:      cfg.Retention.HourlyDays,
+		dailyDays:       cfg.Retention.DailyDays,
+		rawLogsDays:     cfg.Retention.RawLogsDays,
+		exportDir:       cfg.Retention.ExportDir,
+		startedAt:       time.Now(),
+		retentionWarmup: max(interval, rawLogsRetentionWarmup),
 	}
 }
+
+// rawLogsRetentionWarmup is how long after a start the raw usage logs are
+// left alone even when their retention is set, and longer with a longer
+// aggregation interval.
+const rawLogsRetentionWarmup = 15 * time.Minute
 
 // Run starts the background aggregation loop. Blocks until ctx is cancelled.
 func (s *DataLensAggregatorService) Run(ctx context.Context) {
@@ -923,17 +947,56 @@ func (s *DataLensAggregatorService) backfill(ctx context.Context) {
 	slog.Info("datalens aggregator: backfill complete", "days", days)
 }
 
+// enforceRawLogsRetention applies raw_logs_days: every month partition of
+// usage_logs that lies entirely past the retention is exported, checked and
+// dropped. A retention that cannot act — below the minimum, no export
+// directory, or a usage_logs that is not partitioned by month — is said once
+// per process and is not an error: nothing was lost, and there is nothing
+// the next cycle could do differently. So is the first warmup after a start,
+// in which nothing is dropped at all.
+func (s *DataLensAggregatorService) enforceRawLogsRetention(ctx context.Context, days int) error {
+	// Not right after a start. An upgrade compares usage_logs' row count with
+	// the one taken just before the new process started; a month whose
+	// retention fell due in those minutes would show up there as rows lost.
+	// A later cycle drops it.
+	if time.Since(s.startedAt) < s.retentionWarmup {
+		return nil
+	}
+	if days < usagepart.MinRetentionDays {
+		if s.retentionWarnSwap(true) {
+			slog.Warn("datalens retention: raw_logs_days is set but below the minimum; raw usage logs are kept",
+				"raw_logs_days", days, "minimum", usagepart.MinRetentionDays)
+		}
+		return nil
+	}
+	if s.d == nil || s.d.PartitionSupport() != dialect.PartitionNative {
+		return nil
+	}
+	_, err := usagepart.EnforceRetention(ctx, s.db, time.Now(), days, s.effExportDir())
+	if errors.Is(err, usagepart.ErrNotPartitioned) || errors.Is(err, usagepart.ErrExportDir) {
+		if s.retentionWarnSwap(true) {
+			slog.Warn("datalens retention: raw_logs_days is set but no raw usage log is dropped", "raw_logs_days", days, "error", err)
+		}
+		return nil
+	}
+	return err
+}
+
 // cleanupRetentionPolicy removes stale pre-aggregated rows beyond the configured retention.
 func (s *DataLensAggregatorService) cleanupRetentionPolicy(ctx context.Context) error {
 	var firstErr error
 	hourlyDays, dailyDays := s.effRetention()
-	// U-14: raw_logs_days has no enforcement by design — usage_logs are the
-	// financial audit trail (billing/reconciliation), and DataLens aggregates
-	// are not billing-complete. Surface the truth once instead of letting
-	// operators believe old raw logs are being pruned. Enabling deletion is a
-	// pending product decision (partition DROP vs bounded batch delete).
-	if raw := s.effRawLogsDays(); raw > 0 && s.rawLogsWarnSwap(true) {
-		slog.Warn("datalens retention: raw_logs_days is configured but NOT enforced — raw usage_logs are never deleted (financial audit trail); see docs/deployment for the retention decision plan", "raw_logs_days", raw)
+	// Raw usage logs are kept for good unless a retention is set (U-14). Set,
+	// it acts on a usage_logs that is partitioned by month only: every month
+	// that lies entirely past the retention is exported, checked, then
+	// dropped (internal/usagepart).
+	if raw := s.effRawLogsDays(); raw > 0 {
+		if err := s.enforceRawLogsRetention(ctx, raw); err != nil {
+			slog.Warn("datalens aggregator: raw usage-log retention failed", "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
 	if hourlyDays > 0 {
 		cutoff := time.Now().UTC().AddDate(0, 0, -hourlyDays)

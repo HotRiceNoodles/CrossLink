@@ -262,7 +262,14 @@ mcp:
 # datalens:
 #   enabled: true
 #   retention:
-#     raw_logs_days: 365           # Days to keep raw usage logs
+#     raw_logs_days: 0             # Days to keep raw usage logs. 0 = for good (the
+#                                  # default). Anything else must be at least 90, and
+#                                  # only acts while usage_logs is partitioned by
+#                                  # month (it is, on PostgreSQL): a month entirely
+#                                  # past the retention is exported to export_dir,
+#                                  # checked, then dropped
+#     export_dir: data/usage-export # Where the rows of a dropped month are written
+#                                  # first, as usage_logs_YYYY_MM.copy.gz
 #     hourly_metrics_days: 90      # Days to keep hourly aggregates
 #     daily_metrics_days: 730      # Days to keep daily aggregates
 #   aggregation:
