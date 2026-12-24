@@ -84,7 +84,11 @@ func TestPostgresPruneDefaultOrgMembersMigration(t *testing.T) {
 
 	already := queryDefault(uAlreadyRemoved)
 	require.NotNil(t, already.DeletedAt)
-	assert.WithinDuration(t, priorDeletedAt, *already.DeletedAt, time.Second, "existing soft-delete timestamp is not overwritten")
+	// deleted_at is a timestamp without a time zone: it keeps the clock time
+	// it was written with, and the session's zone is attached when it is read
+	// back. The clock time is what must not have changed.
+	const clock = "2006-01-02 15:04:05"
+	assert.Equal(t, priorDeletedAt.Format(clock), already.DeletedAt.Format(clock), "existing soft-delete timestamp is not overwritten")
 
 	// Active membership in acme is untouched.
 	var acmeActive int64

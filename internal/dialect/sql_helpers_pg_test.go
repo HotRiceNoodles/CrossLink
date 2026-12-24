@@ -33,8 +33,16 @@ func insertPGUsageLog(t *testing.T, db *gorm.DB, ts time.Time, cost float64) {
 	require.NoError(t, err)
 }
 
+// date_trunc cuts created_at at the granularity in the session's time zone
+// and returns the clock time it cut to — so the bucket to expect is the row's
+// own time in that zone, whatever the zone is.
 func TestPostgres_SQLHelpers_DateTrunc(t *testing.T) {
 	db, dia := setupPGTestDB(t)
+
+	var zone string
+	require.NoError(t, db.Raw("SHOW TimeZone").Scan(&zone).Error)
+	loc, err := time.LoadLocation(zone)
+	require.NoError(t, err)
 
 	ts := time.Date(2026, 6, 15, 14, 30, 0, 0, time.UTC)
 	insertPGUsageLog(t, db, ts, 0.05)
@@ -42,10 +50,14 @@ func TestPostgres_SQLHelpers_DateTrunc(t *testing.T) {
 	tests := []struct {
 		name        string
 		granularity string
-		want        string
+		cut         func(time.Time) time.Time
 	}{
-		{"day", "day", "2026-06-15T00:00:00Z"},
-		{"hour", "hour", "2026-06-15T14:00:00Z"},
+		{"day", "day", func(t time.Time) time.Time {
+			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+		}},
+		{"hour", "hour", func(t time.Time) time.Time {
+			return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, t.Location())
+		}},
 	}
 
 	for _, tt := range tests {
@@ -54,7 +66,8 @@ func TestPostgres_SQLHelpers_DateTrunc(t *testing.T) {
 			var result time.Time
 			err := db.Raw(fmt.Sprintf("SELECT %s FROM usage_logs LIMIT 1", expr)).Scan(&result).Error
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, result.UTC().Format(time.RFC3339))
+			want := tt.cut(ts.In(loc))
+			assert.True(t, result.Equal(want), "got %s, want %s (session zone %s)", result, want, zone)
 		})
 	}
 }

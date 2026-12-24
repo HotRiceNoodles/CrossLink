@@ -44,8 +44,13 @@ func resolveErrorStatus(err error) int {
 // upstream cause detail (which may embed provider internals); the detailed
 // cause stays in server logs and usage_logs via logRequestStageError. The
 // zone-refusal message names neither the providers filtered out nor the rule
-// that pinned the zone — routing internals stay server-side.
+// that pinned the zone — routing internals stay server-side. A key problem
+// is named as such: "retry later" would send the client round in circles
+// until the operator restores the key.
 func resolveErrorMessage(err error) string {
+	if errors.Is(err, router.ErrSecretUnopenable) {
+		return "model temporarily unavailable: the stored credentials of its providers cannot be opened on this gateway; contact the operator"
+	}
 	if errors.Is(err, router.ErrNoActiveProvider) {
 		return "model temporarily unavailable: all provider routes are circuit-open or disabled; retry later"
 	}

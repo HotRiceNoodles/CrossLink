@@ -175,34 +175,37 @@ func submitUsage(fn func()) {
 // merely hands the row to the replay loop.
 const usageWriteTimeout = 30 * time.Second
 
-// runUsageTask persists one billing row. walHeld reports whether THIS event
-// was durably written to the WAL before enqueue — on DB failure the row is
-// only safe when walHeld is true (replay owns it); otherwise it is a real,
-// counted loss (acceptance round 2: the first version checked the spool
-// pointer, which is wrong when the WAL write itself failed at cap/disk).
-func runUsageTask(log usageEntryLogger, entry *service.UsageEntry, walHeld bool) {
+// runUsageTask persists one billing row and reports whether the row is now
+// held somewhere durable: the database, or the emergency WAL.
+// walHeld reports whether THIS event was durably written to the WAL before
+// enqueue — on DB failure the row is only safe when walHeld is true (replay
+// owns it); otherwise it is a real, counted loss (acceptance round 2: the
+// first version checked the spool pointer, which is wrong when the WAL write
+// itself failed at cap/disk).
+func runUsageTask(log usageEntryLogger, entry *service.UsageEntry, walHeld bool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), usageWriteTimeout)
 	defer cancel()
 	if err := log.LogChecked(ctx, entry); err != nil {
 		if !walHeld {
 			if emergencyHold(entry) {
-				return
+				return true
 			}
 			usageRowsLostTotal.Inc()
 			billingintegrity.ReportLoss("db write failed; event not WAL-backed", entry.EventID)
 			slog.Error("usage row LOST: db write failed and this event was NOT WAL-backed",
 				"event_id", entry.EventID, "error", err)
-			return
+			return false
 		}
 		slog.Warn("usage db write failed; event stays in WAL for replay",
 			"event_id", entry.EventID, "error", err)
-		return
+		return false
 	}
 	// Committed: ack-driven compaction strips the WAL line soon (2s ticker /
 	// threshold) — the WAL plateaus under sustained load instead of waiting
 	// for the 30s replay.
 	usageSpool.Ack(entry.EventID)
 	billingintegrity.ReportDurableSuccess()
+	return true
 }
 
 // submitUsageEntry submits one billing row. Protocol (acceptance rounds
@@ -223,6 +226,12 @@ func submitUsageEntryFunc(log usageEntryLogger, entry *service.UsageEntry, prepa
 	if entry.EventID == "" {
 		entry.EventID = uuid.New().String()
 	}
+	// The event's time is fixed here, together with its id, and travels with
+	// it through the WAL: it becomes the row's created_at, which is half of
+	// the idempotency key on a partitioned usage_logs.
+	if entry.EventTime.IsZero() {
+		entry.EventTime = time.Now().UTC()
+	}
 	walHeld := usageSpool.Write(entry)
 	if !walHeld && usageSpool != nil {
 		// WAL armed but could not take the event (cap/disk). Reliable
@@ -242,6 +251,10 @@ func submitUsageEntryFunc(log usageEntryLogger, entry *service.UsageEntry, prepa
 			return
 		}
 		billingintegrity.ReportDurableSuccess()
+		return
+	}
+	if ql, ok := log.(usageQueueLogger); ok && UsageWorkers != nil {
+		submitUsageQueued(ql, entry, walHeld)
 		return
 	}
 	fn := func() { runUsageTask(log, entry, walHeld) }
