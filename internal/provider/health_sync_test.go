@@ -241,6 +241,17 @@ func (f *syncFleet) join(t *testing.T) (*HealthTracker, *CircuitSync) {
 	s := NewCircuitSync(rdb, h)
 	h.SetPeer(s)
 	go s.Start(f.ctx)
+	// Pub/Sub replays nothing: a transition published before this replica's
+	// subscription is live is never delivered. Joining used to return as
+	// soon as Start was SCHEDULED, so under load the first record of a test
+	// could be published into a subscription that did not exist yet, and
+	// the other replica only learned of it at the resync — past waitFor's
+	// 3s (flaked as "replica B never saw the circuit open").
+	select {
+	case <-s.Ready():
+	case <-time.After(5 * time.Second):
+		t.Fatal("replica's circuit subscription never became ready")
+	}
 	return h, s
 }
 
@@ -266,12 +277,17 @@ func TestCircuitSync_ReplicasShareCircuitState(t *testing.T) {
 		return false
 	})
 
-	// A third replica, started now, reads where the fleet is.
+	// A third replica, started now, reads where the fleet is — on its own.
+	// A replica that scaled out knowing nothing would treat every circuit as
+	// closed and send traffic at an upstream the rest of the fleet already
+	// knows is down, until its own failures add up. join waits for Ready,
+	// which Start closes only after the subscription is live and the fleet's
+	// circuits have been read, so by here C already knows.
 	c, sc := f.join(t)
-	assert.True(t, c.IsHealthy("p"), "nothing known yet")
-	require.Equal(t, 1, sc.Load(f.ctx))
 	assert.False(t, c.IsHealthy("p"), "a replica that just scaled out starts where the fleet is")
 	assert.Contains(t, c.OpenCircuitDescription("p", ""), "boom")
+	// Reading again is a no-op: the circuit is already adopted, not counted twice.
+	assert.Equal(t, 1, sc.Load(f.ctx))
 
 	// A close on B closes it everywhere.
 	f.b.ForceClear("p", "")

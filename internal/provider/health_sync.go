@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -178,6 +179,14 @@ type CircuitSync struct {
 	queue      chan CircuitEvent
 	ctx        context.Context
 	cancel     context.CancelFunc
+	// ready is closed once the subscription is live and the fleet's current
+	// circuits have been read. Pub/Sub replays nothing: a transition
+	// published before the subscription exists is never delivered, so a
+	// replica that reports or adopts state before this has happened can miss
+	// it until the next resync (a minute later). Callers that need that
+	// guarantee wait on Ready.
+	ready     chan struct{}
+	readyOnce sync.Once
 }
 
 func NewCircuitSync(rdb *redis.Client, health *HealthTracker) *CircuitSync {
@@ -186,6 +195,7 @@ func NewCircuitSync(rdb *redis.Client, health *HealthTracker) *CircuitSync {
 		health:     health,
 		instanceID: uuid.New().String(),
 		queue:      make(chan CircuitEvent, circuitOfferQueue),
+		ready:      make(chan struct{}),
 	}
 }
 
@@ -279,6 +289,12 @@ func (s *CircuitSync) Load(ctx context.Context) int {
 	return n
 }
 
+// Ready reports when this replica's subscription is live and it has read the
+// fleet's circuits (or failed to, if Redis is unreachable — ready still
+// closes, so a caller never blocks on an outage). It returns nil when Start
+// has not been called yet.
+func (s *CircuitSync) Ready() <-chan struct{} { return s.ready }
+
 // Start runs the publisher and the subscriber until ctx ends. It blocks.
 func (s *CircuitSync) Start(ctx context.Context) {
 	s.ctx, s.cancel = context.WithCancel(ctx)
@@ -286,7 +302,14 @@ func (s *CircuitSync) Start(ctx context.Context) {
 
 	sub := s.rdb.Subscribe(s.ctx, CircuitSyncChannel)
 	defer func() { _ = sub.Close() }()
-	ch := sub.Channel()
+	// ChannelWithSubscriptions, not Channel: this replica must not report
+	// itself ready, or read the fleet, before its subscription is live —
+	// Pub/Sub replays nothing, so a transition published earlier is missed
+	// until the next resync. The subscription confirmation arrives ON this
+	// channel as a Subscription message. (Receive* cannot be used for this:
+	// it shares command state with the channel and corrupts delivery.)
+	ch := sub.ChannelWithSubscriptions(redis.WithChannelSize(100))
+	subscribed := make(chan struct{})
 	go func() {
 		for {
 			select {
@@ -296,10 +319,36 @@ func (s *CircuitSync) Start(ctx context.Context) {
 				if !ok {
 					return
 				}
-				s.hear(msg)
+				switch m := msg.(type) {
+				case *redis.Subscription:
+					// Count < 1 is an unsubscribe confirmation (or a
+					// re-subscription in progress) — not "live".
+					if m.Count >= 1 {
+						select {
+						case <-subscribed:
+						default:
+							close(subscribed)
+						}
+					}
+				case *redis.Message:
+					s.hear(m)
+				}
 			}
 		}
 	}()
+	// Order matters: the subscription is live BEFORE the fleet's circuits
+	// are read, and both before this replica is ready. A transition published
+	// between the two then lands in at least one of them.
+	select {
+	case <-subscribed:
+		s.Load(s.ctx)
+	case <-time.After(circuitRedisTimeout):
+		// Redis unreachable: nothing is shared, never a request lost. The
+		// caller's own tracker still governs its requests, and the resync
+		// ticker keeps trying to read the fleet.
+		slog.Warn("circuit_sync: subscription not confirmed; circuit state is not shared until it is")
+	}
+	s.readyOnce.Do(func() { close(s.ready) })
 	slog.Info("circuit_sync: sharing circuit state", "channel", CircuitSyncChannel, "instance_id", s.instanceID)
 
 	ticker := time.NewTicker(circuitResyncEvery)
