@@ -38,6 +38,13 @@ var ErrResolveDegraded = errors.New("resolve degraded")
 // nature — clients should retry, like ErrResolveDegraded.
 var ErrResolveContention = errors.New("resolve contention")
 
+// ErrSecretUnopenable rides on an ErrNoActiveProvider when every route of a
+// model was left out because its stored key could not be opened with the
+// active encryption key: the same 503 class, but not a condition a retry
+// cures — the operator has to restore the key. It lets the handler tell the
+// two apart.
+var ErrSecretUnopenable = errors.New("stored provider secret cannot be opened")
+
 type Resolver struct {
 	registry       *provider.Registry
 	repo           ProviderModelRepo
@@ -939,16 +946,25 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 		return nil, fmt.Errorf("%w for model: %s", ErrNoActiveProvider, modelName)
 	}
 
-	// Resolve secrets in route candidates
+	// Resolve secrets in route candidates. A candidate whose stored key
+	// cannot be opened is LEFT OUT of the plan, not carried unresolved: its
+	// ciphertext would travel upstream as the credential, turning a local
+	// key problem into upstream auth failures and handing the stored blob
+	// to whoever sits at the far end. prepareAccount drops such an account
+	// the same way.
 	if r.secretResolver != nil {
+		kept := routeCandidates[:0]
+		leftOut := 0
 		for i := range routeCandidates {
-			rc := &routeCandidates[i]
+			rc := routeCandidates[i]
 			if rc.ProviderRow == nil || rc.ProviderRow.APIKey == "" {
+				kept = append(kept, rc)
 				continue
 			}
 			resolved, err := r.secretResolver.Resolve(ctx, rc.ProviderRow.APIKey)
 			if err != nil {
-				slog.Error("secret resolution failed, skipping provider", "provider", rc.ProviderRow.Name, "error", err)
+				slog.Error("secret resolution failed, leaving provider out", "provider", rc.ProviderRow.Name, "error", err)
+				leftOut++
 				continue
 			}
 			providerCopy := *rc.ProviderRow
@@ -963,7 +979,13 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 				}
 			}
 			rc.ProviderRow = &providerCopy
+			kept = append(kept, rc)
 		}
+		if len(kept) == 0 {
+			return nil, fmt.Errorf("%w (%w) for model: %s: %d provider(s) left out, restore the key the data was written with (CL_ENCRYPTION_KEY, or the previous key in CL_PREVIOUS_ENCRYPTION_KEY)",
+				ErrNoActiveProvider, ErrSecretUnopenable, modelName, leftOut)
+		}
+		routeCandidates = kept
 	}
 
 	return &routePlan{candidates: routeCandidates, strategyName: strategyName, wildcardOnly: !exact}, nil

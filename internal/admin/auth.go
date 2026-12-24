@@ -463,8 +463,11 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 		// --- Captcha gate: when enabled, credentials are only checked after
 		// the captcha is satisfied (solved this request or trust-waived). An
 		// unsatisfied gate returns captcha_required uniformly — never revealing
-		// whether the username exists (anti-enumeration). ---
-		if gate != nil && gate.Enabled() {
+		// whether the username exists (anti-enumeration). The gate also closes
+		// for one account whose password is being guessed from many addresses
+		// at once (loginUnderStepUp), with the switch off for everyone else. ---
+		stepUp := loginUnderStepUp(c, gate, input.Username)
+		if gate != nil && (gate.Enabled() || stepUp) {
 			satisfied := false
 			if input.CaptchaID != "" {
 				pass, _ := gate.Verify(c.Request.Context(), input.CaptchaID, ip, input.CaptchaAnswer)
@@ -573,8 +576,9 @@ func LoginHandler(userRepo *repository.UserRepo, teamRepo *repository.TeamRepo, 
 		// Set httpOnly cookie
 		c.SetCookie("admin_token", result.Token, cfg.TokenExpiry*3600, "/", "", middleware.CookieSecure(c), true)
 
-		// Set device-memory trust cookie so future logins skip the captcha.
-		if gate != nil && gate.Enabled() {
+		// Set device-memory trust cookie so future logins skip the captcha —
+		// also for a device that cleared the step-up.
+		if gate != nil && (gate.Enabled() || stepUp) {
 			if trust := gate.IssueTrustCookie(user.ID, ip); trust != "" {
 				maxAge := 0
 				if d := gate.TrustMaxAgeSeconds(); d > 0 {
@@ -912,7 +916,8 @@ func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService, rdb *
 
 // CaptchaIssueHandler issues a fresh CAPTCHA challenge. Public (pre-auth).
 // Responses:
-//   - 404 captcha_disabled      — gate off
+//   - 404 captcha_disabled      — gate off, and the account named is not
+//     being asked for one either (loginUnderStepUpFor)
 //   - 200 {"data":{"trusted":true}} — device already trusted (valid trust
 //
 // cookie); client should NOT render the slider
@@ -925,14 +930,14 @@ func LogoutHandler(cfg config.AdminConfig, auditSvc *service.AuditService, rdb *
 // device was trusted, never rendered. Without a username the cookie alone
 // decides, as before. The answer is the same for an unknown username and for
 // another user's, so nothing here enumerates accounts.
-func CaptchaIssueHandler(gate *captcha.Gate, userRepo *repository.UserRepo) gin.HandlerFunc {
+func CaptchaIssueHandler(gate *captcha.Gate, userRepo *repository.UserRepo, rdb *redis.Client) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if gate == nil || !gate.Enabled() {
+		username := strings.TrimSpace(c.Query("username"))
+		if gate == nil || (!gate.Enabled() && !loginUnderStepUpFor(gate, rdb, username)) {
 			errorResp(c, http.StatusNotFound, "captcha_disabled", "captcha disabled")
 			return
 		}
 		trustCookie, _ := c.Cookie(captcha.TrustCookieName)
-		username := strings.TrimSpace(c.Query("username"))
 		trusted := false
 		if username == "" || userRepo == nil {
 			trusted = gate.HasValidTrust(trustCookie, c.ClientIP())

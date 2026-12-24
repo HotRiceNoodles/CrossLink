@@ -173,7 +173,7 @@ func TestCaptchaIssueHandler_TrustIsBoundToTheNamedUser(t *testing.T) {
 	issue := func(query string, cookie *http.Cookie) map[string]any {
 		t.Helper()
 		r := gin.New()
-		r.GET("/admin/api/auth/captcha/issue", CaptchaIssueHandler(gate, repository.NewUserRepo(db)))
+		r.GET("/admin/api/auth/captcha/issue", CaptchaIssueHandler(gate, repository.NewUserRepo(db), nil))
 		req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/captcha/issue"+query, nil)
 		req.RemoteAddr = "192.0.2.10:1234"
 		if cookie != nil {

@@ -212,24 +212,33 @@ func AuthenticateAPIKey(c *gin.Context, cfg KeyAuthConfig) KeyAuthOutcome {
 		return KeyAuthOutcome{Status: KeyAuthOKConfig}
 	}
 
-	RecordAuthFailure(cfg.RDB, c.ClientIP(), 15*time.Minute, "")
+	RecordAuthFailure(cfg.RDB, c.ClientIP(), apiKey, 15*time.Minute, "")
 	return KeyAuthOutcome{Status: KeyAuthInvalid}
 }
 
-// clearAuthFailuresAfterSuccess resets the address's auth-failure counter
-// once a request authenticated. The Redis DEL goes out only when there is a
-// counter to delete: the limiter reads it on the way in, and for an address
+// clearAuthFailuresAfterSuccess forgets, once a request authenticated, the
+// credentials its address had rejected and the count of the credential that
+// just succeeded. The Redis DEL goes out only when there is something to
+// delete: the limiter read both counts on the way in, and for an address
 // without failures — nearly every request — that read already said there is
 // none. When it could not read (no Redis, a Redis error) the DEL is sent as
 // it always was.
 func clearAuthFailuresAfterSuccess(c *gin.Context, rdb *redis.Client) {
-	ip := c.ClientIP()
-	authFailFallback.clear(ip)
-	if rdb == nil {
+	addr := rateLimitAddr(c.ClientIP())
+	authFailFallback.clear(addr)
+	var keys []string
+	if recorded, known := c.Get(ctxAuthFailCounter); !known || recorded.(bool) {
+		keys = append(keys, authFailBadKey("", addr))
+	}
+	if credential := extractAPIKey(c); credential != "" {
+		digest := credentialDigest(credential)
+		if n, known := c.Get(ctxAuthFailPair); known && n.(int) > 0 {
+			authFailFallback.clear(authFailPairFallbackKey("", addr, digest))
+			keys = append(keys, authFailCredKey("", addr, digest))
+		}
+	}
+	if rdb == nil || len(keys) == 0 {
 		return
 	}
-	if seen, known := c.Get(ctxAuthFailCounter); known && !seen.(bool) {
-		return
-	}
-	rdb.Del(context.Background(), authFailKey("", ip))
+	rdb.Del(context.Background(), keys...)
 }

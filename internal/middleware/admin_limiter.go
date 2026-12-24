@@ -18,7 +18,7 @@ func AdminRateLimit(rdb *redis.Client, rpm int, window time.Duration, keyPrefix 
 			return
 		}
 
-		limitKey := c.ClientIP()
+		limitKey := rateLimitAddr(c.ClientIP())
 		if userID, exists := c.Get("user_id"); exists {
 			if id, ok := userID.(int64); ok && id > 0 {
 				limitKey = fmt.Sprintf("admin:%d", id)

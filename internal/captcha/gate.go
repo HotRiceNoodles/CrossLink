@@ -81,6 +81,13 @@ func (g *Gate) Enabled() bool {
 	return cfg.Enabled && g.provider != nil
 }
 
+// Available reports whether a provider is configured, whatever the switch
+// says: with the gate off for everyone, a login can still be asked for a
+// captcha on its own (see the login handler's step-up).
+func (g *Gate) Available() bool {
+	return g != nil && g.provider != nil
+}
+
 // TrustMaxAgeSeconds returns the device-cookie lifetime in seconds (0 = session cookie).
 func (g *Gate) TrustMaxAgeSeconds() int {
 	cfg := g.config()

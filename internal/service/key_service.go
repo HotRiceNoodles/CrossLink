@@ -16,6 +16,7 @@ import (
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
 	"github.com/redis/go-redis/v9"
+	"github.com/tjfoc/gmsm/sm3"
 	"gorm.io/gorm"
 )
 
@@ -219,6 +220,21 @@ func (s *KeyService) CreateWith(ctx context.Context, input *CreateKeyInput, extr
 	return result, nil
 }
 
+// keyHashUnderOtherMode is the hash a raw key was stored under if the mode
+// that issued it is not the active one. Keys are hashed with the algorithm
+// of their issuing mode — SM3 under GM, SHA-256 under standard — and the raw
+// key is not kept, so a deployment that switched modes (either way) finds
+// its older keys only through this.
+func (s *KeyService) keyHashUnderOtherMode(rawKey string) string {
+	if s.crypto.Algorithms().Hash != crypto.AlgoSM3 {
+		h := sm3.New()
+		h.Write([]byte(rawKey))
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	sum := sha256.Sum256([]byte(rawKey))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *KeyService) Validate(ctx context.Context, rawKey string) (*model.APIKey, error) {
 	keyHash := s.crypto.HashHex([]byte(rawKey))
 
@@ -251,7 +267,7 @@ func (s *KeyService) Validate(ctx context.Context, rawKey string) (*model.APIKey
 	key, err := s.hashRepo.GetKeyByHash(lctx, keyHash)
 	// ctxErr is sampled BEFORE cancel(): cancel() itself plants Canceled,
 	// which would misclassify a genuine in-bound miss as an outage (503)
-	// and make the legacy SM3->SHA256 fallback unreachable.
+	// and make the lookup under the other mode's hash unreachable.
 	ctxErr := lctx.Err()
 	cancel()
 	if err != nil {
@@ -265,24 +281,19 @@ func (s *KeyService) Validate(ctx context.Context, rawKey string) (*model.APIKey
 			// Infrastructure failure (repo/connection error), NOT a bad key.
 			return nil, fmt.Errorf("%w: lookup key by hash: %v", ErrAuthUnavailable, err)
 		}
-		// Fallback: try SHA-256 for legacy keys when in GM mode
-		if s.crypto.Algorithms().Hash == crypto.AlgoSM3 {
-			legacyHash := sha256.Sum256([]byte(rawKey))
-			sha256Hex := hex.EncodeToString(legacyHash[:])
-			lctx2, cancel2 := s.lookupCtx(ctx)
-			key, err = s.hashRepo.GetKeyByHash(lctx2, sha256Hex)
-			ctxErr2 := lctx2.Err()
-			cancel2()
-			if err != nil {
-				if ctxErr2 == nil && errors.Is(err, repository.ErrHashNotFound) {
-					s.cacheNegative(ctx, keyHash)
-					return nil, repository.ErrKeyNotFound
-				}
-				return nil, fmt.Errorf("%w: lookup key by hash (legacy): %v", ErrAuthUnavailable, err)
+		// Not under the active hash: look under the other mode's. One point
+		// read on the miss path, and the negative cache holds the answer
+		// from then on.
+		lctx2, cancel2 := s.lookupCtx(ctx)
+		key, err = s.hashRepo.GetKeyByHash(lctx2, s.keyHashUnderOtherMode(rawKey))
+		ctxErr2 := lctx2.Err()
+		cancel2()
+		if err != nil {
+			if ctxErr2 == nil && errors.Is(err, repository.ErrHashNotFound) {
+				s.cacheNegative(ctx, keyHash)
+				return nil, repository.ErrKeyNotFound
 			}
-		} else {
-			s.cacheNegative(ctx, keyHash)
-			return nil, repository.ErrKeyNotFound
+			return nil, fmt.Errorf("%w: lookup key by hash (legacy): %v", ErrAuthUnavailable, err)
 		}
 	}
 
@@ -621,6 +632,32 @@ func (s *KeyService) purgeSoftDeletedKeyByHash(ctx context.Context, keyHash stri
 	return s.db.WithContext(ctx).Unscoped().Delete(&model.APIKey{}, dead.ID).Error
 }
 
+// registeredKeyID reports whether a raw key is already registered, and as
+// which key: under the active mode's hash first, then under the other
+// mode's. A deployment that switched modes holds its older keys under the
+// other one, and the same string is the same key whichever hash it is filed
+// under. found is false when nothing is registered under either; the error
+// is set only when a lookup itself failed.
+func (s *KeyService) registeredKeyID(ctx context.Context, rawKey string) (int64, string, bool, error) {
+	for _, hash := range []string{s.crypto.HashHex([]byte(rawKey)), s.keyHashUnderOtherMode(rawKey)} {
+		existing, err := s.hashRepo.GetKeyByHash(ctx, hash)
+		if err == nil {
+			return existing.ID, "key already registered on this gateway", true, nil
+		}
+		if !errors.Is(err, repository.ErrHashNotFound) {
+			return 0, "", false, err
+		}
+		any, err := s.hashRepo.FindAnyByHash(ctx, hash)
+		if err == nil {
+			return any.APIKeyID, "key hash already registered (its key is disabled or was rotated away)", true, nil
+		}
+		if !errors.Is(err, repository.ErrHashNotFound) {
+			return 0, "", false, err
+		}
+	}
+	return 0, "", false, nil
+}
+
 func (s *KeyService) Import(ctx context.Context, input *ImportKeysInput) []ImportKeyResult {
 	results := make([]ImportKeyResult, 0, len(input.Items))
 	for i, item := range input.Items {
@@ -651,26 +688,17 @@ func (s *KeyService) Import(ctx context.Context, input *ImportKeysInput) []Impor
 		// hides (disabled keys, rotated-away legacy hashes) — otherwise the
 		// INSERT below dies on the unique constraint.
 		keyHash := s.crypto.HashHex([]byte(item.Key))
-		if existing, err := s.hashRepo.GetKeyByHash(ctx, keyHash); err == nil {
-			res.Status = ImportStatusDuplicate
-			res.ExistingKeyID = existing.ID
-			res.Reason = "key already registered on this gateway"
-			results = append(results, res)
-			continue
-		} else if !errors.Is(err, repository.ErrHashNotFound) {
+		existingID, reason, found, derr := s.registeredKeyID(ctx, item.Key)
+		switch {
+		case derr != nil:
 			res.Status = ImportStatusFailed
 			res.Reason = "duplicate check failed"
 			results = append(results, res)
 			continue
-		} else if any, err := s.hashRepo.FindAnyByHash(ctx, keyHash); err == nil {
+		case found:
 			res.Status = ImportStatusDuplicate
-			res.ExistingKeyID = any.APIKeyID
-			res.Reason = "key hash already registered (its key is disabled or was rotated away)"
-			results = append(results, res)
-			continue
-		} else if !errors.Is(err, repository.ErrHashNotFound) {
-			res.Status = ImportStatusFailed
-			res.Reason = "duplicate check failed"
+			res.ExistingKeyID = existingID
+			res.Reason = reason
 			results = append(results, res)
 			continue
 		}

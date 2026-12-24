@@ -67,9 +67,9 @@ func TestAuth_BackendUnavailableIs503Not401AndNeverLocks(t *testing.T) {
 			t.Fatalf("request %d: 503 must carry Retry-After", i)
 		}
 	}
-	// The IP auth-failure counter must remain ABSENT: infra errors never count.
-	if err := rdb.Get(context.Background(), "auth_fail:10.1.2.3").Err(); err == nil {
-		t.Fatal("auth_fail counter must not exist after backend failures")
+	// The address's auth-failure record must remain ABSENT: infra errors never count.
+	if n, _ := rdb.Exists(context.Background(), "auth_fail:bad:10.1.2.3").Result(); n != 0 {
+		t.Fatal("auth_fail record must not exist after backend failures")
 	}
 	// Service-level classification: the error must be ErrAuthUnavailable, so
 	// callers can distinguish infrastructure from credential verdicts.
@@ -119,8 +119,8 @@ func TestAuth_InvalidKeyStillCountsWhenBackendHealthy(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("healthy backend + unknown key must stay 401, got %d", w.Code)
 	}
-	n, _ := rdb.Get(context.Background(), "auth_fail:10.1.2.4").Int()
+	n, _ := rdb.SCard(context.Background(), "auth_fail:bad:10.1.2.4").Result()
 	if n != 1 {
-		t.Fatalf("genuine invalid key must record exactly 1 failure, got %d", n)
+		t.Fatalf("genuine invalid key must record exactly 1 rejected credential, got %d", n)
 	}
 }

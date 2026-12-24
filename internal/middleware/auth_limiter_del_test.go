@@ -71,17 +71,42 @@ func TestAuth_SuccessClearsRecordedFailures(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	dels := &delCounter{}
 	rdb.AddHook(dels)
-	RecordAuthFailure(rdb, "10.7.7.8", time.Minute, "")
-	RecordAuthFailure(rdb, "10.7.7.8", time.Minute, "")
+	RecordAuthFailure(rdb, "10.7.7.8", "wrong-1", time.Minute, "")
+	RecordAuthFailure(rdb, "10.7.7.8", "wrong-2", time.Minute, "")
 
 	if code := authenticatedRequest(authChain(rdb), "10.7.7.8"); code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", code)
 	}
-	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:10.7.7.8").Result(); exists != 0 {
-		t.Fatal("the failure counter must be cleared by a success")
+	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:bad:10.7.7.8").Result(); exists != 0 {
+		t.Fatal("the address's rejected credentials must be cleared by a success")
 	}
 	if dels.n != 1 {
 		t.Fatalf("the success sent %d DEL(s), want exactly the one", dels.n)
+	}
+}
+
+// A credential that failed from this address before it was fixed must not
+// keep its count once it has succeeded: the next request with it is not
+// refused for failures that are no longer happening.
+func TestAuth_SuccessClearsTheCredentialOwnCount(t *testing.T) {
+	rdb, _ := setupTestRedis(t)
+	dels := &delCounter{}
+	rdb.AddHook(dels)
+	for i := 0; i < 4; i++ {
+		RecordAuthFailure(rdb, "10.7.7.10", "config-secret", time.Minute, "")
+	}
+
+	if code := authenticatedRequest(authChain(rdb), "10.7.7.10"); code != http.StatusOK {
+		t.Fatalf("expected 200 (below the pair limit), got %d", code)
+	}
+	if exists, _ := rdb.Exists(ctxBG(), authFailCredKey("", "10.7.7.10", credentialDigest("config-secret"))).Result(); exists != 0 {
+		t.Fatal("the credential's own count must be cleared by its success")
+	}
+	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:bad:10.7.7.10").Result(); exists != 0 {
+		t.Fatal("the address's rejected credentials must be cleared by a success")
+	}
+	if dels.n != 1 {
+		t.Fatalf("both keys go in one DEL, got %d", dels.n)
 	}
 }
 
@@ -91,7 +116,7 @@ func TestAuth_SuccessClearsWhenLimiterDidNotRun(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	dels := &delCounter{}
 	rdb.AddHook(dels)
-	RecordAuthFailure(rdb, "10.7.7.9", time.Minute, "")
+	RecordAuthFailure(rdb, "10.7.7.9", "", time.Minute, "")
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -101,7 +126,7 @@ func TestAuth_SuccessClearsWhenLimiterDidNotRun(t *testing.T) {
 	if code := authenticatedRequest(r, "10.7.7.9"); code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", code)
 	}
-	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:10.7.7.9").Result(); exists != 0 {
+	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:bad:10.7.7.9").Result(); exists != 0 {
 		t.Fatal("the failure counter must be cleared when the limiter did not run")
 	}
 	if dels.n != 1 {

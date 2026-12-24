@@ -51,16 +51,19 @@ func TestValidate_NegativeCache_UnknownKeySkipsDB(t *testing.T) {
 	if _, err := svc.Validate(context.Background(), raw); !errors.Is(err, repository.ErrKeyNotFound) {
 		t.Fatalf("first validate: expected ErrKeyNotFound, got %v", err)
 	}
-	if repo.calls.Load() != 1 {
-		t.Fatalf("expected 1 DB call after first miss, got %d", repo.calls.Load())
+	// A miss costs two point reads in either mode: the active hash, then
+	// the other mode's — the only place a key issued before a mode switch
+	// can be found.
+	if repo.calls.Load() != 2 {
+		t.Fatalf("expected 2 DB calls on first miss (active hash + other mode's hash), got %d", repo.calls.Load())
 	}
 
 	// Second call must hit the negative cache without touching the DB.
 	if _, err := svc.Validate(context.Background(), raw); !errors.Is(err, repository.ErrKeyNotFound) {
 		t.Fatalf("second validate: expected ErrKeyNotFound, got %v", err)
 	}
-	if repo.calls.Load() != 1 {
-		t.Fatalf("expected negative cache hit (still 1 DB call), got %d", repo.calls.Load())
+	if repo.calls.Load() != 2 {
+		t.Fatalf("expected negative cache hit (still 2 DB calls), got %d", repo.calls.Load())
 	}
 
 	// TTL expires -> next lookup hits DB again.
@@ -68,8 +71,8 @@ func TestValidate_NegativeCache_UnknownKeySkipsDB(t *testing.T) {
 	if _, err := svc.Validate(context.Background(), raw); !errors.Is(err, repository.ErrKeyNotFound) {
 		t.Fatalf("post-expiry validate: expected ErrKeyNotFound, got %v", err)
 	}
-	if repo.calls.Load() != 2 {
-		t.Fatalf("expected DB lookup after TTL expiry (2 calls), got %d", repo.calls.Load())
+	if repo.calls.Load() != 4 {
+		t.Fatalf("expected DB lookups after TTL expiry (4 calls), got %d", repo.calls.Load())
 	}
 }
 
