@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/crosslink/internal/repository"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/datatypes"
 )
 
 func TestLedgerString(t *testing.T) {
@@ -31,6 +33,8 @@ func TestLedgerString(t *testing.T) {
 		{"cut on a character boundary", strings.Repeat("字", 9), 8, strings.Repeat("字", 8)},
 		{"an invalid byte is replaced", "a\xffb", 8, "a" + replacement + "b"},
 		{"replaced, then cut", strings.Repeat("a\xff", 10), 8, strings.Repeat("a"+replacement, 4)},
+		{"a NUL byte is dropped", "gpt-4" + nul, 8, "gpt-4"},
+		{"dropped before the width is measured", strings.Repeat("a", 8) + nul + "b", 8, "aaaaaaaa"},
 		{"empty stays empty", "", 8, ""},
 	}
 	for _, tt := range tests {
@@ -46,6 +50,83 @@ func TestLedgerText(t *testing.T) {
 	assert.Equal(t, "plain", ledgerText("plain"))
 	assert.Equal(t, strings.Repeat("x", 1000), ledgerText(strings.Repeat("x", 1000)), "text columns have no width")
 	assert.Equal(t, "a"+string(utf8.RuneError)+"b", ledgerText("a\xffb"))
+	assert.Equal(t, "ab", ledgerText("a"+nul+"b"), "a NUL byte is dropped, whatever else the text is")
+}
+
+// nul is the byte PostgreSQL refuses in a text value and jsonb refuses as an
+// escape inside a document. It is valid UTF-8, so the encoding check alone
+// let it through, and one of them cost the row — for good, and every row
+// queued behind it on the spool's replay path.
+const nul = string(rune(0))
+
+func TestLedgerJSON(t *testing.T) {
+	t.Parallel()
+	plain := datatypes.JSON(`[{"provider":"a","ok":true,"n":12}]`)
+	assert.Equal(t, plain, ledgerJSON(plain), "a document without a NUL goes through byte for byte")
+	assert.Nil(t, ledgerJSON(nil))
+
+	withNul, err := json.Marshal(map[string]any{
+		"error":  "half a sen" + nul + "tence",
+		"nested": []any{map[string]any{"deep": "x" + nul}, 3, nil},
+		"kept":   `the six characters \u0000 as text`,
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(withNul), `\u0000`)
+	got := ledgerJSON(withNul)
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(got, &doc), "the document is still a document: %s", got)
+	assert.Equal(t, "half a sentence", doc["error"])
+	assert.Equal(t, []any{map[string]any{"deep": "x"}, float64(3), nil}, doc["nested"])
+	assert.Equal(t, `the six characters \u0000 as text`, doc["kept"], "text that merely spells the escape is not a NUL")
+	assert.Equal(t, datatypes.JSON(`{broken`), ledgerJSON(datatypes.JSON(`{broken`)), "what is not a document is left to the caller that made it")
+}
+
+// Every column an entry can carry loses its NUL bytes on the way into the
+// row — the bounded strings, the texts and the JSON documents alike.
+// nulDoc is a JSON document as the ledger's producers make one: marshalled,
+// so its NUL bytes are escapes.
+func nulDoc(t *testing.T, v any) datatypes.JSON {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `\u0000`)
+	return raw
+}
+
+// Every column an entry can carry loses its NUL bytes on the way into the
+// row — the bounded strings, the texts and the JSON documents alike.
+func TestBuildUsageLog_DropsNulBytes(t *testing.T) {
+	t.Parallel()
+	entry := &UsageEntry{
+		ModelRequested:   "dx" + nul,
+		ModelUsed:        "m",
+		SessionID:        "s" + nul,
+		ErrorMessage:     "why" + nul,
+		UserMessage:      "hello" + nul,
+		Attempts:         nulDoc(t, []map[string]string{{"provider": "a", "error": "said boo" + nul}}),
+		ToolsUsed:        nulDoc(t, []string{"get_weather" + nul}),
+		ContextSnapshot:  nulDoc(t, map[string]string{"system": "be terse" + nul}),
+		SecurityEvents:   nulDoc(t, []map[string]string{{"kind": "x" + nul}}),
+		PricingDetail:    nulDoc(t, map[string]string{"tier": "a" + nul}),
+		ClassifierID:     5,
+		ClassifierDetail: nulDoc(t, map[string]string{"why": "y" + nul}),
+	}
+	log := buildUsageLog(entry)
+	for name, s := range map[string]string{
+		"model_requested": log.ModelRequested, "session_id": log.SessionID,
+		"error_message": *log.ErrorMessage, "user_message": *log.UserMessage,
+		"attempts": string(log.Attempts), "tools_used": string(log.ToolsUsed),
+		"context_snapshot": string(log.ContextSnapshot), "security_events": string(log.SecurityEvents),
+		"pricing_detail": string(log.PricingDetail), "classifier_detail": string(log.ClassifierDetail),
+	} {
+		assert.NotContains(t, s, nul, name)
+		assert.NotContains(t, s, `\u0000`, name)
+	}
+	assert.Equal(t, "dx", log.ModelRequested)
+	assert.Equal(t, "why", *log.ErrorMessage)
+	assert.JSONEq(t, `[{"provider":"a","error":"said boo"}]`, string(log.Attempts))
+	assert.JSONEq(t, `["get_weather"]`, string(log.ToolsUsed))
+	assert.JSONEq(t, `{"system":"be terse"}`, string(log.ContextSnapshot))
 }
 
 // Every bounded string column an entry can carry is cut on the way into the
@@ -220,5 +301,49 @@ func TestUsageLog_OverLongAndMalformedStringsAreStored_Postgres(t *testing.T) {
 			assert.True(t, utf8.ValidString(*row.ErrorMessage), "%s: error_message", row.RequestID)
 			assert.Equal(t, "upstream said "+string(utf8.RuneError), *row.ErrorMessage)
 		}
+	}
+}
+
+// A NUL byte used to be the one hostile value the ledger did not stop: valid
+// UTF-8, refused by PostgreSQL in text and in jsonb alike. The row was lost
+// for good, and on the spool's replay path it held back every row behind it.
+// The proof runs against the real database, and starts by showing the
+// refusal is real.
+func TestUsageLog_NulBytesAreStored_Postgres(t *testing.T) {
+	db := dialecttest.PG(t).DB
+	raw := &model.UsageLog{RouteType: "responses", ModelRequested: "dx" + nul, ModelUsed: "m", StatusCode: 200}
+	require.Error(t, db.Create(raw).Error, "PostgreSQL must refuse a NUL byte, or this test proves nothing")
+
+	svc := NewUsageService(repository.NewUsageLogRepo(db))
+	ctx := context.Background()
+	attempts := nulDoc(t, []map[string]string{{"provider": "a", "error": "upstream said " + nul}})
+	snapshot := nulDoc(t, map[string]string{"question": "hi" + nul})
+	hostile := func(id string) *UsageEntry {
+		return &UsageEntry{
+			GinRequestID:    id,
+			RouteType:       "responses",
+			ModelRequested:  "dx" + nul,
+			ModelUsed:       "m",
+			InputTokens:     3,
+			OutputTokens:    1,
+			ErrorMessage:    "why" + nul,
+			UserMessage:     "hello" + nul,
+			Attempts:        attempts,
+			ContextSnapshot: snapshot,
+		}
+	}
+	require.NoError(t, svc.LogChecked(ctx, hostile("nul-single")))
+	require.NoError(t, svc.LogBatchChecked(ctx, []*UsageEntry{hostile("nul-batch-1"), hostile("nul-batch-2")}))
+
+	var rows []model.UsageLog
+	require.NoError(t, db.Order("request_id").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	for _, row := range rows {
+		assert.Equal(t, "dx", row.ModelRequested, row.RequestID)
+		assert.Equal(t, "why", *row.ErrorMessage, row.RequestID)
+		assert.Equal(t, "hello", *row.UserMessage, row.RequestID)
+		assert.JSONEq(t, `[{"provider":"a","error":"upstream said "}]`, string(row.Attempts), row.RequestID)
+		assert.NotContains(t, string(row.ContextSnapshot), nul, row.RequestID)
+		assert.JSONEq(t, `{"question":"hi"}`, string(row.ContextSnapshot), row.RequestID)
 	}
 }

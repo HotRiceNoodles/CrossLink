@@ -219,6 +219,15 @@ func submitUsageEntry(log usageEntryLogger, entry *service.UsageEntry) {
 	submitUsageEntryFunc(log, entry, nil)
 }
 
+// SubmitUsageEntry is the durable billing path for a caller outside this
+// package: the usage service hands it the rows that settle with no request
+// around (service.UsageService.Submit) — a finished video task, an executed
+// batch file — so they survive a database that is down for a moment exactly
+// as a request's row does.
+func SubmitUsageEntry(log usageEntryLogger, entry *service.UsageEntry) {
+	submitUsageEntry(log, entry)
+}
+
 func submitUsageEntryFunc(log usageEntryLogger, entry *service.UsageEntry, prepare func()) {
 	if prepare != nil {
 		prepare()

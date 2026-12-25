@@ -20,6 +20,9 @@ type UsageService struct {
 	// pricing counts a written row's tokens against the pricing volume
 	// tiers (nil = no volume counting).
 	pricing atomic.Pointer[UsagePricingCounter]
+	// durable is how a billing row that settles outside a request is handed
+	// to the ledger; nil = straight to the database (SetDurableSink).
+	durable atomic.Pointer[func(*UsageEntry)]
 }
 
 // UsagePricingCounter is the sink the usage pipeline reports every written
@@ -302,7 +305,7 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		GuardrailTruncated:       entry.GuardrailTruncated,
 		CacheHit:                 entry.CacheHit,
 		AgentType:                ledgerString(entry.AgentType, usageColAgentType),
-		SecurityEvents:           entry.SecurityEvents,
+		SecurityEvents:           ledgerJSON(entry.SecurityEvents),
 		ReasoningTokens:          entry.ReasoningTokens,
 		CacheReadTokens:          entry.CacheReadTokens,
 		CacheCreationTokens:      entry.CacheCreationTokens,
@@ -310,7 +313,7 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		EngineCacheCreatedTokens: entry.EngineCacheCreatedTokens,
 		CacheDiscount:            entry.CacheDiscount,
 		ServiceTier:              ledgerString(entry.ServiceTier, usageColServiceTier),
-		ToolsUsed:                entry.ToolsUsed,
+		ToolsUsed:                ledgerJSON(entry.ToolsUsed),
 		SessionID:                ledgerString(entry.SessionID, usageColSessionID),
 		PlanOverflow:             entry.PlanOverflow,
 		AffinityHit:              entry.AffinityHit,
@@ -372,7 +375,7 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		log.ErrorStage = &v
 	}
 	if len(entry.Attempts) > 0 {
-		log.Attempts = entry.Attempts
+		log.Attempts = ledgerJSON(entry.Attempts)
 	}
 	if entry.ImageCount > 0 {
 		cnt := int64(entry.ImageCount)
@@ -392,9 +395,9 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	log.ContextWindow = entry.ContextWindow
 	log.ContextUtilizationBp = entry.ContextUtilizationBp
 	log.AnalysisFlags = entry.AnalysisFlags
-	log.ContextSnapshot = entry.ContextSnapshot
+	log.ContextSnapshot = ledgerJSON(entry.ContextSnapshot)
 	if len(entry.PricingDetail) > 0 {
-		log.PricingDetail = entry.PricingDetail
+		log.PricingDetail = ledgerJSON(entry.PricingDetail)
 	}
 	log.UpstreamRequestID = ledgerString(entry.UpstreamRequestID, usageColUpstreamRequestID)
 	log.PromptHash = entry.PromptHash
@@ -404,7 +407,7 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 	log.RoutingZone = ledgerString(entry.RoutingZone, usageColRoutingZone)
 	log.ClassifierID = entry.ClassifierID
 	if entry.ClassifierID != 0 && carriesJSON(entry.ClassifierDetail) {
-		log.ClassifierDetail = entry.ClassifierDetail
+		log.ClassifierDetail = ledgerJSON(entry.ClassifierDetail)
 	}
 	return log
 }
@@ -415,6 +418,27 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 // both must read as "nothing recorded", never be written as a JSON null.
 func carriesJSON(raw datatypes.JSON) bool {
 	return len(raw) > 0 && string(raw) != "null"
+}
+
+// SetDurableSink installs the path a billing row that settles outside a
+// request takes to the ledger. Every request handler submits its row through
+// a durable path — write-ahead log first, bounded workers, a bounded write,
+// the emergency spool — so a database that is down for a moment costs no
+// row. Work that settles on its own schedule (a finished video task, an
+// executed batch file) has no request to submit from and wrote straight to
+// the database: the row was lost for good when that one write failed, while
+// the supplier's bill and the budget's charge stood. The app installs the
+// handlers' path at startup; with none installed Submit writes as before.
+func (s *UsageService) SetDurableSink(sink func(*UsageEntry)) { s.durable.Store(&sink) }
+
+// Submit writes one billing row that settles outside a request — through the
+// durable sink when one is installed, straight to the database otherwise.
+func (s *UsageService) Submit(entry *UsageEntry) {
+	if sink := s.durable.Load(); sink != nil {
+		(*sink)(entry)
+		return
+	}
+	s.Log(context.Background(), entry)
 }
 
 func (s *UsageService) Log(ctx context.Context, entry *UsageEntry) {

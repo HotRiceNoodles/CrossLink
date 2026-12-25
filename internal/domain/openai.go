@@ -558,4 +558,10 @@ type OpenAIChunkUsage struct {
 type SSEChunk struct {
 	Chunk *OpenAIChunk
 	Done  bool
+	// Err is the upstream's error frame when it is the stream's very first
+	// frame — a 200 that opened a stream only to fail the request in it. The
+	// adapters send it first and nothing after it; the fallback engine reads it
+	// before the stream is handed on and fails the route on it, so a consumer
+	// that gets the stream from the engine never sees it.
+	Err error
 }
