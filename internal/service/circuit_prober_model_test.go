@@ -48,8 +48,7 @@ func TestCircuitProber_ModelScopeRequiresChatEvenWhenModelsHealthy(t *testing.T)
 // open without extending openUntil — 401 is not model health either.
 func TestCircuitProber_AuthFailingChatProbeStaysOpen(t *testing.T) {
 	health := provider.NewHealthTrackerWithConfig(1, time.Hour)
-	prov := &probeProvider{scriptedProvider: scriptedProvider{name: "minimax"},
-		listerErr: &provider.ProviderError{StatusCode: 404, ErrorType: provider.ErrorNotFound, Message: "404"}}
+	prov := &probeProvider{scriptedProvider: scriptedProvider{name: "minimax"}}
 	prov.outcomes = []bool{false, false} // chat 401-ish failures
 	health.RecordTransientFailure("minimax", "", 0)
 	var until time.Time
@@ -118,7 +117,7 @@ func TestCircuitProber_ProbeConcurrencyIsBounded(t *testing.T) {
 		health.RecordTransientFailure(name, "", 0)
 	}
 	row := &model.Provider{ID: 1, Name: names[0], Status: 1, APIKey: "sk-test"}
-	NewCircuitProber(health, reg, probeRows{row}, probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, nil, time.Second, "").
+	NewCircuitProber(health, reg, probeRows{row}, probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, nil, time.Second).
 		ProbeOnce(context.Background())
 
 	if pk := m.peak.Load(); pk > int32(probeConcurrency) {
@@ -163,7 +162,7 @@ func TestCircuitProber_SlowRepoIsBoundedByTimeout(t *testing.T) {
 	reg.Register(prov.Name(), prov)
 	br := &blockingRows{probeRows: probeRows{row: &model.Provider{ID: 1, Name: "minimax", Status: 1, APIKey: "sk"}}, gate: make(chan struct{})}
 	defer close(br.gate)
-	p := NewCircuitProber(health, reg, br, probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, nil, time.Second, "/models")
+	p := NewCircuitProber(health, reg, br, probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, nil, time.Second)
 
 	done := make(chan struct{})
 	start := time.Now()
@@ -206,7 +205,7 @@ func TestCircuitProber_SlowSecretIsBoundedByTimeout(t *testing.T) {
 	bs := &blockingSecrets{gate: make(chan struct{})}
 	defer close(bs.gate)
 	p := NewCircuitProber(health, reg, probeRows{row: &model.Provider{ID: 1, Name: "minimax", Status: 1, APIKey: "ref://x"}},
-		probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, bs, time.Second, "/models")
+		probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, bs, time.Second)
 
 	done := make(chan struct{})
 	start := time.Now()
@@ -243,7 +242,7 @@ func TestCircuitProber_SemaphoreWaitIsCancellable(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := NewCircuitProber(health, reg, probeRows{row: &model.Provider{ID: 1, Name: names[0], Status: 1, APIKey: "sk"}},
-		probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, nil, time.Second, "")
+		probeModels{first: &model.ProviderModel{ProviderModel: "pm-1"}}, nil, time.Second)
 
 	done := make(chan struct{})
 	go func() { p.ProbeOnce(ctx); close(done) }()

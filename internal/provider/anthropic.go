@@ -245,7 +245,7 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req *domain.OpenAIRequest,
 	}
 
 	var anthropicResp domain.AnthropicResponse
-	if err := decodeBoundedJSON(resp, &anthropicResp, maxAnthropicResponseSize, "anthropic response"); err != nil {
+	if err := decodeResponse(resp, &anthropicResp, maxAnthropicResponseSize, "anthropic response"); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
@@ -475,10 +475,10 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.Reader
 	scanner.Buffer(*buf, 4*1024*1024)
 
 	var eventType string
-	// An upstream `event: error` frame poisons the stream: the terminal
-	// message_stop must not launder it into a clean completion — the same rule
-	// readSSEStream applies to a post-error [DONE] sentinel.
-	sawUpstreamError := false
+	// sent: something has reached the consumer already. Until then the stream
+	// is still waiting to show what it is, and an error frame is the stream's
+	// failure — handed on as SSEChunk.Err for the fallback engine to act on.
+	sent := false
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -510,13 +510,13 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.Reader
 					typ = classifyUpstreamErrorType(probe.Error.Type)
 				}
 				slog.Warn("anthropic upstream error frame in stream", "type", typ, "payload_bytes", len(data))
-				sawUpstreamError = true
-				eventType = ""
-				continue
-			}
-			if eventType == "message_stop" && sawUpstreamError {
-				eventType = ""
-				continue
+				// The stream failed. Nothing after the frame — not the
+				// message_stop that would launder it into a clean completion —
+				// reaches the client.
+				if !sent {
+					sendSSEChunkActivity(ctx, ch, domain.SSEChunk{Err: streamFrameError(data)}, activity)
+				}
+				return
 			}
 
 			chunks := t.TranslateEvent(eventType, data)
@@ -524,6 +524,7 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.Reader
 				if !sendSSEChunkActivity(ctx, ch, chunk, activity) {
 					return
 				}
+				sent = true
 			}
 			eventType = ""
 		}

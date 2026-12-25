@@ -291,7 +291,18 @@ func (h *HealthTracker) releaseLeases(keys []string) {
 
 // blockedOrProbed reports whether key k blocks this caller: still-open, or expired but
 // already being probed by another caller.
+//
+// The read takes the tracker's lock. Every writer — the recorders, beginProbes,
+// the fleet sync's ApplyRemote — holds it, and this is the hot path every
+// dispatch walks: an unlocked read here raced with all of them. The race
+// detector reported it on master for concurrent half-open probes and for the
+// fleet sync; past a torn time.Time (a wrong open/closed verdict for one
+// request) a map read during a write is a fatal error, not a race warning.
+// The lock is held for the map lookup only — no network call happens under
+// it (pass 2 takes the Redis lease outside the lock, as before).
 func (h *HealthTracker) blockedOrProbed(k string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	s := h.states[k]
 	if s == nil || s.openUntil.IsZero() {
 		return false

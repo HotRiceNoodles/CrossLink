@@ -16,8 +16,8 @@ func (p *OpenAICompatibleProvider) ListUpstreamModels(ctx context.Context, apiKe
 }
 
 // ListUpstreamModelsAtPath is ListUpstreamModels with the endpoint path chosen
-// by the caller (circuit-probe deployments point it at wherever THIS upstream
-// actually exposes a model list, which is not universally /models).
+// by the caller: upstreams expose the model list at different paths
+// (/v1/models vs /models vs a private route).
 func (p *OpenAICompatibleProvider) ListUpstreamModelsAtPath(ctx context.Context, apiKey, path string) ([]UpstreamModel, error) {
 	url := p.baseURL + path
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

@@ -18,28 +18,24 @@ import (
 // A successful probe calls HealthTracker.ResolveCircuit — the documented C1
 // exception for an out-of-band authoritative recovery signal.
 //
-// Probe semantics (F-12 fix): the circuit guards MODEL SERVICEABILITY, and an
-// HTTP response alone never proves it. The /models endpoint (when the adapter
-// exposes one, at the configured path) is only a cheap FIRST signal: 2xx means
-// reachable+authenticated and closes the circuit, but ANY other outcome —
-// 404 (endpoint not implemented), 401/403 (probe auth differs from traffic
-// auth), 429, 5xx, or a network error — is INCONCLUSIVE and FALLS BACK to a
-// 1-token real chat request, the only authoritative "this model serves"
-// evidence. The circuit closes ONLY on a 2xx chat (or the 2xx models list).
-// Recovery stampede is bounded three ways: one probe goroutine per circuit per
-// interval (>=3s), the half-open single-flight gate in HealthTracker for real
-// traffic, and escalating cooldowns for re-tripping circuits.
+// Probe semantics: the circuit guards MODEL SERVICEABILITY, and only a served
+// request proves it. Every probe is a 1-token real chat on the circuit's
+// model (or the provider's first active mapping for an account circuit) — the
+// one authoritative "this model serves" evidence. The circuit closes ONLY on
+// a 2xx chat. Recovery stampede is bounded three ways: one probe goroutine per
+// circuit per interval (>=3s), the half-open single-flight gate in
+// HealthTracker for real traffic, and escalating cooldowns for re-tripping
+// circuits.
 //
 // A FAILED probe only logs: it must never call Record*Failure, which would
 // push openUntil forward and turn the cooldown into an indefinite block.
 type CircuitProber struct {
-	health    *provider.HealthTracker
-	registry  *provider.Registry
-	rows      ProberProviderSource
-	models    ProberModelSource
-	secrets   ProberSecretResolver
-	interval  time.Duration
-	probePath string // "" = skip the models probe entirely (chat-only probing)
+	health   *provider.HealthTracker
+	registry *provider.Registry
+	rows     ProberProviderSource
+	models   ProberModelSource
+	secrets  ProberSecretResolver
+	interval time.Duration
 }
 
 // ProberProviderSource is the slice of ProviderRepo the prober needs.
@@ -66,19 +62,17 @@ func NewCircuitProber(
 	models ProberModelSource,
 	secrets ProberSecretResolver,
 	interval time.Duration,
-	probePath string,
 ) *CircuitProber {
 	if interval < 3*time.Second {
 		interval = 3 * time.Second
 	}
 	return &CircuitProber{
-		health:    health,
-		registry:  registry,
-		rows:      rows,
-		models:    models,
-		secrets:   secrets,
-		interval:  interval,
-		probePath: probePath,
+		health:   health,
+		registry: registry,
+		rows:     rows,
+		models:   models,
+		secrets:  secrets,
+		interval: interval,
 	}
 }
 
@@ -184,33 +178,16 @@ func (p *CircuitProber) probeOne(ctx context.Context, s provider.ProviderHealthS
 
 	modelName := s.Model
 
-	// Model-scope circuits guard ONE model's serviceability. A healthy
-	// /models LIST proves the API host+auth are back but says NOTHING about
-	// whether the TARGET model's inference recovered (review F-12 follow-up:
-	// list-health != model-health) — so for a model-scope circuit the
-	// authoritative 1-token chat on THAT model is REQUIRED; the models probe
-	// is skipped entirely for closing decisions.
-	// Account-scope circuits (s.Model == "") open on account-wide signals
-	// (network/5xx), for which a 2xx models list IS a valid recovery signal;
-	// it remains the cheap fast path below.
-	if p.probePath != "" && modelName == "" {
-		if lister, ok := prov.(provider.PathModelsLister); ok {
-			if _, err := lister.ListUpstreamModelsAtPath(pctx, apiKey, p.probePath); err != nil {
-				// F-12: do NOT stay-open on a failed /models probe alone — the
-				// endpoint may be unimplemented (404), auth-gated differently
-				// than traffic (401), rate-limited (429) or erroring (5xx)
-				// while real model traffic would succeed. Fall back to chat.
-				slog.Info("circuit prober: models probe inconclusive, falling back to chat probe",
-					"provider", s.Provider, "model", s.Model, "path", p.probePath, "error", err)
-			} else {
-				p.close(s)
-				return
-			}
-		}
-	}
-
-	// Authoritative probe: a 1-token real chat on the circuit's model
-	// (model-scope circuit) or the provider's first active mapping.
+	// The authoritative probe is a 1-token real chat on the circuit's model
+	// (model-scope circuit) or the provider's first active mapping. A healthy
+	// /models list is consulted for nothing: it proves the API host and the
+	// credential are up and says nothing about inference. An overloaded
+	// upstream keeps answering it while every chat request gets a 5xx — the
+	// most common outage shape there is — and the list used to close the
+	// account circuit a few seconds after chat traffic opened it, erasing the
+	// escalation and letting every queued request back onto the upstream at
+	// once (bypassing the half-open gate). A host that is really down fails
+	// the chat probe just as cheaply.
 	if modelName == "" && p.models != nil {
 		if m, err := p.models.FirstByProviderID(pctx, row.ID); err == nil {
 			modelName = m.ProviderModel

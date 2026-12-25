@@ -28,12 +28,40 @@ import (
 // decodeBoundedJSON reads resp.Body with the bounded-total-length contract
 // above and unmarshals into dst.
 func decodeBoundedJSON(resp *http.Response, dst any, max int64, what string) error {
+	buf, err := readBounded(resp, max, what)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(buf, dst); err != nil {
+		return fmt.Errorf("decode %s: %w", what, err)
+	}
+	return nil
+}
+
+// readBounded is decodeBoundedJSON's read half: the body under the same
+// contract, for a caller that looks at the bytes before decoding them.
+func readBounded(resp *http.Response, max int64, what string) ([]byte, error) {
 	buf, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if err != nil {
-		return fmt.Errorf("read %s: %w", what, err)
+		return nil, fmt.Errorf("read %s: %w", what, err)
 	}
 	if int64(len(buf)) > max {
-		return fmt.Errorf("%s exceeds %d byte cap (total length over limit, including any trailing data)", what, max)
+		return nil, fmt.Errorf("%s exceeds %d byte cap (total length over limit, including any trailing data)", what, max)
+	}
+	return buf, nil
+}
+
+// decodeResponse is decodeBoundedJSON for the body of a 2xx answer. An upstream
+// that answers 2xx with an error in the body instead of a response (see
+// ErrorInSuccessBody) gets that error, typed as if it had sent the status the
+// error names.
+func decodeResponse(resp *http.Response, dst any, max int64, what string) error {
+	buf, err := readBounded(resp, max, what)
+	if err != nil {
+		return err
+	}
+	if pe := ErrorInSuccessBody(buf, resp.Header); pe != nil {
+		return pe
 	}
 	if err := json.Unmarshal(buf, dst); err != nil {
 		return fmt.Errorf("decode %s: %w", what, err)

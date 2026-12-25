@@ -197,7 +197,7 @@ func (p *OpenAICompatibleProvider) Embeddings(ctx context.Context, req *domain.E
 	}
 
 	var embeddingsResp domain.EmbeddingsResponse
-	if err := decodeBoundedJSON(resp, &embeddingsResp, maxResponseRead, "embeddings response"); err != nil {
+	if err := decodeResponse(resp, &embeddingsResp, maxResponseRead, "embeddings response"); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
@@ -226,7 +226,7 @@ func (p *OpenAICompatibleProvider) Chat(ctx context.Context, req *domain.OpenAIR
 	}
 
 	var openaiResp domain.OpenAIResponse
-	if err := decodeBoundedJSON(resp, &openaiResp, maxResponseRead, "chat response"); err != nil {
+	if err := decodeResponse(resp, &openaiResp, maxResponseRead, "chat response"); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
@@ -397,6 +397,7 @@ func sendSSEChunkActivity(ctx context.Context, ch chan<- domain.SSEChunk, chunk 
 type upstreamStreamError struct {
 	Error *struct {
 		Type string `json:"type"`
+		Code any    `json:"code"`
 	} `json:"error"`
 }
 
@@ -438,6 +439,11 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 	choiceFinished := make(map[int]bool)
 	sawParseError := false
 	sawUpstreamError := false
+	// sent: something has reached the consumer already. Until then the stream
+	// is still waiting to show what it is, and an error frame is the stream's
+	// failure — handed on as SSEChunk.Err for the fallback engine to act on,
+	// not as a chunk with nothing in it.
+	sent := false
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -473,11 +479,21 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 				sawParseError = true
 				continue
 			}
+			// Some upstreams attach the error alongside choices; such a frame
+			// carries content and is passed on, and still poisons the stream.
+			// An error with nothing beside it is the stream failing: nothing
+			// follows it that a client should read.
 			var probe upstreamStreamError
 			if json.Unmarshal([]byte(data), &probe) == nil && probe.Error != nil {
 				slog.Warn("upstream error frame in stream",
 					"type", classifyUpstreamErrorType(probe.Error.Type), "payload_bytes", len(data))
 				sawUpstreamError = true
+				if len(chunk.Choices) == 0 {
+					if !sent {
+						sendSSEChunkActivity(ctx, ch, domain.SSEChunk{Err: streamFrameError([]byte(data))}, activity)
+					}
+					return
+				}
 			}
 			for _, c := range chunk.Choices {
 				choiceSeen[c.Index] = true
@@ -489,6 +505,7 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 			if !sendSSEChunkActivity(ctx, ch, domain.SSEChunk{Chunk: &chunk}, activity) {
 				return
 			}
+			sent = true
 		}
 	}
 
