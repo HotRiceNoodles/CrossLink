@@ -244,6 +244,15 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 	c.Set("model", req.Model)
 	c.Set("stream", req.Stream)
 
+	// A request with no model in it is a request mistake. It used to travel as
+	// far as the resolver — which has no mapping for "" — and come back as a
+	// 500 api_error: an SDK retries those.
+	if req.Model == "" {
+		logRequestStageError(h.usageSvc, c, "anthropic", "", http.StatusBadRequest, "invalid_request_error", "request", anthropicMissingModelMessage)
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", anthropicMissingModelMessage)
+		return
+	}
+
 	// Modality guard: a capability alias must match this endpoint's modality.
 	orgID := c.GetInt64("org_id")
 	templateID := readTemplateID(c)
@@ -466,7 +475,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 					slog.Warn("guardrail: response check failed, fail-open", "error", grErr)
 				} else {
 					slog.Error("guardrail: response check failed", "error", grErr)
-					c.JSON(http.StatusServiceUnavailable, gin.H{"type": "error", "error": gin.H{"type": "guardrail_error", "message": "guardrail service unavailable"}})
+					h.refuseNonStream(c, &req, result, start, sessionID, guardrailUnavailable())
 					return
 				}
 			}
@@ -478,12 +487,12 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			}
 			if grErr == nil && grResult != nil && grResult.Blocked {
 				if grResult.Action == "block" {
-					c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "guardrail_blocked", "message": "blocked by guardrail"}})
+					h.refuseNonStream(c, &req, result, start, sessionID, blockedByGuardrail(grResult.RuleName))
 					return
 				}
 				if grResult.Action == "review" {
 					// 拦截待人工复核：不放行内容；复核结论仅关闭审计闭环。
-					c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "guardrail_review", "message": "blocked by guardrail: pending manual review"}})
+					h.refuseNonStream(c, &req, result, start, sessionID, pendingGuardrailReview(grResult.RuleName))
 					return
 				}
 				if grResult.Action == "log" {
@@ -517,7 +526,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 							if !json.Valid([]byte(*masked)) {
 								// Masked tool input is no longer valid JSON —
 								// refuse to emit unmasked input.
-								c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "guardrail_blocked", "message": "blocked by guardrail"}})
+								h.refuseNonStream(c, &req, result, start, sessionID, blockedByGuardrail(grResult.RuleName))
 								return
 							}
 							block.Input = json.RawMessage(*masked)
@@ -529,7 +538,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 					// without collapsing structure (and leaving tool_use input
 					// unmasked). Refuse to emit: controlled rejection.
 					slog.Warn("guardrail: response mask without spans cannot be applied field-safely, blocking", "rule", grResult.RuleName)
-					c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "guardrail_blocked", "message": "blocked by guardrail"}})
+					h.refuseNonStream(c, &req, result, start, sessionID, blockedByGuardrail(grResult.RuleName))
 					return
 				}
 			} else if grResult != nil && grResult.Action == "log" {
@@ -559,23 +568,11 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		})
 	}
 
-	c.Set("provider", result.ProviderName)
-	c.Set("input_tokens", result.InputTokens)
-	c.Set("output_tokens", result.OutputTokens)
-	c.Set("input_price", result.InputPrice)
-	c.Set("output_price", result.OutputPrice)
-	c.Set("usage_logged", true)
-	// Stash for the debug recorder (internal/debug reads these keys off the context).
-	c.Set("cache_read_tokens", result.CacheReadTokens)
-	c.Set("cache_creation_tokens", result.CacheCreationTokens)
-	c.Set("cache_creation_1h_tokens", result.CacheCreation1hTokens)
-
 	// Cache-aware cost so the usage row and ReportBudgetUsage agree (the budget
 	// middleware prefers the precomputed "cost" context value). The 1-hour
 	// share of the cache writes takes its own write premium.
-	cc := result.CachePricing.CostWithTTL(result.InputTokens, result.OutputTokens,
-		result.CacheReadTokens, result.CacheCreationTokens, result.CacheCreation1hTokens, result.InputPrice, result.OutputPrice)
-	c.Set("cost", cc.Cost)
+	cc := publishNonStreamUsage(c, result)
+	c.Set("usage_logged", true)
 
 	entry := &service.UsageEntry{
 		GinRequestID:               c.GetString("request_id"),
@@ -670,7 +667,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			maxTokens:      req.MaxTokens,
 			modelUsed:      result.ModelUsed,
 			observeFn:      calibrationObserveOf(h.calibration),
-			inputFromUpstr: result.InputTokens > 0,
+			inputFromUpstr: result.UsageFromUpstr,
 			inputTokens:    result.InputTokens,
 		}).apply(entry)
 	})
@@ -734,7 +731,15 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	strictMode := grWrapper != nil && grWrapper.Strict()
 	var strictOverflow bool
 
-	result, err := h.svc.StreamChatWithConnect(c.Request.Context(), req, func(ctx context.Context, event service.StreamEvent) bool {
+	// The chain ends at the stream's first frame, not at its headers. Should
+	// the wait for it run long, the response is committed as a 200 stream and
+	// a keep-alive line goes out (see streamKeepAlive); a failure of the chain
+	// is then told in-band instead of by status code.
+	alive := newStreamKeepAlive(c, func(route *router.RouteResult) {
+		startAnthropicStream(c)
+		setFallbackHeaders(c, route.ProviderModel, 0)
+	})
+	result, err := h.svc.StreamChatWithConnect(alive.ctx(), req, func(ctx context.Context, event service.StreamEvent) bool {
 		select {
 		case <-ctx.Done():
 			return false
@@ -1058,6 +1063,8 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		return
 	}
 
+	alive.noteFallbackStream(result.ModelUsed, result.FallbackCount)
+
 	// Graceful degradation: if the upstream stream ended without a terminal message_stop
 	// (mid-stream disconnect), emit a structured stream_interrupted event so clients can
 	// tell a truncation from a clean finish, then close with message_stop.
@@ -1202,6 +1209,11 @@ func gatewayErrorStatus(err error) int {
 		// mapping lookup itself failed: temporary server condition, not a
 		// client error — same mapping as the OpenAI path's resolveErrorStatus.
 		status = http.StatusServiceUnavailable
+	case errors.Is(err, router.ErrModelNotFound):
+		// No mapping for the model at all: a fact about the request, the same
+		// 404 the OpenAI path answers. It was left to the default — a 500
+		// api_error, which SDKs retry.
+		status = http.StatusNotFound
 	}
 
 	var providerErr *provider.ProviderError
@@ -1250,6 +1262,10 @@ func anthropicErrorType(err error) string {
 		return "rate_limit_error"
 	case errors.Is(err, router.ErrNoActiveProvider):
 		return "overloaded_error"
+	case errors.Is(err, router.ErrModelNotFound):
+		return "not_found_error"
+	case errors.Is(err, router.ErrProRequired), errors.Is(err, router.ErrZoneUnavailable):
+		return "permission_error"
 	}
 	if pe, ok := upstreamClientRejection(err); ok {
 		return upstreamErrorType(pe, isContextLengthRejection(pe))

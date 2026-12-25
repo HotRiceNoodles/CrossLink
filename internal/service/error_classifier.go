@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -151,7 +152,8 @@ func NewErrorClassifier(loader ruleLoader, interval time.Duration) *ErrorClassif
 // surfacing the error (a chain that stopped dead on unknown-model was the
 // filed bug) and opens the circuit one-strike. quota rules above still win
 // where configured (they may re-scope). auth is account-scoped (credential
-// is provider-wide); not_found and a missing model are model-scoped (usually
+// is provider-wide), except a 403 that names no credential, which is
+// model-scoped; not_found and a missing model are model-scoped (usually
 // a per-model fact).
 //
 // The other 4xx are the upstream judging the request itself — including a
@@ -195,7 +197,23 @@ func (c *ErrorClassifier) Classify(adapterType string, err error) ClassifiedErro
 	}
 	switch pe.ErrorType {
 	case provider.ErrorAuth:
-		return ClassifiedError{ErrorType: pe.ErrorType, Persistent: true, Scope: "account"}
+		// A 401 is the credential's own refusal: account-wide. A 403 usually
+		// is not — the key may use the account and still be denied this one
+		// model (Anthropic's permission_error, OpenAI's "organization must be
+		// verified to use the model", model gating on Bedrock and Vertex) —
+		// so it parks the model unless the wording names the credential or the
+		// account itself, the reading the plan-pool path gives the same
+		// answer (genericPlanClass). One client's request to a model its key
+		// may not use used to take every model of the provider off-line for
+		// 30 minutes.
+		scope := "account"
+		if pe.StatusCode == http.StatusForbidden {
+			words := pe.Message + " " + pe.Code + " " + pe.Type
+			if !credentialWords.MatchString(words) && !accountForbiddenWords.MatchString(words) {
+				scope = "model"
+			}
+		}
+		return ClassifiedError{ErrorType: pe.ErrorType, Persistent: true, Scope: scope}
 	case provider.ErrorNotFound:
 		return ClassifiedError{ErrorType: pe.ErrorType, Persistent: true, Scope: "model"}
 	case provider.ErrorBadRequest:

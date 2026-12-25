@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/crosslink/internal/domain"
+	"github.com/crosslink/pkg/token"
 )
 
 // Stream guardrail execution modes (GuardrailService.StreamMode):
@@ -55,6 +56,13 @@ type StreamGuardrailWrapper struct {
 	cleared         []domain.SSEChunk
 	blockedResult   *CheckResponse
 	decided         bool
+
+	// usage is what the upstream reported on the stream, merged frame by
+	// frame; output counts the characters of everything the stream carried.
+	// Both are kept apart from the chunks a decision buffers or discards: a
+	// refusal throws the answer away, not what it cost the upstream to generate.
+	usage  *domain.OpenAIChunkUsage
+	output token.Tally
 }
 
 // streamGroup reassembles one logical streamed field (one choice's content,
@@ -235,6 +243,7 @@ func (w *StreamGuardrailWrapper) recordChunk(chunk domain.SSEChunk) int {
 	if chunk.Chunk == nil {
 		return chunkCost(chunk)
 	}
+	w.noteUsage(chunk.Chunk)
 	idx := len(w.pending)
 	for ci := range chunk.Chunk.Choices {
 		choice := &chunk.Chunk.Choices[ci]
@@ -270,6 +279,32 @@ func (w *StreamGuardrailWrapper) addFrag(key string, frag streamFrag, text strin
 	g.frags = append(g.frags, frag)
 	w.runes += utf8.RuneCountInString(text)
 }
+
+// noteUsage remembers the usage a chunk carries and counts the characters it
+// generated, whatever the wrapper then does with the chunk.
+func (w *StreamGuardrailWrapper) noteUsage(chunk *domain.OpenAIChunk) {
+	if chunk.Usage != nil {
+		w.usage = domain.MergeChunkUsage(w.usage, chunk.Usage)
+	}
+	for ci := range chunk.Choices {
+		delta := &chunk.Choices[ci].Delta
+		w.output.Add(delta.Content)
+		w.output.Add(delta.ReasoningContent)
+		for ti := range delta.ToolCalls {
+			w.output.Add(delta.ToolCalls[ti].Function.Name)
+			w.output.Add(delta.ToolCalls[ti].Function.Arguments)
+		}
+	}
+}
+
+// Usage is the usage the upstream reported on the stream, merged frame by
+// frame; nil when it reported none. It survives a block: the buffered chunks
+// are discarded on a refusal, what the upstream generated is not.
+func (w *StreamGuardrailWrapper) Usage() *domain.OpenAIChunkUsage { return w.usage }
+
+// OutputEstimate estimates the output tokens of everything the stream carried,
+// released or not — what the upstream generated, for when it reports no usage.
+func (w *StreamGuardrailWrapper) OutputEstimate() int { return w.output.Estimate() }
 
 // canonicalJSONString decodes and re-encodes a JSON document so escaped
 // sequences (\uXXXX) appear decoded; empty string when not valid JSON.
@@ -534,7 +569,11 @@ func (w *StreamGuardrailWrapper) nextWindow(ctx context.Context) StreamResult {
 		return StreamResult{Chunk: &chunk}
 	}
 
-	if chunk.Chunk == nil || len(chunk.Chunk.Choices) == 0 {
+	if chunk.Chunk == nil {
+		return StreamResult{Chunk: &chunk}
+	}
+	w.noteUsage(chunk.Chunk)
+	if len(chunk.Chunk.Choices) == 0 {
 		return StreamResult{Chunk: &chunk}
 	}
 

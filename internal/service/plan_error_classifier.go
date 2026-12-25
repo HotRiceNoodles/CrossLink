@@ -58,11 +58,16 @@ var (
 	// Quota phrases that name an exhaustion without naming the window.
 	quotaWords = regexp.MustCompile(`(?i)usage limit|usage cap|使用上限|额度用尽|insufficient[_ ]quota|quota (is )?exceeded|rate limit reached|allocation quota`)
 	// Credential phrases: the account itself is refused.
-	credentialWords = regexp.MustCompile(`(?i)invalid api[ _-]?key|invalidapikey|invalid authentication|authentication_error|` +
+	credentialWords = regexp.MustCompile(`(?i)invalid[ _-]?api[ _-]?key|invalidapikey|invalid authentication|authentication_error|` +
 		`invalid access token|token expired|unable to verify membership|account not found|deactivated|` +
 		`invalid subscription|free[ _-]?tier|unauthorized|overdue|欠费|余额不足|not (a )?token plan token`)
 	// Model-entitlement phrases: the account is fine, the model is not in its plan.
 	modelWords = regexp.MustCompile(`(?i)access denied|access_denied|no \S+( \S+)* access|speed model access|not support (the )?model|unsupported model|model not (be )?found|permission_error|模型未授权|不支持该模型`)
+	// Account phrases of a 403 (outside the plan pool too): the account itself
+	// is refused wherever it is used — a region the service does not serve, an
+	// account or organization that was closed, suspended or disabled, one that
+	// owes money. Every other 403 reads as being about the one model asked for.
+	accountForbiddenWords = regexp.MustCompile(`(?i)country|region,? or territory|(account|organization|organisation|org)\b.{0,40}\b(deactivated|disabled|suspended|banned|closed|locked|blocked|not found|inactive|not active)|billing|封禁|停用|欠费`)
 )
 
 // planFailureOf classifies a failed attempt on an account route. base is the

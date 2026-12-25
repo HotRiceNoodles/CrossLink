@@ -227,11 +227,16 @@ func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
 	// re-checked at settlement with the tokens the upstream reports.
 	c.Request = c.Request.WithContext(pricing.WithInputEstimate(c.Request.Context(), estimateOpenAIInputTokens(&req)))
 
+	if req.Model == "" {
+		logRequestStageError(h.usageSvc, c, "openai", req.Model, http.StatusBadRequest, "invalid_request_error", "request", errMissingModel.Error())
+		c.JSON(http.StatusBadRequest, openAIMissingModelBody())
+		return
+	}
 	routes, err := h.resolver.Resolve(c.Request.Context(), req.Model, orgID)
 	if err != nil {
 		logRequestStageError(h.usageSvc, c, "openai", req.Model, resolveErrorStatus(err), "resolve_error", "resolve", err.Error())
 		resolveRetryAfterHeader(c, err)
-		c.JSON(resolveErrorStatus(err), gin.H{"error": map[string]string{"message": resolveErrorMessage(err)}})
+		c.JSON(resolveErrorStatus(err), resolveErrorBody(err))
 		return
 	}
 	// Routing trace (000141): captured synchronously here, before any
@@ -331,6 +336,18 @@ func setFallbackHeaders(c *gin.Context, model string, fallbackCount int) {
 	if fallbackCount > 0 {
 		c.Header("x-crosslink-fallback-count", strconv.Itoa(fallbackCount))
 	}
+}
+
+// writeStreamFailure writes the failure of a whole chain into a stream that is
+// already out as a 200 — a keep-alive committed it before the first frame
+// arrived, so the status can no longer say it. It is the body the status-code
+// answer carries, as an in-stream error event and the terminal [DONE].
+func writeStreamFailure(w io.Writer, body gin.H) {
+	data, _ := json.Marshal(body)
+	// Best-effort: these fail only when the client is gone, and the stream is
+	// already ending.
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 }
 
 // writeStreamInterrupted emits a structured SSE error event when the upstream stream
@@ -584,7 +601,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 					slog.Warn("guardrail: response check failed, fail-open", "error", grErr)
 				} else {
 					slog.Error("guardrail: response check failed", "error", grErr)
-					c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "guardrail_error", "message": "guardrail service unavailable"}})
+					h.refuseNonStream(c, req, route, result, resp, start, sessionID, totalRetries, guardrailUnavailable())
 					return
 				}
 			}
@@ -596,12 +613,12 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 			}
 			if grErr == nil && grResult != nil && grResult.Blocked {
 				if grResult.Action == "block" {
-					c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": "blocked by guardrail"}})
+					h.refuseNonStream(c, req, route, result, resp, start, sessionID, totalRetries, blockedByGuardrail(grResult.RuleName))
 					return
 				}
 				if grResult.Action == "review" {
 					// 拦截待人工复核：不放行内容；复核结论仅关闭审计闭环。
-					c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_review", "message": "blocked by guardrail: pending manual review"}})
+					h.refuseNonStream(c, req, route, result, resp, start, sessionID, totalRetries, pendingGuardrailReview(grResult.RuleName))
 					return
 				}
 				if grResult.Action == "log" {
@@ -627,7 +644,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 							if !json.Valid([]byte(*masked)) {
 								// Masked tool arguments no longer valid JSON —
 								// refuse to emit unmasked arguments.
-								c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": "blocked by guardrail"}})
+								h.refuseNonStream(c, req, route, result, resp, start, sessionID, totalRetries, blockedByGuardrail(grResult.RuleName))
 								return
 							}
 							msg.ToolCalls[t.toolIdx].Function.Arguments = *masked
@@ -639,7 +656,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 					// without collapsing structure (and leaving tool arguments
 					// unmasked). Refuse to emit: controlled rejection.
 					slog.Warn("guardrail: response mask without spans cannot be applied field-safely, blocking", "rule", grResult.RuleName)
-					c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": "blocked by guardrail"}})
+					h.refuseNonStream(c, req, route, result, resp, start, sessionID, totalRetries, blockedByGuardrail(grResult.RuleName))
 					return
 				}
 			} else if grResult != nil && grResult.Action == "log" {
@@ -666,33 +683,12 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		})
 	}
 
-	inputTokens := resp.Usage.PromptTokens
-	outputTokens := resp.Usage.CompletionTokens
-	route.Reprice(inputTokens)
-	c.Set("input_tokens", inputTokens)
-	c.Set("output_tokens", outputTokens)
-	c.Set("input_price", route.InputPrice)
-	c.Set("output_price", route.OutputPrice)
-
-	cacheRead := domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens)
-	cacheCreation := resp.Usage.CacheCreationTokens
-	cacheCreation1h := resp.Usage.CacheCreation1hTokens()
-	// Stash for the debug recorder (internal/debug reads these keys off the context).
-	c.Set("cache_read_tokens", cacheRead)
-	c.Set("cache_creation_tokens", cacheCreation)
-	c.Set("cache_creation_1h_tokens", cacheCreation1h)
-	// Prompt-cache pricing (mapping extra_config; no adjustment unless the
-	// mapping opts in). The precomputed "cost" keeps the usage row and
-	// ReportBudgetUsage on the same number, as the /v1/messages path does.
-	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
-		inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h, route.InputPrice, route.OutputPrice)
-	c.Set("cost", cc.Cost)
+	u := h.settleNonStreamUsage(c, req, route, resp)
 
 	latency := time.Since(start).Milliseconds()
 	pn := route.Provider.Name()
 	c.Set("provider", pn)
 	c.Set("usage_logged", true)
-	settlePlanAccount(c, route, inputTokens+outputTokens)
 	entry := &service.UsageEntry{
 		GinRequestID:               c.GetString("request_id"),
 		RouteType:                  "openai",
@@ -706,24 +702,24 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		APIKeyID:                   apiKeyID,
 		TeamID:                     teamID,
 		OrgID:                      orgID,
-		InputTokens:                inputTokens,
-		OutputTokens:               outputTokens,
+		InputTokens:                u.inputTokens,
+		OutputTokens:               u.outputTokens,
 		InputPrice:                 route.InputPrice,
 		OutputPrice:                route.OutputPrice,
-		PricingDetail:              datatypes.JSON(route.PricingDetail(inputTokens)),
+		PricingDetail:              datatypes.JSON(route.PricingDetail(u.inputTokens)),
 		StatusCode:                 http.StatusOK,
 		LatencyMs:                  latency,
 		// M0: strips audit rides the attempts timeline even on success.
 		Attempts:                 attemptsJSON(result.Attempts),
 		FallbackCount:            result.FallbackCount,
 		RetryCount:               totalRetries,
-		ReasoningTokens:          extractReasoningTokens(resp.Usage.CompletionTokensDetails),
-		CacheReadTokens:          cacheRead,
-		CacheCreationTokens:      cacheCreation,
-		CacheCreation1hTokens:    cacheCreation1h,
-		EngineCacheCreatedTokens: resp.Usage.CreatedCacheTokens(),
-		CacheDiscount:            &cc.Discount,
-		PrecomputedCost:          cc.Cost,
+		ReasoningTokens:          u.reasoningTokens,
+		CacheReadTokens:          u.cacheRead,
+		CacheCreationTokens:      u.cacheCreation,
+		CacheCreation1hTokens:    u.cacheCreation1h,
+		EngineCacheCreatedTokens: u.engineCacheCreated,
+		CacheDiscount:            &u.cc.Discount,
+		PrecomputedCost:          u.cc.Cost,
 		SessionID:                sessionID,
 		TemplateID:               templateID,
 		PriceMultiplier:          priceMult,
@@ -775,7 +771,8 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 			model:    route.ProviderModel,
 			cacheHit: entry.CacheHit,
 		}, req, resp))
-		// Non-stream: PromptTokens is real upstream usage when > 0.
+		// Non-stream: PromptTokens is real upstream usage when the upstream
+		// sent one; an estimate is never fed to calibration as the upstream's.
 		// route is result.Route (the winning post-fallback route), so
 		// route.ProviderModel is the actually-served model, same source as
 		// ChatResult.ModelUsed on the Anthropic path.
@@ -785,8 +782,8 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 			maxTokens:      maxOut,
 			modelUsed:      route.ProviderModel,
 			observeFn:      calibrationObserveOf(h.calibration),
-			inputFromUpstr: inputTokens > 0,
-			inputTokens:    inputTokens,
+			inputFromUpstr: u.inputTokens > 0 && !u.inputFromEstimate,
+			inputTokens:    u.inputTokens,
 		}).apply(entry)
 	})
 }
@@ -821,11 +818,23 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	config := service.ResolveFallbackConfig(routes)
 	engine := service.NewFallbackEngine(h.health, config)
 	engine.SetClassifier(h.classifier)
+	// The chain ends at the stream's first frame, not at its headers. Should
+	// the wait for it run long, the response is committed as a 200 stream and
+	// a keep-alive line goes out (see streamKeepAlive); a failure of the chain
+	// is then told in-band instead of by status code.
+	alive := newStreamKeepAlive(c, func(route *router.RouteResult) {
+		setFallbackHeaders(c, route.ProviderModel, 0)
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(http.StatusOK)
+	})
 
 	var totalRetries int
 	// M0 audit: strip batches per attempt (same pattern as GatewayService).
 	var stripBatches [][]upstream.ParamStrip
-	result := engine.ExecuteStream(c.Request.Context(), routes, func(ctx context.Context, route *router.RouteResult) (<-chan domain.SSEChunk, error) {
+	result := engine.ExecuteStream(alive.ctx(), routes, func(ctx context.Context, route *router.RouteResult) (<-chan domain.SSEChunk, error) {
 		reqCopy := *req
 		reqCopy.Model = route.ProviderModel
 		// M3 §1.3 + G-R1 audit: envelope clone + overrides — mirror of the
@@ -889,6 +898,13 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		providerRetryAfterHeader(c, result.FinalError)
 		passThroughShouldRetry(c, result.FinalError)
 		noteUpstreamRejection(c, result.FinalError)
+		if alive.Committed() {
+			// A 200 stream is already out: the status can no longer say it.
+			// The same error, as the event OpenAI clients read in a stream.
+			writeStreamFailure(c.Writer, openAIErrorBody(result.FinalError))
+			c.Writer.(http.Flusher).Flush()
+			return
+		}
 		c.JSON(statusCode, openAIErrorBody(result.FinalError))
 		return
 	}
@@ -912,15 +928,19 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
+	alive.noteFallbackStream(route.ProviderModel, result.FallbackCount)
 
 	var inputTokens, outputTokens int
 	var reasoningTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens, engineCacheCreated int
-	var outputEstimate int
+	var outputTally token.Tally
 	var modelRespBuf strings.Builder
 	var streamToolNames []string // tool names seen in streamed tool_calls deltas (toolset profiling)
 	var gotDone bool
 	var guardrailBlocked bool
 	var firstTokenAt time.Time
+	// refusedOutput is the output estimate of a stream the guardrail refused,
+	// counted over everything the upstream generated, released or not.
+	var refusedOutput int
 
 	// consumeChunk folds one upstream chunk into the request's usage and output
 	// accounting. Usage frames are merged field-wise so a trailing frame that
@@ -929,20 +949,33 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	// too: they count toward the estimate used when the upstream reported no
 	// usage and toward first-token latency — the same rule the /v1/messages
 	// path applies to thinking and tool_use deltas.
+	//
+	// The estimate is taken once, over everything the stream carried: the
+	// characters of every delta are tallied and converted at the end. Estimating
+	// each delta on its own rounds every short one down — an ASCII delta of
+	// three characters or fewer is zero tokens — so a stream of short deltas
+	// booked little or no output. First-token latency is therefore measured at
+	// the first delta that carries any generated text, not at the first one
+	// that estimates to a whole token.
 	var accUsage *domain.OpenAIChunkUsage
-	consumeChunk := func(chunk *domain.OpenAIChunk) {
-		if chunk.Usage != nil {
-			accUsage = domain.MergeChunkUsage(accUsage, chunk.Usage)
-			inputTokens = accUsage.PromptTokens
-			outputTokens = accUsage.CompletionTokens
-			if accUsage.CompletionTokensDetails != nil {
-				reasoningTokens = accUsage.CompletionTokensDetails.ReasoningTokens
-			}
-			cacheReadTokens = accUsage.CacheReadTokens()
-			cacheCreationTokens = accUsage.CacheCreationTokens
-			cacheCreation1hTokens = accUsage.CacheCreation1hTokens()
-			engineCacheCreated = accUsage.CreatedCacheTokens()
+	// consumeUsage folds one usage frame into the request's accounting.
+	consumeUsage := func(u *domain.OpenAIChunkUsage) {
+		if u == nil {
+			return
 		}
+		accUsage = domain.MergeChunkUsage(accUsage, u)
+		inputTokens = accUsage.PromptTokens
+		outputTokens = accUsage.CompletionTokens
+		if accUsage.CompletionTokensDetails != nil {
+			reasoningTokens = accUsage.CompletionTokensDetails.ReasoningTokens
+		}
+		cacheReadTokens = accUsage.CacheReadTokens()
+		cacheCreationTokens = accUsage.CacheCreationTokens
+		cacheCreation1hTokens = accUsage.CacheCreation1hTokens()
+		engineCacheCreated = accUsage.CreatedCacheTokens()
+	}
+	consumeChunk := func(chunk *domain.OpenAIChunk) {
+		consumeUsage(chunk.Usage)
 		if len(chunk.Choices) == 0 {
 			return
 		}
@@ -950,15 +983,16 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		if h.usageSvc.IsContentLogEnabled() && delta.Content != "" && modelRespBuf.Len() < maxResponseBuffer {
 			modelRespBuf.WriteString(delta.Content)
 		}
-		emitted := token.Estimate(delta.Content) + token.Estimate(delta.ReasoningContent)
+		generated := delta.Content != "" || delta.ReasoningContent != ""
 		for _, tc := range delta.ToolCalls {
-			emitted += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
+			outputTally.Add(tc.Function.Name)
+			outputTally.Add(tc.Function.Arguments)
+			generated = generated || tc.Function.Name != "" || tc.Function.Arguments != ""
 		}
-		if emitted > 0 {
-			outputEstimate += emitted
-			if firstTokenAt.IsZero() {
-				firstTokenAt = time.Now()
-			}
+		outputTally.Add(delta.Content)
+		outputTally.Add(delta.ReasoningContent)
+		if generated && firstTokenAt.IsZero() {
+			firstTokenAt = time.Now()
 		}
 		streamToolNames = append(streamToolNames, streamToolCallNames(delta)...)
 	}
@@ -985,7 +1019,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		}
 		it, ot := inputTokens, outputTokens
 		if ot == 0 {
-			ot = outputEstimate
+			ot = max(outputTally.Estimate(), refusedOutput)
 		}
 		if it == 0 && req.Messages != nil {
 			it = estimateOpenAIInputTokens(req)
@@ -1017,6 +1051,13 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			if sr.Blocked != nil {
 				c.Set("guardrail_triggered", true)
 				c.Set("guardrail_rule", sr.Blocked.RuleName)
+				// The guardrail refuses the answer, not what it cost: the
+				// upstream generated the whole response before the verdict
+				// (strict) or everything up to it (window), and in strict mode
+				// its usage frame was buffered with the content now discarded.
+				// Book what it generated as on any delivered stream.
+				consumeUsage(wrapper.Usage())
+				refusedOutput = wrapper.OutputEstimate()
 				if sr.Blocked.Action == "mask" && sr.Blocked.MaskedContent != "" {
 					maskData, _ := json.Marshal(map[string]any{
 						"choices": []map[string]any{{
@@ -1141,8 +1182,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	}
 
 	// Fallback to estimation if provider didn't return usage
-	if outputTokens == 0 && outputEstimate > 0 {
-		outputTokens = outputEstimate
+	if outputTokens == 0 {
+		outputTokens = max(outputTally.Estimate(), refusedOutput)
 	}
 	// Fallback input token estimation when provider didn't send usage in stream
 	inputFromEstimate := false

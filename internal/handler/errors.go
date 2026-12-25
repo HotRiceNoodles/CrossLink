@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +49,13 @@ func resolveErrorStatus(err error) int {
 // is named as such: "retry later" would send the client round in circles
 // until the operator restores the key.
 func resolveErrorMessage(err error) string {
+	// An unknown model is a fact about the request. The resolver's own wording
+	// ("no provider found for model: x") stayed in the logs, and the client
+	// was told "upstream provider error" — a server failure to retry.
+	var notFound *router.ModelNotFoundError
+	if errors.As(err, &notFound) {
+		return fmt.Sprintf("The model `%s` does not exist or you do not have access to it.", notFound.Model)
+	}
 	if errors.Is(err, router.ErrSecretUnopenable) {
 		return "model temporarily unavailable: the stored credentials of its providers cannot be opened on this gateway; contact the operator"
 	}
@@ -61,6 +69,35 @@ func resolveErrorMessage(err error) string {
 		return "this request is restricted to a compute zone and no channel there can serve it right now; it was not sent outside the zone"
 	}
 	return safeProviderError(err)
+}
+
+// errMissingModel is a request that named no model at all — the one field
+// every request needs. Answered as a request mistake, not as a model that
+// cannot be found, and never as a gateway failure.
+var errMissingModel = errors.New("you must provide a model parameter")
+
+// openAIMissingModelBody is that answer in the OpenAI error shape.
+func openAIMissingModelBody() gin.H {
+	return gin.H{"error": gin.H{"message": errMissingModel.Error(), "type": "invalid_request_error", "param": nil, "code": nil}}
+}
+
+// anthropicMissingModelMessage is that answer in Anthropic's wording.
+const anthropicMissingModelMessage = "model: field required"
+
+// resolveErrorBody is the error envelope the OpenAI-route handlers answer a
+// Resolve failure with: the shape of OpenAI's own errors — a type, and the
+// code that says the model is the problem. It used to be a message alone,
+// reading "upstream provider error" under a 404.
+func resolveErrorBody(err error) gin.H {
+	e := gin.H{"message": resolveErrorMessage(err), "type": "server_error", "param": nil, "code": nil}
+	switch {
+	case errors.Is(err, router.ErrModelNotFound):
+		e["type"], e["code"] = "invalid_request_error", "model_not_found"
+	case resolveErrorStatus(err) != http.StatusServiceUnavailable:
+		// A policy refusal (403): not retried.
+		e["type"] = "invalid_request_error"
+	}
+	return gin.H{"error": e}
 }
 
 // mapProviderErrorStatus maps a provider error to an appropriate HTTP status code.
@@ -85,6 +122,10 @@ func mapProviderErrorStatus(err error) int {
 		if provider.RequestRejection(err) {
 			return pe.StatusCode
 		}
+	}
+	// A chain in which no route answered in time timed out; it did not fail.
+	if provider.AttemptTimeout(err) {
+		return http.StatusGatewayTimeout
 	}
 	return http.StatusBadGateway
 }
@@ -126,6 +167,9 @@ func safeProviderError(err error) string {
 	if errors.As(err, &ob) {
 		return ob.ClientMessage()
 	}
+	if errors.Is(err, router.ErrModelNotFound) {
+		return resolveErrorMessage(err)
+	}
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
 		// An upstream 400/422 is the upstream talking to the client: its own
@@ -133,9 +177,12 @@ func safeProviderError(err error) string {
 		// apply) so agent clients can match on it — see upstream_rejection.go.
 		// Every other verdict on the request itself is too.
 		if pe.StatusCode == http.StatusBadRequest || pe.StatusCode == http.StatusUnprocessableEntity || provider.RequestRejection(err) {
-			return sanitizeMessage(pe.UpstreamMessage, storageMessageLimit)
+			return forClient(pe.UpstreamMessage, storageMessageLimit)
 		}
 		return sanitizeProviderMessage(pe.Message)
+	}
+	if provider.AttemptTimeout(err) {
+		return "upstream provider timeout"
 	}
 	return "upstream provider error"
 }
@@ -172,7 +219,13 @@ func failureErrorType(err error) string {
 // deserves. The upstream's verdict on the request itself is the client's to
 // act on — no fault of the gateway's or the provider's, and nothing for an
 // operator to be paged for — so it is a warning; everything else is an error.
+// A client that closed the connection is nobody's failure at all — not even a
+// warning.
 func logChainFailure(what string, err error, attrs ...any) {
+	if errors.Is(err, context.Canceled) {
+		slog.Debug(what + ": the client went away")
+		return
+	}
 	if provider.RequestRejection(err) {
 		slog.Warn(what+": the upstream rejected the request", attrs...)
 		return
@@ -203,9 +256,11 @@ func errorInfo(err error) errorDetail {
 	}
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
+		// An error the upstream sent inside a 200 is recorded with the status it
+		// really came with; the message says that is what happened.
 		return errorDetail{
 			Message:        sanitizeMessageForLog(pe.Message),
-			UpstreamStatus: pe.StatusCode,
+			UpstreamStatus: pe.WireStatus(),
 			Code:           pe.Code,
 			Type:           pe.Type,
 			Param:          pe.Param,
@@ -286,11 +341,17 @@ func attemptsJSON(attempts []service.FallbackAttempt) datatypes.JSON {
 	return datatypes.JSON(b)
 }
 
-// sanitizeProviderMessage truncates provider error messages and strips
-// common sensitive patterns like org-xxx account identifiers. Client-facing
-// width: 200.
+// sanitizeProviderMessage truncates provider error messages and strips what
+// must not leave the gateway: addresses, credentials, org-xxx account
+// identifiers. Client-facing width: 200.
 func sanitizeProviderMessage(msg string) string {
-	return sanitizeMessage(msg, clientMessageLimit)
+	return forClient(msg, clientMessageLimit)
+}
+
+// forClient is a message on its way to a client. Redaction comes before the
+// cut: a cut through the middle of a key would leave its first half in view.
+func forClient(msg string, limit int) string {
+	return sanitizeMessage(redactForClient(msg), limit)
 }
 
 // sanitizeMessageForLog is the storage-width variant: the usage-log copy is

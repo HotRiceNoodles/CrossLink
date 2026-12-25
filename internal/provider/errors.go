@@ -65,10 +65,26 @@ type ProviderError struct {
 	// nil when absent. Clients such as Claude Code read it as one input when
 	// deciding whether to retry, so the handlers pass it through.
 	ShouldRetry *bool
+	// InSuccessBody: the upstream answered 2xx and put this error in the body
+	// instead of a response (see ErrorInSuccessBody). StatusCode is then the
+	// status the error is treated as — the one its type and code name — not the
+	// one the upstream sent.
+	InSuccessBody bool
 }
 
 func (e *ProviderError) Error() string {
 	return e.Message
+}
+
+// WireStatus is the HTTP status the upstream really sent with this error —
+// 200 for one it put inside a success body (InSuccessBody), StatusCode for
+// every other. StatusCode itself is then the status the error is treated as,
+// which is what classification must read; a ledger row must say what happened.
+func (e *ProviderError) WireStatus() int {
+	if e.InSuccessBody {
+		return http.StatusOK
+	}
+	return e.StatusCode
 }
 
 // errorEnvelope decodes the three error shapes seen in the wild:
@@ -242,6 +258,98 @@ func ErrorFromResponse(statusCode int, body []byte, header http.Header) *Provide
 	return pe
 }
 
+// ErrorInSuccessBody is the error of an upstream that answered 2xx with an error
+// in the body instead of a response — a gateway that relays its backend's
+// failure under its own 200, a vendor whose errors come back as 200. Read
+// without it, such an answer is booked as an empty success: nothing to see for
+// the client, zero tokens for the ledger, the route healthy and never failed
+// over.
+//
+// It is nil for a body that is a response. An error is the "error" member the
+// OpenAI, Anthropic and Zhipu shapes carry (an object or a text, not null or
+// empty). It is typed as if the upstream had sent the status its type and code
+// name (see embeddedErrorStatus): a verdict on the request stays the client's
+// to act on, everything else is this route's failure.
+func ErrorInSuccessBody(body []byte, header http.Header) *ProviderError {
+	var probe struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &probe) != nil {
+		return nil
+	}
+	if member := strings.TrimSpace(string(probe.Error)); member == "" || member == "null" || member == `""` || member == "{}" {
+		return nil
+	}
+	return errorInSuccessBody(body, header)
+}
+
+// ResponsesErrorInSuccessBody is ErrorInSuccessBody for the body of a
+// Responses API answer, which carries errors two ways. An object of type
+// "error" is an error. A response object whose status is "failed" is a
+// response — it carries its error inside, for the client to read — and is left
+// alone.
+func ResponsesErrorInSuccessBody(body []byte, header http.Header) *ProviderError {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(body, &probe) != nil || !strings.EqualFold(strings.TrimSpace(probe.Type), "error") {
+		return nil
+	}
+	return errorInSuccessBody(body, header)
+}
+
+func errorInSuccessBody(body []byte, header http.Header) *ProviderError {
+	var env errorEnvelope
+	_ = json.Unmarshal(body, &env)
+	pe := ErrorFromResponse(embeddedErrorStatus(env.typ(), env.code()), body, header)
+	pe.InSuccessBody = true
+	pe.Message += " [the upstream sent this error with HTTP 200]"
+	return pe
+}
+
+// streamFrameError is the error of an upstream's error frame when it is the
+// first frame of a 200 stream — the upstream opened the stream only to fail
+// the request in it. Typed as if the frame had come under the status its type
+// and code name, exactly like an error inside a 200 body.
+func streamFrameError(frame []byte) *ProviderError {
+	var env errorEnvelope
+	_ = json.Unmarshal(frame, &env)
+	pe := ErrorFromResponse(embeddedErrorStatus(env.typ(), env.code()), frame, nil)
+	pe.InSuccessBody = true
+	pe.Message += " [the upstream sent this error inside a 200 stream]"
+	return pe
+}
+
+// embeddedErrorStatus is the status an error sent inside a 2xx body is treated
+// as: the one its type and code name, so it is classified, failed over, held
+// against the route or relayed to the client exactly as it would have been
+// under that status. An error that names none of them is the upstream's own
+// failure.
+func embeddedErrorStatus(typ, code string) int {
+	t := strings.ToLower(strings.TrimSpace(typ + " " + code))
+	switch {
+	case strings.Contains(t, "rate_limit"), strings.Contains(t, "rate limit"), strings.Contains(t, "throttl"),
+		strings.Contains(t, "quota"), strings.Contains(t, "too_many_requests"),
+		t == "requests", t == "tokens":
+		return http.StatusTooManyRequests
+	case strings.Contains(t, "permission"), strings.Contains(t, "forbidden"), strings.Contains(t, "access_denied"),
+		strings.Contains(t, "access denied"):
+		return http.StatusForbidden
+	case strings.Contains(t, "auth"), strings.Contains(t, "api_key"), strings.Contains(t, "api key"),
+		strings.Contains(t, "unauthorized"), strings.Contains(t, "credential"):
+		return http.StatusUnauthorized
+	case strings.Contains(t, "not_found"):
+		return http.StatusNotFound
+	case strings.Contains(t, "too_large"), strings.Contains(t, "payload"):
+		return http.StatusRequestEntityTooLarge
+	case strings.Contains(t, "invalid_request"), strings.Contains(t, "validation"), strings.Contains(t, "bad_request"),
+		strings.Contains(t, "invalid_param"), strings.Contains(t, "context_length"), strings.Contains(t, "content_filter"),
+		strings.Contains(t, "content_policy"), strings.Contains(t, "param"):
+		return http.StatusBadRequest
+	}
+	return http.StatusBadGateway
+}
+
 // parseRetryAfter accepts delay-seconds and HTTP-date forms and returns the
 // (bounded) delay. Non-positive and unparsable values report ok=false.
 func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
@@ -381,6 +489,40 @@ func IsRetryableError(err error) bool {
 	default:
 		return true
 	}
+}
+
+// AttemptTimeout reports a failure caused by a deadline rather than by an
+// answer: the attempt's own context expired, or a transport timeout fired
+// (the stream transport's header timeout, an adapter's client timeout — on
+// Go 1.23+ those answer context.DeadlineExceeded too). It cannot tell a
+// client that went away from a route that kept the gateway waiting; the
+// caller can, by looking at the request's own context.
+func AttemptTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// AttemptFailureType types a failed attempt that ClassifyError leaves untyped
+// although the request itself is still live — which is the caller's to check.
+// ClassifyError reads every cancellation as a client going away and every
+// unknown error as nobody's; but while the request is live, the attempt
+// failed on the gateway's side of the wire: a route that did not answer in
+// time (timeout), one whose connection broke (network), or one that answered
+// 200 with a body the gateway could not read (server).
+func AttemptFailureType(err error) ErrorType {
+	if AttemptTimeout(err) {
+		return ErrorTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return ErrorNetwork
+	}
+	return ErrorServer
 }
 
 // RequestRejection reports whether err is an upstream's 4xx verdict on the

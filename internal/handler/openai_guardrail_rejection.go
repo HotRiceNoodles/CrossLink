@@ -1,0 +1,121 @@
+package handler
+
+import (
+	"time"
+
+	"github.com/crosslink/internal/domain"
+	"github.com/crosslink/internal/middleware"
+	"github.com/crosslink/internal/router"
+	"github.com/crosslink/internal/service"
+	"github.com/gin-gonic/gin"
+	"gorm.io/datatypes"
+)
+
+// openAINonStreamUsage is what a non-stream chat completion consumed, as the
+// ledger row and the budget settle on it.
+type openAINonStreamUsage struct {
+	inputTokens, outputTokens int
+	// inputFromEstimate: the input count is the gateway's, not the upstream's.
+	inputFromEstimate                         bool
+	reasoningTokens                           int
+	cacheRead, cacheCreation, cacheCreation1h int
+	engineCacheCreated                        int
+	cc                                        service.CacheCost
+}
+
+// settleNonStreamUsage books on the request context what the upstream generated
+// for a non-stream response — the tokens, the prices and the cost — which is
+// what the budget, the TPM counter and the plan account settle from. A response
+// that is delivered and one the guardrail refuses are booked the same way: the
+// upstream generated and billed both.
+//
+// The numbers are the upstream's; for whichever it left at zero, an estimate of
+// the request and of what came back — the stream path books the same way. A
+// response the upstream answered without usage used to be booked 0/0: free to
+// the key, the team and every budget.
+func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIRequest, route *router.RouteResult, resp *domain.OpenAIResponse) openAINonStreamUsage {
+	u := openAINonStreamUsage{
+		inputTokens:        resp.Usage.PromptTokens,
+		outputTokens:       resp.Usage.CompletionTokens,
+		reasoningTokens:    extractReasoningTokens(resp.Usage.CompletionTokensDetails),
+		cacheRead:          domain.CacheReadTokensOf(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens),
+		cacheCreation:      resp.Usage.CacheCreationTokens,
+		cacheCreation1h:    resp.Usage.CacheCreation1hTokens(),
+		engineCacheCreated: resp.Usage.CreatedCacheTokens(),
+	}
+	if u.inputTokens == 0 {
+		u.inputTokens = estimateOpenAIInputTokens(req)
+		u.inputFromEstimate = true
+	}
+	if u.outputTokens == 0 {
+		u.outputTokens = domain.EstimateOutputTokens(resp)
+	}
+	route.Reprice(u.inputTokens)
+	c.Set("input_tokens", u.inputTokens)
+	c.Set("output_tokens", u.outputTokens)
+	c.Set("input_price", route.InputPrice)
+	c.Set("output_price", route.OutputPrice)
+	// Stash for the debug recorder (internal/debug reads these keys off the context).
+	c.Set("cache_read_tokens", u.cacheRead)
+	c.Set("cache_creation_tokens", u.cacheCreation)
+	c.Set("cache_creation_1h_tokens", u.cacheCreation1h)
+	// Prompt-cache pricing (mapping extra_config; no adjustment unless the
+	// mapping opts in). The precomputed "cost" keeps the usage row and
+	// ReportBudgetUsage on the same number, as the /v1/messages path does.
+	u.cc = service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
+		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice)
+	c.Set("cost", u.cc.Cost)
+	settlePlanAccount(c, route, u.inputTokens+u.outputTokens)
+	return u
+}
+
+// refuseNonStream answers a non-stream response the guardrail refused and books
+// what the upstream generated for it (see guardrailRejection).
+func (h *OpenAIHandler) refuseNonStream(c *gin.Context, req *domain.OpenAIRequest, route *router.RouteResult, result *service.FallbackResult,
+	resp *domain.OpenAIResponse, start time.Time, sessionID string, retryCount int, rej guardrailRejection) {
+	u := h.settleNonStreamUsage(c, req, route, resp)
+	c.JSON(rej.status, gin.H{"error": gin.H{"type": rej.kind, "message": rej.message}})
+
+	var apiKeyID, teamID int64
+	if key := middleware.GetAPIKeyFromContext(c); key != nil {
+		apiKeyID = key.ID
+		if key.TeamID != nil {
+			teamID = *key.TeamID
+		}
+	}
+	entry := &service.UsageEntry{
+		GinRequestID:               c.GetString("request_id"),
+		RouteType:                  "openai",
+		ModelRequested:             req.Model,
+		ModelUsed:                  route.ProviderModel,
+		ProviderID:                 route.ProviderRow.ID,
+		ProviderAccountID:          route.AccountID,
+		PlanOverflow:               result.PlanOverflow,
+		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
+		AffinityHit:                route.AffinityHit,
+		APIKeyID:                   apiKeyID,
+		TeamID:                     teamID,
+		OrgID:                      c.GetInt64("org_id"),
+		InputTokens:                u.inputTokens,
+		OutputTokens:               u.outputTokens,
+		InputPrice:                 route.InputPrice,
+		OutputPrice:                route.OutputPrice,
+		PricingDetail:              datatypes.JSON(route.PricingDetail(u.inputTokens)),
+		LatencyMs:                  time.Since(start).Milliseconds(),
+		Attempts:                   attemptsJSON(result.Attempts),
+		FallbackCount:              result.FallbackCount,
+		RetryCount:                 retryCount,
+		ReasoningTokens:            u.reasoningTokens,
+		CacheReadTokens:            u.cacheRead,
+		CacheCreationTokens:        u.cacheCreation,
+		CacheCreation1hTokens:      u.cacheCreation1h,
+		EngineCacheCreatedTokens:   u.engineCacheCreated,
+		CacheDiscount:              &u.cc.Discount,
+		PrecomputedCost:            u.cc.Cost,
+		SessionID:                  sessionID,
+		TemplateID:                 readTemplateID(c),
+		PriceMultiplier:            readPriceMultiplier(c),
+	}
+	rej.markRefused(entry)
+	submitAttributedUsage(h.usageSvc, c, entry, nil)
+}

@@ -47,6 +47,12 @@ func responsesRelaysRefusal(status int, body []byte) bool {
 func (h *ResponsesHandler) relayResponsesRefusal(c *gin.Context, route *router.RouteResult, req *domain.ResponsesRequest, r *responsesRawResult, start time.Time, fallbackCount, retryCount int) {
 	refusal := provider.ErrorFromResponse(r.status, r.raw, nil)
 	c.Set("provider", route.Provider.Name())
-	c.Data(r.status, "application/json", r.raw)
+	if c.Writer.Written() {
+		// A 200 stream is already out — a keep-alive went out while an earlier
+		// route was waited on: the refusal is told in it, as any failure is.
+		writeResponsesStreamFailure(c, refusal)
+	} else {
+		c.Data(r.status, "application/json", r.raw)
+	}
 	h.logRejection(c, route, req.Model, r.status, failureErrorType(refusal), errorInfo(refusal), start, fallbackCount, retryCount)
 }

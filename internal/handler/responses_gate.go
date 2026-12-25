@@ -951,13 +951,13 @@ func streamRawGuarded(c *gin.Context, rc io.Reader, session *router.SessionAffin
 			c.Set("guardrail_triggered", true)
 			c.Set("guardrail_rule", fin.result.RuleName)
 		}
-		return nil
+		return responsesRelayEndOfStream(c, peek, providerName)
 	}
 	if blocked := gate.WindowFinal(c.Request.Context()); blocked != nil {
 		writeResponsesGuardrailError(c, blocked)
 		return nil
 	}
-	return nil
+	return responsesRelayEndOfStream(c, peek, providerName)
 }
 
 // responsesPlacedLeaf is one model-authored text of a non-stream Responses

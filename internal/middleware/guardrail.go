@@ -121,7 +121,7 @@ func GuardrailsRequest(svc *guardrail.GuardrailService, toolObs domain.ToolObser
 			}
 			// Response engines are opened only after request-side approval;
 			// contextual engines receive the transformed request when masked.
-			if probe.Stream && svc.StreamMode() == "incremental" {
+			if probe.Stream {
 				meta := guardrail.CheckRequest{Content: streamContent, Prompt: originalPrompt, Model: probe.Model, Direction: guardrail.DirectionResponse, OrgID: c.GetInt64("org_id")}
 				if key := GetAPIKeyFromContext(c); key != nil {
 					meta.APIKeyID = key.ID
@@ -129,12 +129,28 @@ func GuardrailsRequest(svc *guardrail.GuardrailService, toolObs domain.ToolObser
 						meta.TeamID = *key.TeamID
 					}
 				}
-				finish, err := installIncrementalStream(c, svc, meta)
-				if err != nil {
-					c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "guardrail_error", "message": "stream guardrail unavailable"}})
-					return
+				switch svc.StreamMode() {
+				case "incremental":
+					finish, err := installIncrementalStream(c, svc, meta)
+					if err != nil {
+						c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "guardrail_error", "message": "stream guardrail unavailable"}})
+						return
+					}
+					defer finish()
+				case "window":
+					// Window mode streams each chunk before the check that
+					// reads it: it can block, it cannot mask — a mask verdict
+					// arrives with the text already at the client. A mask rule
+					// on this response takes it out of window mode: the whole
+					// response is checked before anything reaches the client.
+					// (Incremental mode makes the same fallback for engines
+					// that cannot stream; see GuardrailService.ResponseMaskRule.)
+					if svc.ResponseMaskRule(c.Request.Context(), &meta) {
+						c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), guardrail.CtxKeyStrictStream, true))
+						c.Header("X-Guardrail-Stream-Mode", "strict")
+						c.Header("X-Guardrail-Stream-Fallback", "mask_rule")
+					}
 				}
-				defer finish()
 			}
 			c.Next()
 		}

@@ -384,7 +384,15 @@ func (r *ResponseStream) Close() {
 // includes direct handler calls and paths that do not run request middleware.
 const CtxKeyIncremental CtxKey = "guardrail_incremental_active"
 
+// StreamModeFor is the mode one response is streamed in: the configured
+// mode, narrowed by what the request carries in its context. A request
+// marked CtxKeyStrictStream is checked as a whole whatever the configuration
+// says — a mask rule cannot be honoured in window mode (see
+// ResponseMaskRule) — and incremental mode needs the installed SSE gate.
 func (s *GuardrailService) StreamModeFor(ctx context.Context) string {
+	if ctx != nil && ctx.Value(CtxKeyStrictStream) == true {
+		return "strict"
+	}
 	mode := s.StreamMode()
 	if mode == "incremental" && (ctx == nil || ctx.Value(CtxKeyIncremental) != true) {
 		return "strict"
