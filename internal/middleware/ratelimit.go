@@ -107,10 +107,18 @@ type tpmReservations struct {
 	Org  int // tokens reserved at org level (0 = no reservation)
 }
 
-// tpmWindowTTLSeconds is the Redis TTL for every TPM counter — reservation
-// AND settlement must use the same value: a shorter settlement TTL lets
-// window-edge keys expire early and under-count.
-const tpmWindowTTLSeconds = 120
+// tpmWindowTTLSeconds is the Redis TTL for every TPM counter — one minute,
+// the length a TPM limit is stated in, and the window RPM already counts in.
+// Reservation AND settlement must use the same value: a shorter settlement
+// TTL lets window-edge keys expire early and under-count.
+//
+// It was 120 seconds, and the limit was still "per minute": a client that
+// kept sending was held to one minute's tokens per two minutes — half of what
+// it was allowed — while one that paused for two minutes between bursts got
+// the whole allowance every time. Like every fixed window, a minute's
+// boundary lets a little more than one minute's tokens through in a short
+// span (at most twice the limit, across the boundary); RPM has the same edge.
+const tpmWindowTTLSeconds = 60
 
 // refundTPMReservation rolls back a reservation using the negative-delta-safe
 // script (no-op on a missing/expired key) with the same window TTL as the
@@ -459,13 +467,6 @@ func tpmLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgC
 			}
 		}
 
-		if limit <= 0 {
-			c.Set("tpm_key", tpmKey)
-			c.Set("tpm_reservations", res)
-			c.Next()
-			return
-		}
-
 		// Use token estimation if available, fallback to default reservation
 		reservation := estimateTokens(c)
 		if reservation <= 0 || reservation < defaultReservation {
@@ -475,27 +476,34 @@ func tpmLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgC
 		ctx := c.Request.Context()
 		windowTTL := tpmWindowTTLSeconds
 
-		// Key-level TPM: atomic reserve
-		result, err := reserveTPMAtomicScript.Run(ctx, rdb, []string{tpmKey}, reservation, limit, windowTTL).Int64Slice()
-		if err != nil {
-			if failClosed {
-				writeGatewayError(c, http.StatusServiceUnavailable, "server_error", "rate limiter unavailable")
+		// Key-level TPM: atomic reserve. With no global TPM and none on the
+		// key there is no key-level counter to reserve against — and that
+		// used to end this middleware here, so a team's and an organization's
+		// own TPM limits were never checked under the default configuration
+		// (rate_limit.tpm = 0). RPM reads a global 0 as switching off the
+		// global counter alone; TPM now does too.
+		if limit > 0 {
+			result, err := reserveTPMAtomicScript.Run(ctx, rdb, []string{tpmKey}, reservation, limit, windowTTL).Int64Slice()
+			if err != nil {
+				if failClosed {
+					writeGatewayError(c, http.StatusServiceUnavailable, "server_error", "rate limiter unavailable")
+					return
+				}
+				c.Set("tpm_key", tpmKey)
+				c.Set("tpm_reservations", res)
+				c.Next()
 				return
 			}
-			c.Set("tpm_key", tpmKey)
-			c.Set("tpm_reservations", res)
-			c.Next()
-			return
+			if len(result) > 1 && result[1] == 0 {
+				abortTPMLimit(c, rdb, tpmKey, limit, "token rate limit exceeded")
+				return
+			}
+			// Set X-RateLimit headers for successful key-level check
+			if len(result) > 0 {
+				setRateLimitHeaders(c, limit, limit-int(result[0]), rdb, tpmKey)
+			}
+			res.Key = reservation
 		}
-		if len(result) > 1 && result[1] == 0 {
-			abortTPMLimit(c, rdb, tpmKey, limit, "token rate limit exceeded")
-			return
-		}
-		// Set X-RateLimit headers for successful key-level check
-		if len(result) > 0 {
-			setRateLimitHeaders(c, limit, limit-int(result[0]), rdb, tpmKey)
-		}
-		res.Key = reservation
 
 		// Team-level TPM limiting (API key or JWT admin routes)
 		teamID := resolveTeamID(c, apiKey)
@@ -509,8 +517,10 @@ func tpmLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgC
 					// negative-delta-safe script — a bare DECRBY can resurrect
 					// an expired key as a negative counter with no TTL, gifting
 					// free headroom for the rest of the new window.
-					refundTPMReservation(ctx, rdb, tpmKey, reservation)
-					res.Key = 0
+					if res.Key > 0 {
+						refundTPMReservation(ctx, rdb, tpmKey, reservation)
+						res.Key = 0
+					}
 					abortTPMLimit(c, rdb, teamTPMKey, team.TPMLimit, "team token rate limit exceeded")
 					return
 				}
@@ -530,8 +540,10 @@ func tpmLimit(rdb *redis.Client, p RateLimitProvider, teamCache *TeamCache, orgC
 					if orgErr == nil && len(orgResult) > 1 && orgResult[1] == 0 {
 						// Org rejected: refund key and team reservations (same
 						// negative-delta-safe script rationale as above).
-						refundTPMReservation(ctx, rdb, tpmKey, reservation)
-						res.Key = 0
+						if res.Key > 0 {
+							refundTPMReservation(ctx, rdb, tpmKey, reservation)
+							res.Key = 0
+						}
 						if res.Team > 0 && teamID > 0 {
 							teamTPMKey := fmt.Sprintf("tpm:team:%d", teamID)
 							refundTPMReservation(ctx, rdb, teamTPMKey, reservation)

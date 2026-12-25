@@ -185,7 +185,8 @@ func RequireModel() gin.HandlerFunc {
 		// truncating large uploads. The exemption is decided by the ROUTE,
 		// never by the client-supplied Content-Type: a JSON route with a
 		// spoofed multipart header used to skip this check altogether and let
-		// a model-restricted key call any model (audit #10).
+		// a model-restricted key call any model (audit #10). The check is not
+		// skipped: their handlers run it on the parsed form (ModelAllowedFor).
 		if isFileUploadPath(c.Request.URL.Path) &&
 			strings.HasPrefix(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
 			c.Next()
@@ -211,22 +212,43 @@ func RequireModel() gin.HandlerFunc {
 			return
 		}
 
-		// Entries may be patterns ("glm-*", "*") as well as exact names.
-		allowed := false
-		for _, m := range models {
-			if router.MatchModelPattern(m, probe.Model) {
-				allowed = true
-				break
-			}
-		}
-
-		if !allowed {
-			writeGatewayError(c, http.StatusForbidden, "permission_error", "model not allowed for this key")
+		if !ModelAllowedFor(c, probe.Model) {
+			RefuseModel(c)
 			return
 		}
 
 		c.Next()
 	}
+}
+
+// ModelAllowedFor reports whether the request's key may use model — the
+// check RequireModel makes, for a route that learns its model only once the
+// body is parsed. The file-upload routes are those: the model is a form
+// field there, RequireModel reads it off the JSON body or not at all, and a
+// key allowed one model could edit images or transcribe audio with any
+// model of the deployment. Entries may be patterns ("glm-*", "*") as well
+// as exact names.
+func ModelAllowedFor(c *gin.Context, model string) bool {
+	key := GetAPIKeyFromContext(c)
+	if key == nil {
+		return true
+	}
+	var models []string
+	if json.Unmarshal(key.AllowedModels, &models) != nil || len(models) == 0 {
+		return true
+	}
+	for _, m := range models {
+		if router.MatchModelPattern(m, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// RefuseModel is the answer to a model the key may not use — the same one
+// RequireModel gives, so a client is told the same thing on every route.
+func RefuseModel(c *gin.Context) {
+	writeGatewayError(c, http.StatusForbidden, "permission_error", "model not allowed for this key")
 }
 
 // RequireRoute checks if the API key allows the requested route type.

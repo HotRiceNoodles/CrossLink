@@ -22,15 +22,17 @@ import (
 //	auth_fail_bad:<addr>            the digests of the DIFFERENT credentials the
 //	                                address had rejected in the window. Its size
 //	                                reaching maxFailures refuses the address: that
-//	                                many wrong keys is a spray. Any success from
-//	                                the address clears it.
+//	                                many wrong keys is a spray. Nothing clears it
+//	                                but the window — not even a success (see
+//	                                clearAuthFailuresAfterSuccess).
 //	auth_fail_cred:<addr>:<digest>  the failures of ONE credential here. Past
 //	                                authFailPairLimit only that credential is
 //	                                refused, until authFailPairWindow has passed
 //	                                since its last failure: a tight loop on a
 //	                                revoked key stops costing a lookup per
 //	                                request, and a key fixed in the meantime is
-//	                                let through as soon as the loop pauses.
+//	                                let through as soon as the loop pauses — or
+//	                                as soon as it succeeds, which clears its count.
 //
 // The address used to count every failure, so one revoked key left in one
 // batch job locked out the whole office behind that NAT — and relocked it
@@ -45,11 +47,6 @@ const (
 	authFailPairLimit  = 5
 	authFailPairWindow = time.Minute
 )
-
-// ctxAuthFailCounter carries what AuthFailureLimit read into the success
-// path: true when the address has failures on record, false when none, unset
-// when it could not tell (no Redis, or a Redis error).
-const ctxAuthFailCounter = "auth_fail_counter"
 
 // ctxAuthFailPair is how often this request's own credential has failed from
 // this address; the success path clears the pair only when there is one.
@@ -331,8 +328,7 @@ func AuthFailureLimit(rdb *redis.Client, maxFailures int, window time.Duration, 
 		}
 		bad, pair, retryAfter := reply[0], reply[1], reply[2]
 		// Remembered for the success path (clearAuthFailuresAfterSuccess): a
-		// Redis error leaves them unset — the counts are then unknown.
-		c.Set(ctxAuthFailCounter, bad > 0)
+		// Redis error leaves it unset — the count is then unknown.
 		c.Set(ctxAuthFailPair, int(pair))
 		if pair >= authFailPairLimit {
 			tooManyAuthFailures(c, "too many failed authentication attempts with this key", time.Duration(retryAfter)*time.Second)
@@ -370,9 +366,11 @@ func RecordAuthFailure(rdb *redis.Client, ip, credential string, window time.Dur
 		int(window.Seconds()), digest, int(authFailPairWindow.Seconds()))
 }
 
-// ClearAuthFailures forgets the credentials an address had rejected (on
-// success), in Redis and in the in-process fallback. A single credential's
-// own count is not touched: it expires with its minute.
+// ClearAuthFailures forgets the credentials an address had rejected, in Redis
+// and in the in-process fallback. An explicit reset (tests, an operator
+// unblocking an address) — a request that authenticates no longer calls it,
+// see clearAuthFailuresAfterSuccess. A single credential's own count is not
+// touched: it expires with its minute.
 func ClearAuthFailures(rdb *redis.Client, ip string, keyPrefix string) {
 	addr := rateLimitAddr(ip)
 	authFailFallback.clear(addr)

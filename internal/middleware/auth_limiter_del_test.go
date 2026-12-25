@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -66,8 +67,12 @@ func TestAuth_SuccessSendsNoDelWithoutFailures(t *testing.T) {
 	}
 }
 
-// With failures on record the success still clears them.
-func TestAuth_SuccessClearsRecordedFailures(t *testing.T) {
+// A success does NOT forget the other credentials its address had rejected.
+// It used to: a success proves only that the caller holds one valid key, which
+// is exactly what someone trying keys holds too — see the test at the end of
+// this file. The succeeded credential had no failures of its own here, so
+// there is nothing to delete at all.
+func TestAuth_SuccessLeavesTheAddressRejectedCredentials(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	dels := &delCounter{}
 	rdb.AddHook(dels)
@@ -77,17 +82,18 @@ func TestAuth_SuccessClearsRecordedFailures(t *testing.T) {
 	if code := authenticatedRequest(authChain(rdb), "10.7.7.8"); code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", code)
 	}
-	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:bad:10.7.7.8").Result(); exists != 0 {
-		t.Fatal("the address's rejected credentials must be cleared by a success")
+	if n, _ := rdb.SCard(ctxBG(), "auth_fail:bad:10.7.7.8").Result(); n != 2 {
+		t.Fatalf("the address's rejected credentials expire with their window, not with a success; %d left", n)
 	}
-	if dels.n != 1 {
-		t.Fatalf("the success sent %d DEL(s), want exactly the one", dels.n)
+	if dels.n != 0 {
+		t.Fatalf("the success sent %d DEL(s), want none", dels.n)
 	}
 }
 
 // A credential that failed from this address before it was fixed must not
 // keep its count once it has succeeded: the next request with it is not
-// refused for failures that are no longer happening.
+// refused for failures that are no longer happening. Its address keeps the
+// record of the rejection itself.
 func TestAuth_SuccessClearsTheCredentialOwnCount(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	dels := &delCounter{}
@@ -102,17 +108,18 @@ func TestAuth_SuccessClearsTheCredentialOwnCount(t *testing.T) {
 	if exists, _ := rdb.Exists(ctxBG(), authFailCredKey("", "10.7.7.10", credentialDigest("config-secret"))).Result(); exists != 0 {
 		t.Fatal("the credential's own count must be cleared by its success")
 	}
-	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:bad:10.7.7.10").Result(); exists != 0 {
-		t.Fatal("the address's rejected credentials must be cleared by a success")
+	if n, _ := rdb.SCard(ctxBG(), "auth_fail:bad:10.7.7.10").Result(); n != 1 {
+		t.Fatalf("the address's rejected credentials are not cleared by a success; %d left", n)
 	}
 	if dels.n != 1 {
-		t.Fatalf("both keys go in one DEL, got %d", dels.n)
+		t.Fatalf("the success sent %d DEL(s), want exactly the one", dels.n)
 	}
 }
 
-// When the limiter did not run for this request the counter's state is
-// unknown: the success clears it the way it always did.
-func TestAuth_SuccessClearsWhenLimiterDidNotRun(t *testing.T) {
+// When the limiter did not run for this request its counts are unknown: the
+// credential's own count is cleared (it is cheap, and the credential just
+// proved itself), the address's rejected credentials never are.
+func TestAuth_SuccessWithTheLimiterNotRun(t *testing.T) {
 	rdb, _ := setupTestRedis(t)
 	dels := &delCounter{}
 	rdb.AddHook(dels)
@@ -126,10 +133,52 @@ func TestAuth_SuccessClearsWhenLimiterDidNotRun(t *testing.T) {
 	if code := authenticatedRequest(r, "10.7.7.9"); code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", code)
 	}
-	if exists, _ := rdb.Exists(ctxBG(), "auth_fail:bad:10.7.7.9").Result(); exists != 0 {
-		t.Fatal("the failure counter must be cleared when the limiter did not run")
+	if n, _ := rdb.SCard(ctxBG(), "auth_fail:bad:10.7.7.9").Result(); n != 1 {
+		t.Fatalf("the address's rejected credentials must stay; %d left", n)
 	}
 	if dels.n != 1 {
-		t.Fatalf("the success sent %d DEL(s), want exactly the one", dels.n)
+		t.Fatalf("the success sent %d DEL(s), want exactly the one (the credential's own count)", dels.n)
+	}
+}
+
+// Someone who holds one valid key and tries others must still run into the
+// address's limit. A success used to clear the address's rejected credentials,
+// so one valid request between every two guesses kept it below the limit
+// forever: an unlimited number of keys to try.
+func TestAuth_AValidKeyDoesNotKeepASprayingAddressBelowItsLimit(t *testing.T) {
+	resetFallback()
+	rdb, _ := setupTestRedis(t)
+	r := authChain(rdb) // the limit is 5 distinct credentials
+
+	for i := 1; i < 5; i++ {
+		RecordAuthFailure(rdb, "10.7.7.11", fmt.Sprintf("guess-%d", i), time.Minute, "")
+		if code := authenticatedRequest(r, "10.7.7.11"); code != http.StatusOK {
+			t.Fatalf("below the limit the valid key goes through; after %d guesses got %d", i, code)
+		}
+	}
+	RecordAuthFailure(rdb, "10.7.7.11", "guess-5", time.Minute, "")
+	if code := authenticatedRequest(r, "10.7.7.11"); code != http.StatusTooManyRequests {
+		t.Fatalf("the limit is distinct rejected credentials, valid traffic in between or not; got %d", code)
+	}
+}
+
+// The same without Redis: the in-process fallback counts the same way.
+func TestAuth_AValidKeyDoesNotKeepASprayingAddressBelowItsLimit_NoRedis(t *testing.T) {
+	resetFallback()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(AuthFailureLimit(nil, 3, time.Minute, ""))
+	r.Use(Auth("config-secret", nil, nil, service.NoopPolicy{}, nil, nil))
+	r.GET("/", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	for i := 1; i < 3; i++ {
+		RecordAuthFailure(nil, "10.7.7.12", fmt.Sprintf("guess-%d", i), time.Minute, "")
+		if code := authenticatedRequest(r, "10.7.7.12"); code != http.StatusOK {
+			t.Fatalf("below the limit the valid key goes through; after %d guesses got %d", i, code)
+		}
+	}
+	RecordAuthFailure(nil, "10.7.7.12", "guess-3", time.Minute, "")
+	if code := authenticatedRequest(r, "10.7.7.12"); code != http.StatusTooManyRequests {
+		t.Fatalf("the fallback must refuse the address at its limit too; got %d", code)
 	}
 }

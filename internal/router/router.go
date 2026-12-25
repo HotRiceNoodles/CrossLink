@@ -45,6 +45,17 @@ var ErrResolveContention = errors.New("resolve contention")
 // two apart.
 var ErrSecretUnopenable = errors.New("stored provider secret cannot be opened")
 
+// ErrModelNotFound is returned by Resolve when no mapping is registered for
+// the model at all. A fact about the request, not a condition of the gateway:
+// the next retry gets the same answer. ModelNotFoundError carries the name.
+var ErrModelNotFound = errors.New("no provider found for model")
+
+// ModelNotFoundError is Resolve's answer for a model nothing is mapped to.
+type ModelNotFoundError struct{ Model string }
+
+func (e *ModelNotFoundError) Error() string { return ErrModelNotFound.Error() + ": " + e.Model }
+func (e *ModelNotFoundError) Unwrap() error { return ErrModelNotFound }
+
 type Resolver struct {
 	registry       *provider.Registry
 	repo           ProviderModelRepo
@@ -364,6 +375,13 @@ func (r *Resolver) SetRuleEngine(e *RuleEngine) {
 }
 
 func (r *Resolver) Resolve(ctx context.Context, modelName string, orgID int64) ([]*RouteResult, error) {
+	// A NUL byte in a model name is no route. PostgreSQL refuses to even look
+	// for it (SQLSTATE 22021), and that one failed read used to be taken as
+	// the mapping directory being down: answered 503 with a Retry-After, and
+	// the name marked degraded. It is the unknown model it is.
+	if strings.ContainsRune(modelName, 0) {
+		return nil, &ModelNotFoundError{Model: strings.ReplaceAll(modelName, string(rune(0)), "")}
+	}
 	// Rules run before the lookup (design §3.4): the first match may rewrite
 	// the target model, and its pin — or a guardrail's, which landed on the
 	// same state holder earlier in the chain — filters the routes below.
@@ -841,7 +859,7 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 	}
 	models = mergeWildcard(models, wildcardTargets(rules, modelName), fromWildcard)
 	if len(models) == 0 {
-		return nil, fmt.Errorf("no provider found for model: %s", modelName)
+		return nil, &ModelNotFoundError{Model: modelName}
 	}
 
 	// Filter active models with registered providers

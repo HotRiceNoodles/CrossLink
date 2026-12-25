@@ -217,28 +217,30 @@ func AuthenticateAPIKey(c *gin.Context, cfg KeyAuthConfig) KeyAuthOutcome {
 }
 
 // clearAuthFailuresAfterSuccess forgets, once a request authenticated, the
-// credentials its address had rejected and the count of the credential that
-// just succeeded. The Redis DEL goes out only when there is something to
-// delete: the limiter read both counts on the way in, and for an address
-// without failures — nearly every request — that read already said there is
-// none. When it could not read (no Redis, a Redis error) the DEL is sent as
-// it always was.
+// failures its own credential had piled up at this address: a key that was
+// fixed in the meantime must not stay refused for failures that are no longer
+// happening. The Redis DEL goes out only when there is something to delete —
+// the limiter read the count on the way in.
+//
+// The OTHER credentials the address had rejected are not forgotten. A success
+// proves only that the caller holds one valid key — which is exactly what
+// someone trying keys holds too. Any success used to clear them, so
+// alternating one valid key with guessed ones kept the address below its limit
+// forever: the lock never came. They now expire with their window. An address
+// is refused only when that many DIFFERENT credentials were rejected from it
+// inside one window — a stale key in a batch job, or a few misconfigured
+// clients, never add up to that.
 func clearAuthFailuresAfterSuccess(c *gin.Context, rdb *redis.Client) {
-	addr := rateLimitAddr(c.ClientIP())
-	authFailFallback.clear(addr)
-	var keys []string
-	if recorded, known := c.Get(ctxAuthFailCounter); !known || recorded.(bool) {
-		keys = append(keys, authFailBadKey("", addr))
-	}
-	if credential := extractAPIKey(c); credential != "" {
-		digest := credentialDigest(credential)
-		if n, known := c.Get(ctxAuthFailPair); known && n.(int) > 0 {
-			authFailFallback.clear(authFailPairFallbackKey("", addr, digest))
-			keys = append(keys, authFailCredKey("", addr, digest))
-		}
-	}
-	if rdb == nil || len(keys) == 0 {
+	credential := extractAPIKey(c)
+	if credential == "" {
 		return
 	}
-	rdb.Del(context.Background(), keys...)
+	n, known := c.Get(ctxAuthFailPair)
+	if !known || n.(int) > 0 {
+		addr, digest := rateLimitAddr(c.ClientIP()), credentialDigest(credential)
+		authFailFallback.clear(authFailPairFallbackKey("", addr, digest))
+		if rdb != nil {
+			rdb.Del(context.Background(), authFailCredKey("", addr, digest))
+		}
+	}
 }

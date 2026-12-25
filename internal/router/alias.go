@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 // ErrProRequired is returned by an alias resolver when an alias is used on a
@@ -34,7 +35,9 @@ type AliasResolver interface {
 // injected AliasResolver. Returns (zero, false) when no resolver is wired
 // (Community) or the name is not an alias. Used by handlers.
 func (r *Resolver) AliasMetaLookup(ctx context.Context, name string, orgID int64) (AliasMeta, bool) {
-	if r.aliasResolver == nil {
+	// A NUL byte in the name is no alias: PostgreSQL refuses to look it up
+	// (SQLSTATE 22021), and the resolver answers it as an unknown model.
+	if r.aliasResolver == nil || strings.ContainsRune(name, 0) {
 		return AliasMeta{}, false
 	}
 	return r.aliasResolver.AliasMeta(ctx, name, orgID)

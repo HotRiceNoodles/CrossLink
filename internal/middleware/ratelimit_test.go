@@ -197,12 +197,48 @@ func TestTPMLimit_OverLimit_Rejects(t *testing.T) {
 	assert.Equal(t, http.StatusTooManyRequests, w.Code)
 }
 
-func TestTPMLimit_ZeroTPM_Skips(t *testing.T) {
-	rdb, _ := setupTestRedis(t)
+// With no TPM limit anywhere — the default configuration — the request goes
+// through and no counter is reserved against.
+func TestTPMLimit_NoLimitAnywhereKeepsNoCounter(t *testing.T) {
+	rdb, mr := setupTestRedis(t)
 	r := setupRLRouter(TPMLimit(rdb, 0, nil, nil, 2000, false), nil, 1, nil)
 
 	w := makeRequest(r)
-	assert.NotEqual(t, http.StatusTooManyRequests, w.Code)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.False(t, mr.Exists("tpm:key:1"), "no key-level limit, so no reservation")
+}
+
+// A global TPM of 0 switches off the key-level counter only. A key's, a
+// team's and an organization's TPM limits are set on their own rows and must
+// still hold: the middleware used to return as soon as it found no global
+// and no key-level limit, so under the default configuration a team's or an
+// organization's limit was never checked. RPM has read a global 0 this way
+// all along (TestRateLimit_GlobalZeroStillEnforcesScopedLimits).
+func TestTPMLimit_GlobalZeroStillEnforcesScopedLimits(t *testing.T) {
+	teamID, orgID := int64(10), int64(20)
+	for _, tc := range []struct {
+		name      string
+		apiKey    *model.APIKey
+		extra     func(*gin.Context)
+		teamCache *TeamCache
+		orgCache  *OrgCache
+		told      string
+	}{
+		{"per-key", &model.APIKey{ID: 1, TPMLimit: 3000}, nil, nil, nil, "token rate limit exceeded"},
+		{"team", &model.APIKey{ID: 1, TeamID: &teamID}, nil, newTestTeamCache(&model.Team{ID: teamID, TPMLimit: 3000}), nil, "team token rate limit exceeded"},
+		{"org", &model.APIKey{ID: 1}, func(c *gin.Context) { c.Set("org_id", orgID) }, nil, newTestOrgCache(&model.Organization{ID: orgID, TPMLimit: 3000}), "organization token rate limit exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rdb, _ := setupTestRedis(t)
+			r := setupRLRouter(TPMLimit(rdb, 0, tc.teamCache, tc.orgCache, 2000, false), tc.apiKey, 1, tc.extra)
+
+			assert.Equal(t, http.StatusOK, makeRequest(r).Code, "the first request fits (2000 of 3000)")
+			w := makeRequest(r)
+			assert.Equal(t, http.StatusTooManyRequests, w.Code, "body=%s", w.Body.String())
+			assert.Contains(t, w.Body.String(), tc.told)
+			assert.NotEmpty(t, w.Header().Get("Retry-After"))
+		})
+	}
 }
 
 func TestTPMLimit_PerKeyOverride(t *testing.T) {
@@ -482,6 +518,41 @@ func TestTPMLimit_FullCycle(t *testing.T) {
 	req4, _ := http.NewRequest(http.MethodPost, "/test", nil)
 	r.ServeHTTP(w4, req4)
 	assert.Equal(t, http.StatusTooManyRequests, w4.Code)
+}
+
+// A TPM limit is so many tokens per minute, and the counter lives for one
+// minute. It lived for two: a client that kept sending got one minute's
+// tokens per two minutes — half of its limit — and a steady one never saw
+// more than that, however long it ran.
+func TestTPMLimit_TheWindowIsOneMinute(t *testing.T) {
+	rdb, mr := setupTestRedis(t)
+	apiKey := &model.APIKey{ID: 1}
+	gin.SetMode(gin.TestMode)
+
+	const limit = 10000
+	r := setupRLRouter(TPMLimit(rdb, limit, nil, nil, 2000, false), apiKey, 1, nil)
+
+	// The allowance is spent well inside the first minute, and holds until the minute is over.
+	for i := 0; i < limit/2000; i++ {
+		if code := makeRequest(r).Code; code != http.StatusOK {
+			t.Fatalf("request %d inside the allowance was refused with %d", i+1, code)
+		}
+	}
+	if ttl := mr.TTL("tpm:key:1"); ttl > time.Minute || ttl <= 0 {
+		t.Fatalf("the counter must live for one minute, got %v", ttl)
+	}
+	if code := makeRequest(r).Code; code != http.StatusTooManyRequests {
+		t.Fatalf("past the allowance inside one minute: got %d, want 429", code)
+	}
+	mr.FastForward(30 * time.Second)
+	if code := makeRequest(r).Code; code != http.StatusTooManyRequests {
+		t.Fatalf("still the same minute: got %d, want 429", code)
+	}
+	// The minute over, the whole allowance is there again — not at 120 seconds.
+	mr.FastForward(31 * time.Second)
+	if code := makeRequest(r).Code; code != http.StatusOK {
+		t.Fatalf("a minute after the counter started the allowance must be back, got %d", code)
+	}
 }
 
 // --- Edge Cases ---
