@@ -1,6 +1,7 @@
 package translator
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/crosslink/internal/domain"
@@ -130,12 +131,18 @@ func buildContentBlocks(text, reasoningContent string, toolCalls []domain.OpenAI
 	return blocks
 }
 
-// jsonString returns the JSON string as-is, defaulting to "{}" when it holds
-// no object — empty, or the literal null. A tool_use input always has to be
-// a JSON object.
+// jsonString returns the arguments as a tool_use input: a JSON object, and
+// "{}" whenever they are not one. A tool_use input always has to be a JSON
+// object, and the document carrying it has to marshal. Arguments cut by
+// max_tokens are half a JSON document: they used to be copied in verbatim,
+// so the response would not marshal and the client got a 500 "marshal
+// failed" for an answer the upstream did give — and replayed in a later
+// turn's history, the assistant message lost its whole content to the same
+// dropped marshal error.
 func jsonString(s string) []byte {
-	if trimmed := strings.TrimSpace(s); trimmed == "" || trimmed == "null" {
-		return []byte("{}")
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
+		return []byte(trimmed)
 	}
-	return []byte(s)
+	return []byte("{}")
 }

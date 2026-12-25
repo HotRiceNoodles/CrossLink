@@ -55,12 +55,15 @@ type ChatResult struct {
 	Response     *domain.AnthropicResponse
 	InputTokens  int
 	OutputTokens int
-	LatencyMs    int64
-	ProviderName string
-	ProviderID   int64
-	ModelUsed    string
-	InputPrice   float64
-	OutputPrice  float64
+	// UsageFromUpstr reports whether the upstream sent a real input token count
+	// (false: InputTokens is the gateway's estimate, as on the stream path).
+	UsageFromUpstr bool
+	LatencyMs      int64
+	ProviderName   string
+	ProviderID     int64
+	ModelUsed      string
+	InputPrice     float64
+	OutputPrice    float64
 	// PricingDetail is the ledger record behind InputPrice / OutputPrice
 	// (router.RouteResult); nil = the mapping's list prices.
 	PricingDetail   []byte
@@ -211,8 +214,18 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 
 	latency := time.Since(start).Milliseconds()
 	providerName := route.Provider.Name()
-	inputTokens := openaiResp.Usage.PromptTokens
+	// The upstream's numbers; for whichever it left at zero, an estimate of the
+	// request and of what came back (the stream path books the same way). A
+	// response booked as 0/0 was free to the key, the team and every budget
+	// although the upstream generated and billed it.
+	inputTokens, usageFromUpstr := openaiResp.Usage.PromptTokens, openaiResp.Usage.PromptTokens > 0
+	if inputTokens == 0 {
+		inputTokens = estimateInputTokens(openaiReq)
+	}
 	outputTokens := openaiResp.Usage.CompletionTokens
+	if outputTokens == 0 {
+		outputTokens = domain.EstimateOutputTokens(openaiResp)
+	}
 	SettlePlanAccount(ctx, route, inputTokens+outputTokens)
 	slog.Info("request completed",
 		"model", req.Model,
@@ -232,8 +245,9 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 	route.Reprice(inputTokens)
 	return &ChatResult{
 		Response:                   anthropicResp,
-		InputTokens:                openaiResp.Usage.PromptTokens,
-		OutputTokens:               openaiResp.Usage.CompletionTokens,
+		InputTokens:                inputTokens,
+		OutputTokens:               outputTokens,
+		UsageFromUpstr:             usageFromUpstr,
 		LatencyMs:                  latency,
 		ProviderName:               providerName,
 		ProviderID:                 route.ProviderRow.ID,

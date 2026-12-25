@@ -179,6 +179,19 @@ type ServerConfig struct {
 	// upstream otherwise pins one goroutine + one upstream connection per
 	// request indefinitely. Mid-stream heartbeats (e.g. `: ping`) reset it.
 	StreamIdleTimeout time.Duration `mapstructure:"stream_idle_timeout"`
+	// StreamFirstFrameTimeout bounds how long a stream may take, after the
+	// upstream sent its response headers, to show its first frame (0 =
+	// unbounded). When it fires the route has failed and the chain moves on
+	// to the next one. Off by default: an upstream that only sends its first
+	// frame once it is done thinking would be cut — a silent one is still
+	// ended by stream_idle_timeout.
+	StreamFirstFrameTimeout time.Duration `mapstructure:"stream_first_frame_timeout"`
+	// StreamKeepAliveInterval is how often a stream that is still waiting for
+	// its upstream's first frame puts a comment line on the client's wire (0 =
+	// never). The status and headers go out with the first frame, and a proxy
+	// or load balancer in front of the gateway drops a connection that stays
+	// idle that long.
+	StreamKeepAliveInterval time.Duration `mapstructure:"stream_keepalive_interval"`
 	// StreamWriteTimeout arms a deadline before EVERY response Write/Flush on
 	// the real connection (0 = disabled). http.Server.WriteTimeout is
 	// intentionally 0 (it would kill healthy long SSE streams at a fixed
@@ -369,12 +382,6 @@ type GatewayConfig struct {
 	// bounded resolver still fail-closes admission. Default 2s. Env:
 	// CL_GATEWAY_MODEL_CONFIG_LOOKUP_TIMEOUT.
 	ModelConfigLookupTimeout string `mapstructure:"model_config_lookup_timeout"`
-	// CircuitProbePath is where the circuit prober looks for a models list
-	// ("/models" OpenAI-style). A 2xx there closes an open circuit directly;
-	// any other outcome falls back to a 1-token real chat probe. Empty string
-	// disables the models probe entirely (chat-only probing). Env override:
-	// CL_GATEWAY_CIRCUIT_PROBE_PATH.
-	CircuitProbePath string `mapstructure:"circuit_probe_path"`
 	// InflightBodyBudgetBytes caps the TOTAL bytes of buffered request bodies
 	// across all in-flight gateway requests (0 = disabled). The concurrency
 	// limit alone bounds request COUNT, not memory: 2000 slots x the 10MiB
@@ -854,6 +861,8 @@ func setDefaults(v *viper.Viper) {
 	// goroutines and upstream connections forever.
 	v.SetDefault("server.stream_max_duration", "30m")
 	v.SetDefault("server.stream_idle_timeout", "180s")
+	v.SetDefault("server.stream_first_frame_timeout", "0s")
+	v.SetDefault("server.stream_keepalive_interval", "10s")
 	v.SetDefault("server.stream_write_timeout", "180s")
 	v.SetDefault("server.drain_timeout", "60s")
 	v.SetDefault("server.shutdown_timeout", "10s")
@@ -954,11 +963,6 @@ func setDefaults(v *viper.Viper) {
 	// (template gap found by the 2026-10-22 param audit: past rounds set it via
 	// yaml only; the env path was silently inert without registration).
 	v.SetDefault("gateway.budget_reap_interval", "5m")
-	// F-12: circuit-probe models path is a deployment property of the
-	// upstream, not an adapter constant. Registered with a default so
-	// CL_GATEWAY_CIRCUIT_PROBE_PATH env override is honored; set "" for
-	// chat-only probing.
-	v.SetDefault("gateway.circuit_probe_path", "/models")
 	// Registered (0 = disabled) so CL_GATEWAY_INFLIGHT_BODY_BUDGET_BYTES /
 	// CL_GATEWAY_INFLIGHT_MULTIPART_RESERVE_BYTES env overrides are honored
 	// env-only — viper's AutomaticEnv only resolves keys it already knows.

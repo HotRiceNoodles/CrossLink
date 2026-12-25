@@ -2,12 +2,16 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
+	"time"
 
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -29,7 +33,48 @@ const responsesMaxSSELineBytes = 4 << 20
 var (
 	errResponsesLineTooLong = errors.New("upstream stream line exceeds the size limit")
 	errResponsesClientGone  = errors.New("client disconnected")
+	// errResponsesNoFirstEvent is the failure of a passthrough stream that
+	// opened and then ended — or stayed silent — before its first line.
+	errResponsesNoFirstEvent = errors.New("upstream stream ended before its first event")
 )
+
+// responsesRelayFirstLine waits for the upstream's first line and leaves
+// *source a reader that starts with it.
+//
+// Connected is not served on this lane any more than on the translated ones.
+// Until it showed a first line nothing tells a stream that is about to answer
+// from one that never will — closed at once, or silent until the idle watchdog
+// closed it — and a stream handed on at the headers was booked as its route's
+// success: the client got a 200 that ended in stream_interrupted, and the next
+// route was never asked. A stream that ends before its first line, or stays
+// silent past server.stream_first_frame_timeout, is its route's failure. A
+// client that left in the meantime is errResponsesClientGone.
+func responsesRelayFirstLine(source *io.Reader, rc io.ReadCloser, c *gin.Context) error {
+	timedOut := &atomic.Bool{}
+	stopTimer := func() {}
+	if d := service.StreamFirstFrameTimeout(); d > 0 {
+		timer := time.AfterFunc(d, func() {
+			timedOut.Store(true)
+			_ = rc.Close() // unblocks the read; the error carries nothing the flag does not
+		})
+		stopTimer = func() { timer.Stop() }
+	}
+	defer stopTimer()
+
+	src := newResponsesSSEReader(*source)
+	first, err := src.readLine()
+	if len(first) > 0 {
+		*source = io.MultiReader(bytes.NewReader(first), src.br)
+		return nil
+	}
+	if c.Request.Context().Err() != nil {
+		return errResponsesClientGone
+	}
+	if timedOut.Load() {
+		return fmt.Errorf("no first frame within %s: %w", service.StreamFirstFrameTimeout(), context.DeadlineExceeded)
+	}
+	return fmt.Errorf("%w: %v", errResponsesNoFirstEvent, err)
+}
 
 // responsesSSEReader hands out the upstream's lines one at a time, each at
 // most responsesMaxSSELineBytes. A line is assembled from buffer-sized slices

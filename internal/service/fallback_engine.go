@@ -59,7 +59,7 @@ type FallbackAttempt struct {
 type FallbackResult struct {
 	Response      any                    // non-stream: successful response
 	StreamCh      <-chan domain.SSEChunk // stream: SSE channel
-	CancelStream  func()                 // releases the whole-stream deadline timer; nil unless StreamMaxDuration > 0
+	CancelStream  func()                 // ends the upstream read when the caller is done; nil unless the stream has a deadline of its own (see attemptStream)
 	Route         *router.RouteResult    // the successful route
 	Attempts      []FallbackAttempt
 	FallbackCount int   // 0 = first attempt succeeded
@@ -89,16 +89,63 @@ func SetStreamMaxDuration(d time.Duration) { streamMaxDuration.Store(int64(d)) }
 // to callers that relay an upstream stream themselves.
 func StreamMaxDuration() time.Duration { return time.Duration(streamMaxDuration.Load()) }
 
+// streamFirstFrameTimeout bounds how long a connected stream may take to show
+// its first frame (0 = unbounded, the default). Package-level like
+// streamMaxDuration; wired from server config at startup.
+var streamFirstFrameTimeout atomic.Int64 // nanoseconds; 0 = disabled
+
+// SetStreamFirstFrameTimeout configures the first-frame deadline (<= 0 disables it).
+func SetStreamFirstFrameTimeout(d time.Duration) { streamFirstFrameTimeout.Store(int64(d)) }
+
+// StreamFirstFrameTimeout reports the configured first-frame deadline (0 =
+// unbounded) to callers that relay an upstream stream themselves.
+func StreamFirstFrameTimeout() time.Duration { return time.Duration(streamFirstFrameTimeout.Load()) }
+
+// streamKeepAliveInterval is how often a stream that is still waiting for its
+// first frame tells its waiter (see FallbackEngine.SetStreamWaitingHook);
+// 0 = never.
+var streamKeepAliveInterval atomic.Int64 // nanoseconds; 0 = disabled
+
+// SetStreamKeepAliveInterval configures that interval (<= 0 disables it).
+func SetStreamKeepAliveInterval(d time.Duration) { streamKeepAliveInterval.Store(int64(d)) }
+
+// StreamKeepAliveInterval reports the configured interval (0 = never) to
+// callers that relay an upstream stream themselves.
+func StreamKeepAliveInterval() time.Duration { return time.Duration(streamKeepAliveInterval.Load()) }
+
 // FallbackEngine executes provider calls with fallback logic.
 type FallbackEngine struct {
 	health     *provider.HealthTracker
 	config     router.FallbackConfig
 	classifier *ErrorClassifier // nil → legacy transient-only classification
+	// streamWaiting is told, every streamKeepAliveInterval, that a connected
+	// stream still has not shown its first frame (nil = nobody is told).
+	streamWaiting func(route *router.RouteResult)
 }
 
 // NewFallbackEngine creates a new fallback engine.
 func NewFallbackEngine(health *provider.HealthTracker, config router.FallbackConfig) *FallbackEngine {
 	return &FallbackEngine{health: health, config: config}
+}
+
+// SetStreamWaitingHook registers who is told that a connected stream is still
+// waiting for its upstream's first frame — called from the goroutine that runs
+// the chain, every server.stream_keepalive_interval, for as long as the wait
+// lasts. A handler uses it to put a keep-alive line on the client's wire: the
+// status and headers are not sent before the first frame, and a proxy or load
+// balancer between the client and the gateway drops a connection that stays
+// idle that long.
+func (e *FallbackEngine) SetStreamWaitingHook(fn func(route *router.RouteResult)) {
+	e.streamWaiting = fn
+}
+
+type streamWaitingCtxKey struct{}
+
+// ContextWithStreamWaiting returns ctx carrying who is told that a stream is
+// still waiting for its first frame: every ExecuteStream run on it — whoever
+// built the engine — picks the hook up (see FallbackEngine.SetStreamWaitingHook).
+func ContextWithStreamWaiting(ctx context.Context, hook func(route *router.RouteResult)) context.Context {
+	return context.WithValue(ctx, streamWaitingCtxKey{}, hook)
 }
 
 // SetClassifier injects the error classifier used to distinguish persistent (quota/
@@ -123,20 +170,48 @@ func (e *FallbackEngine) classify(route *router.RouteResult, err error) Classifi
 	return classified
 }
 
+// classifyAttempt is classify for an attempt the gateway itself made. An
+// untyped failure only means "the client went away" when the request's own
+// context is done; see typeAttemptFailure.
+func (e *FallbackEngine) classifyAttempt(ctx context.Context, route *router.RouteResult, err error) ClassifiedError {
+	return typeAttemptFailure(ctx, e.classify(route, err), err)
+}
+
+// typeAttemptFailure gives a failed attempt the type ClassifyError withheld
+// from it. ClassifyError reads every cancellation as a client going away and
+// every unknown error as nobody's, so the engine used to stop the chain,
+// record nothing and answer 502 for the most common upstream failure there
+// is: a route that accepts the connection and never answers. The per-attempt
+// deadline, the stream transport's header timeout and an adapter's own
+// timeout cancel with the very errors a disconnect does, and a 200 whose
+// body cannot be read is untyped too. While the request's own context is
+// live the attempt failed on the gateway's side of the wire, and the route
+// is answerable for it; only a done context makes it the client's.
+func typeAttemptFailure(ctx context.Context, classified ClassifiedError, err error) ClassifiedError {
+	if classified.ErrorType != "" || ctx.Err() != nil {
+		return classified
+	}
+	classified.ErrorType = provider.AttemptFailureType(err)
+	return classified
+}
+
 // RecordRefusal records an upstream refusal of a dispatch the caller drove
 // itself — the /v1/responses raw passthrough connects before an engine loop
 // can see the answer — and gives the route the same circuit, rate-limit and
 // plan-pool verdict every other attempt gets. A cancelled call (no error
 // type) says nothing about the route, and a verdict on the request says
-// nothing about its health (logNoHealthVerdict): neither is recorded.
-func (e *FallbackEngine) RecordRefusal(ctx context.Context, route *router.RouteResult, err error) {
-	classified := e.classify(route, err)
+// nothing about its health (logNoHealthVerdict): neither is recorded. It
+// reports whether a chain may go on to the next node, by the rule the
+// engine's own loops follow.
+func (e *FallbackEngine) RecordRefusal(ctx context.Context, route *router.RouteResult, err error) bool {
+	classified := e.classifyAttempt(ctx, route, err)
 	classified.plan = planFailureOf(route, err, classified)
 	if classified.noHealthVerdict() {
 		logNoHealthVerdict(route, classified, err)
-		return
+		return classified.Failover
 	}
 	e.recordFailure(ctx, route, classified, err)
+	return classified.Persistent || classified.ProxyPage || shouldRetry(e.config.RetryOn, classified.ErrorType)
 }
 
 // logNoHealthVerdict reports a failure the engine holds against no route:
@@ -154,10 +229,140 @@ func logNoHealthVerdict(route *router.RouteResult, classified ClassifiedError, e
 		"upstream_status", upstreamStatusOf(err))
 }
 
-// RecordAccepted is RecordRefusal's counterpart: the upstream took the
-// request.
-func (e *FallbackEngine) RecordAccepted(ctx context.Context, route *router.RouteResult) {
-	e.recordSuccess(ctx, route)
+// errStreamTruncated is the failure of a stream that connected and then ended
+// without its terminal event — cut short, silent after the headers, or
+// carrying an error frame. The adapters withhold the terminal marker
+// (SSEChunk.Done) for exactly those streams.
+var errStreamTruncated = errors.New("upstream stream ended before its terminal event")
+
+// errStreamNoFrame is the failure of a stream that connected and ended without
+// a single frame — headers, then nothing: closed at once, or silent until the
+// idle watchdog closed it.
+var errStreamNoFrame = errors.New("upstream stream ended before its first event")
+
+// awaitFirstFrame holds a connected stream until it has shown its first frame,
+// and only then hands it on. Until then nothing distinguishes a stream that is
+// about to answer from one that never will — an upstream that opened the
+// stream only to fail the request in its first frame, one that closed it, or
+// one that went silent after the headers — and a stream handed on at the
+// headers was booked as this route's success: the client got a 200 that ended
+// in stream_interrupted, and the next route was never asked.
+//
+// The wait ends at the first frame (handed on as is), when the stream ends
+// without one (errStreamNoFrame), when the first frame is the upstream's error
+// (SSEChunk.Err, the error itself), or — when server.stream_first_frame_timeout
+// is set — when the deadline passes. While it lasts, the waiter registered
+// with SetStreamWaitingHook is told every streamKeepAliveInterval.
+//
+// The request ending is not one of those: a client that leaves while its
+// stream is still waiting to start is nobody's failure, and there is nobody to
+// answer — so the stream is handed on already over, and the caller books the
+// request exactly as it books a client that leaves after the first frame. It
+// used to be handed on at the headers, which came to the same thing for the
+// caller. A first frame that did arrive is relayed like any other.
+func (e *FallbackEngine) awaitFirstFrame(ctx context.Context, streamCtx context.Context, route *router.RouteResult, in <-chan domain.SSEChunk) (<-chan domain.SSEChunk, error) {
+	var keepAlive <-chan time.Time
+	if every := time.Duration(streamKeepAliveInterval.Load()); every > 0 && e.streamWaiting != nil {
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		keepAlive = ticker.C
+	}
+	var deadline <-chan time.Time
+	if d := time.Duration(streamFirstFrameTimeout.Load()); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return e.overStream(ctx, route, in), nil
+		case <-streamCtx.Done():
+			// The stream's own deadline (its whole-stream cap) passed while it
+			// was still waiting to start: the request outlived it, nobody left.
+			if ctx.Err() != nil {
+				return e.overStream(ctx, route, in), nil
+			}
+			return nil, fmt.Errorf("the stream's deadline passed before its first frame: %w", context.DeadlineExceeded)
+		case <-deadline:
+			return nil, fmt.Errorf("no first frame within %s: %w", time.Duration(streamFirstFrameTimeout.Load()), context.DeadlineExceeded)
+		case <-keepAlive:
+			e.streamWaiting(route)
+		case item, ok := <-in:
+			if !ok {
+				return nil, errStreamNoFrame
+			}
+			if item.Err != nil {
+				return nil, item.Err
+			}
+			return e.relayStream(ctx, route, item, in), nil
+		}
+	}
+}
+
+// StreamSettled is RecordRefusal's counterpart for a stream the caller drives
+// itself: settled says whether the stream reached its terminal event. A
+// stream that did not is a transient failure of its route; one the client
+// walked out of is nobody's failure.
+func (e *FallbackEngine) StreamSettled(ctx context.Context, route *router.RouteResult, settled bool) {
+	if settled {
+		e.recordSuccess(context.WithoutCancel(ctx), route)
+		return
+	}
+	if ctx.Err() != nil {
+		return // the client went away: not the route's doing
+	}
+	e.recordFailure(ctx, route, ClassifiedError{ErrorType: provider.ErrorServer}, errStreamTruncated)
+}
+
+// overStream is the stream of a request that ended before its first frame:
+// ended itself — unless a frame is already there, which means the stream did
+// start and is relayed like any other.
+func (e *FallbackEngine) overStream(ctx context.Context, route *router.RouteResult, in <-chan domain.SSEChunk) <-chan domain.SSEChunk {
+	select {
+	case item, ok := <-in:
+		if ok && item.Err == nil {
+			return e.relayStream(ctx, route, item, in)
+		}
+	default:
+	}
+	over := make(chan domain.SSEChunk)
+	close(over)
+	return over
+}
+
+// relayStream hands a stream on, first frame first, and keeps its health
+// verdict open until the stream settles. A stream used to count as a success
+// the moment it connected, so an upstream that accepts the request and then
+// dies — a cut body, an error frame, headers and then silence until the idle
+// watchdog — never opened a circuit, and closed every half-open one at that.
+// The verdict waits for the terminal marker the adapters emit only for a clean
+// stream (SSEChunk.Done, the same one the handlers read).
+func (e *FallbackEngine) relayStream(ctx context.Context, route *router.RouteResult, first domain.SSEChunk, in <-chan domain.SSEChunk) <-chan domain.SSEChunk {
+	out := make(chan domain.SSEChunk, 1)
+	go func() {
+		defer close(out)
+		settled := false
+		item, ok := first, true
+	loop:
+		for ok {
+			if item.Done {
+				settled = true
+			}
+			select {
+			case out <- item:
+			case <-ctx.Done():
+				break loop
+			}
+			select {
+			case <-ctx.Done():
+				break loop
+			case item, ok = <-in:
+			}
+		}
+		e.StreamSettled(ctx, route, settled)
+	}()
+	return out
 }
 
 // recordFailure applies the health verdict of one failed attempt: a plan
@@ -238,12 +443,13 @@ func circuitSkipError(h *provider.HealthTracker, name, model string) error {
 	return fmt.Errorf("circuit breaker open, skipping provider %s", name)
 }
 
-// upstreamStatusOf extracts the provider's HTTP status from an attempt error
-// (0 = network/timeout/cancel with no upstream response).
+// upstreamStatusOf extracts the HTTP status the provider really sent with an
+// attempt error (0 = network/timeout/cancel with no upstream response; 200 for
+// an error the upstream put inside a success body).
 func upstreamStatusOf(err error) int {
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) {
-		return pe.StatusCode
+		return pe.WireStatus()
 	}
 	return 0
 }
@@ -321,6 +527,7 @@ func (e *FallbackEngine) ExecuteNonStream(
 		resp, classified, latency, err := e.attemptNonStream(ctx, route, i, maxAttempts, callFn)
 
 		if err != nil {
+			classified = typeAttemptFailure(ctx, classified, err)
 			attempt := FallbackAttempt{
 				ProviderName:   name,
 				ProviderModel:  model,
@@ -355,7 +562,7 @@ func (e *FallbackEngine) ExecuteNonStream(
 				e.recordFailure(ctx, route, classified, err)
 				// A proxy's page is no reason to stop either: the next node is
 				// not behind that proxy.
-				if !classified.Persistent && !classified.ProxyPage && !shouldRetry(e.config.RetryOn, err) {
+				if !classified.Persistent && !classified.ProxyPage && !shouldRetry(e.config.RetryOn, classified.ErrorType) {
 					slog.Warn("non-retryable error, stopping fallback",
 						"provider", name,
 						"error_type", string(classified.ErrorType),
@@ -451,11 +658,16 @@ func (e *FallbackEngine) attemptNonStream(
 
 // ExecuteStream runs a streaming connection attempt across routes with fallback.
 // Only the connection phase gets fallback — once SSE starts, no more fallback.
+// The connection phase ends at the stream's first frame, not at its headers
+// (see awaitFirstFrame).
 func (e *FallbackEngine) ExecuteStream(
 	ctx context.Context,
 	routes []*router.RouteResult,
 	connectFn func(ctx context.Context, route *router.RouteResult) (<-chan domain.SSEChunk, error),
 ) *FallbackResult {
+	if hook, _ := ctx.Value(streamWaitingCtxKey{}).(func(*router.RouteResult)); hook != nil {
+		e.streamWaiting = hook
+	}
 	connectFn = e.withPreviousKeyStream(ctx, connectFn)
 	if chainHasPool(routes) {
 		return e.executeStreamPool(ctx, routes, connectFn)
@@ -497,6 +709,7 @@ func (e *FallbackEngine) ExecuteStream(
 
 		ch, cancelStream, classified, err := e.attemptStream(ctx, route, i, maxAttempts, connectFn)
 		if err != nil {
+			classified = typeAttemptFailure(ctx, classified, err)
 			result.Attempts = append(result.Attempts, FallbackAttempt{
 				ProviderName:   name,
 				ProviderModel:  model,
@@ -525,7 +738,7 @@ func (e *FallbackEngine) ExecuteStream(
 				e.recordFailure(ctx, route, classified, err)
 				// A proxy's page is no reason to stop either: the next node is
 				// not behind that proxy.
-				if !classified.Persistent && !classified.ProxyPage && !shouldRetry(e.config.RetryOn, err) {
+				if !classified.Persistent && !classified.ProxyPage && !shouldRetry(e.config.RetryOn, classified.ErrorType) {
 					lastErr = err
 					break
 				}
@@ -563,8 +776,9 @@ func (e *FallbackEngine) ExecuteStream(
 }
 
 // attemptStream runs a single streaming connection attempt. The probe lease acquired by
-// the IsHealthyModel gate is released via defer (B1/C2). Success is recorded here; the
-// caller records failures from the returned classification.
+// the IsHealthyModel gate is released via defer (B1/C2). The stream's verdict is recorded
+// when it settles (watchStream); the caller records failures from the returned
+// classification.
 func (e *FallbackEngine) attemptStream(
 	ctx context.Context,
 	route *router.RouteResult,
@@ -586,6 +800,10 @@ func (e *FallbackEngine) attemptStream(
 	streamCtx := ctx
 	if d := time.Duration(streamMaxDuration.Load()); d > 0 {
 		streamCtx, cancelStream = context.WithTimeout(ctx, d)
+	} else if time.Duration(streamFirstFrameTimeout.Load()) > 0 {
+		// The first-frame deadline needs a way to stop the upstream read when
+		// it fires (the stream's own cancel; see awaitFirstFrame).
+		streamCtx, cancelStream = context.WithCancel(ctx)
 	}
 	if attempt > 0 {
 		streamCtx = upstream.WithFallback(streamCtx, true)
@@ -611,21 +829,41 @@ func (e *FallbackEngine) attemptStream(
 		classified.plan = planFailureOf(route, err, classified)
 		return nil, nil, classified, err
 	}
-	e.recordSuccess(ctx, route)
-	return ch, cancelStream, ClassifiedError{}, nil
+	// Connected is not served: hold the stream until its first frame shows
+	// what it is (see awaitFirstFrame).
+	out, err := e.awaitFirstFrame(ctx, streamCtx, route, ch)
+	if err == nil && ctx.Err() != nil && cancelStream != nil {
+		// The request ended during the wait: nothing reads the upstream any more.
+		cancelStream()
+	}
+	if err != nil {
+		if cancelStream != nil {
+			cancelStream()
+		}
+		span.SetStatus(codes.Error, err.Error())
+		classified := e.classify(route, err)
+		classified.plan = planFailureOf(route, err, classified)
+		return nil, nil, classified, err
+	}
+	return out, cancelStream, ClassifiedError{}, nil
 }
 
 // shouldRetry checks if the error type is in the retry-on list.
 // An empty retry-on list uses the default retryable set.
-func shouldRetry(retryOn []string, err error) bool {
-	errType := provider.ClassifyError(err)
+func shouldRetry(retryOn []string, errType provider.ErrorType) bool {
 	// Empty string means context.Canceled or nil — not retryable
 	if errType == "" {
 		return false
 	}
 	if len(retryOn) == 0 {
-		// Default: delegate to IsRetryableError
-		return provider.IsRetryableError(err)
+		// Default: the retryable set of provider.IsRetryableError, read off
+		// the type the engine gave the attempt (which may be one ClassifyError
+		// does not hand out by itself — see typeAttemptFailure).
+		switch errType {
+		case provider.ErrorAuth, provider.ErrorNotFound, provider.ErrorBadRequest:
+			return false
+		}
+		return true
 	}
 	for _, t := range retryOn {
 		if string(errType) == t {

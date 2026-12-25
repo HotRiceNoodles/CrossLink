@@ -19,12 +19,15 @@ const (
 )
 
 type StreamTranslator struct {
-	state                streamState
-	messageID            string
-	requestedModel       string
-	inputTokens          int
-	outputTokens         int
-	outputEstimate       int
+	state          streamState
+	messageID      string
+	requestedModel string
+	inputTokens    int
+	outputTokens   int
+	// outputTally counts the characters of every text / thinking / tool-argument
+	// delta; the estimate is taken over the whole stream at the end, never per
+	// delta (a short ASCII delta rounds down to zero on its own).
+	outputTally          token.Tally
 	usageSeen            bool // upstream sent a real input usage number (not the seed estimate)
 	finalOutputUsageSeen bool // upstream sent a terminal/usage-only completion_tokens count
 	reasoningTokens      int
@@ -85,8 +88,8 @@ func (t *StreamTranslator) OutputTokens() int {
 	if t.finalOutputUsageSeen {
 		return t.outputTokens
 	}
-	if t.outputEstimate > t.outputTokens {
-		return t.outputEstimate
+	if estimate := t.outputTally.Estimate(); estimate > t.outputTokens {
+		return estimate
 	}
 	return t.outputTokens
 }
@@ -286,7 +289,7 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 		}
 		if t.state == stateBlockActive && t.activeBlockType == "thinking" {
 			events = append(events, thinkingBlockDelta(t.blockIndex, delta.Delta.ReasoningContent))
-			t.outputEstimate += token.Estimate(delta.Delta.ReasoningContent)
+			t.outputTally.Add(delta.Delta.ReasoningContent)
 		}
 	}
 
@@ -331,7 +334,7 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 		}
 		if t.state == stateBlockActive && t.activeBlockType == "text" {
 			events = append(events, contentBlockDelta(t.blockIndex, delta.Delta.Content))
-			t.outputEstimate += token.Estimate(delta.Delta.Content)
+			t.outputTally.Add(delta.Delta.Content)
 		}
 	}
 
@@ -394,7 +397,7 @@ func (t *StreamTranslator) translateToolCallDelta(toolCalls []domain.OpenAIChunk
 			} else if tool.args.Len() <= 1<<20 { // 1MB max per tool
 				tool.args.WriteString(tc.Function.Arguments)
 			}
-			t.outputEstimate += token.Estimate(tc.Function.Arguments)
+			t.outputTally.Add(tc.Function.Arguments)
 		}
 	}
 
