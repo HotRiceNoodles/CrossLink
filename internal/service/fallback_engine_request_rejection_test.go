@@ -62,7 +62,10 @@ func (ch *twoNodeChain) run(stream bool) (*FallbackResult, error) {
 					return nil, err
 				}
 			}
+			// A stream with one frame: connected is only served once the first
+			// frame is in (see awaitFirstFrame).
 			c := make(chan domain.SSEChunk, 1)
+			c <- domain.SSEChunk{Done: true}
 			close(c)
 			return c, nil
 		})

@@ -405,6 +405,7 @@ func poolSkippedLog(route *router.RouteResult, reason string, skipErr error) {
 // recordPoolFailure records a failed real attempt (and its circuits) and
 // reports whether the chain may go on.
 func (e *FallbackEngine) recordPoolFailure(ctx context.Context, result *FallbackResult, route *router.RouteResult, classified ClassifiedError, latency int64, err error) bool {
+	classified = typeAttemptFailure(ctx, classified, err)
 	result.Attempts = append(result.Attempts, FallbackAttempt{
 		ProviderName:   route.Provider.Name(),
 		ProviderModel:  route.ProviderModel,
@@ -417,8 +418,9 @@ func (e *FallbackEngine) recordPoolFailure(ctx context.Context, result *Fallback
 		AccountName:    route.AccountName,
 		QuotaClass:     string(classified.plan.Class),
 	})
-	// Empty ErrorType ⇒ cancellation/timeout with an unknown probe outcome:
-	// nothing is recorded and the chain stops.
+	// Empty ErrorType ⇒ the client cancelled: an unknown probe outcome,
+	// nothing is recorded and the chain stops (a route that did not answer in
+	// time is typed by typeAttemptFailure and reaches the branches below).
 	if classified.ErrorType == "" {
 		return false
 	}
@@ -448,7 +450,7 @@ func (e *FallbackEngine) recordPoolFailure(ctx context.Context, result *Fallback
 		}
 		e.health.RecordCause(name, model, string(classified.ErrorType), err.Error())
 	}
-	if classified.Persistent || classified.ProxyPage || shouldRetry(e.config.RetryOn, err) {
+	if classified.Persistent || classified.ProxyPage || shouldRetry(e.config.RetryOn, classified.ErrorType) {
 		slog.Warn("retryable error, trying next candidate",
 			"provider", name,
 			"account_id", route.AccountID,

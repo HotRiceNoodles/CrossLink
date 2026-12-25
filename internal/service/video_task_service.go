@@ -484,7 +484,7 @@ func (s *VideoTaskService) ensureBilled(ctx context.Context, gwTaskID string, st
 		cost = task.Usage.Cost
 	}
 
-	s.usageSvc.Log(context.Background(), state.Attribution.ApplyTo(&UsageEntry{
+	s.usageSvc.Submit(state.Attribution.ApplyTo(&UsageEntry{
 		RouteType:       "video",
 		ModelUsed:       state.Model,
 		OrgID:           state.OrgID,

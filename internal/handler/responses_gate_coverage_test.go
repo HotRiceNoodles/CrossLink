@@ -220,7 +220,7 @@ func TestResponsesOutputGuardrail_ReadsAndMasksTheSameTexts(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	assert.True(t, h.applyResponsesOutputGuardrail(c, &domain.ResponsesRequest{Model: "m"}, &refused), "a refusal is answered with a block")
+	assert.NotNil(t, h.applyResponsesOutputGuardrail(c, &domain.ResponsesRequest{Model: "m"}, &refused), "a refusal is answered with a block")
 	assert.Contains(t, w.Body.String(), "guardrail_blocked")
 
 	maskSvc := codexResponsesService(t, true)

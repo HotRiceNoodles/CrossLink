@@ -75,9 +75,14 @@ func TestStreamRawWithPeek_SessionStillBound(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	// The pre-existing behavior (response.created → session bind) is intact.
+	// The stream is a whole one: one that ended here, with no terminal event,
+	// is closed out as broken off (responsesRelayEndOfStream).
 	sse := strings.Join([]string{
 		"event: response.created",
 		`data: {"type":"response.created","response":{"id":"resp_3"}}`,
+		"",
+		"event: response.completed",
+		`data: {"type":"response.completed","response":{"id":"resp_3","status":"completed","output":[]}}`,
 		"",
 	}, "\n")
 

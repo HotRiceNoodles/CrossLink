@@ -233,8 +233,9 @@ func TestResponsesFirstToken_IsNotedOnce(t *testing.T) {
 // one, in either guardrail mode. Under a strict guardrail the client receives
 // the stream only at its end; the time noted is still the upstream's.
 func TestResponsesStreamGate_NotesTheFirstToken(t *testing.T) {
-	const sse = "event: response.created\ndata: " + `{"type":"response.created","response":{"id":"r","output":[]}}` + "\n\n" +
-		"event: response.output_text.delta\ndata: " + `{"type":"response.output_text.delta","item_id":"i1","delta":"a"}` + "\n\n"
+	const sse = rawOpening +
+		"event: response.output_text.delta\ndata: " + `{"type":"response.output_text.delta","item_id":"i1","delta":"a"}` + "\n\n" +
+		rawDone
 	for _, mode := range []string{"window", "strict"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -247,7 +248,7 @@ func TestResponsesStreamGate_NotesTheFirstToken(t *testing.T) {
 	}
 	// The stream opening alone is not a token.
 	c, _ := newRelayContext(t)
-	require.NoError(t, streamRawWithPeek(c, strings.NewReader("event: response.created\ndata: "+`{"type":"response.created","response":{"id":"r","output":[]}}`+"\n\n"), nil, "synthetic"))
+	require.NoError(t, streamRawWithPeek(c, strings.NewReader(rawOpening+rawDone), nil, "synthetic"))
 	_, noted := c.Get(responsesFirstTokenKey)
 	assert.False(t, noted)
 }

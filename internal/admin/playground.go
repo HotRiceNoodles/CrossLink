@@ -465,7 +465,9 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	}
 
 	var inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h, reasoningTokens, engineCacheCreated int
-	var outputEstimate int
+	// The output estimate is taken once over everything tallied, never per
+	// delta: on its own a short ASCII delta rounds down to zero tokens.
+	var outputTally token.Tally
 	var modelRespBuf strings.Builder
 	var gotDone bool
 	ctxDone := c.Request.Context().Done()
@@ -487,10 +489,12 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				reasoningTokens = accUsage.CompletionTokensDetails.ReasoningTokens
 			}
 		}
-		outputEstimate += token.Estimate(delta.Content) + token.Estimate(delta.ReasoningContent)
+		outputTally.Add(delta.Content)
+		outputTally.Add(delta.ReasoningContent)
 		modelRespBuf.WriteString(delta.Content)
 		for _, tc := range delta.ToolCalls {
-			outputEstimate += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
+			outputTally.Add(tc.Function.Name)
+			outputTally.Add(tc.Function.Arguments)
 		}
 	}
 
@@ -533,9 +537,13 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				fmt.Fprintln(c.Writer)
 				flusher.Flush()
 				// Upstream tokens were already consumed — record usage before returning.
+				// The guardrail refuses the answer, not what it cost: its usage
+				// frame may have been buffered with the content now discarded, and
+				// what it never released still counts as generated.
+				consume(wrapper.Usage(), domain.OpenAIChunkDelta{})
 				outTok := outputTokens
 				if outTok == 0 {
-					outTok = outputEstimate
+					outTok = max(outputTally.Estimate(), wrapper.OutputEstimate())
 				}
 				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
 				_, _, grTrunc := guardrailContext(c)
@@ -611,8 +619,8 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	}
 
 	// Fallback to estimation if provider did not return usage
-	if outputTokens == 0 && outputEstimate > 0 {
-		outputTokens = outputEstimate
+	if outputTokens == 0 {
+		outputTokens = outputTally.Estimate()
 	}
 	latencyMs := time.Since(start).Milliseconds()
 	// Price before the usage event so the console shows the same number the

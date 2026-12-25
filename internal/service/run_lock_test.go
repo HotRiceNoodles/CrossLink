@@ -93,6 +93,7 @@ type fleetLock struct {
 	mu       sync.Mutex
 	ttl      time.Duration
 	heldTill time.Time
+	grants   []time.Time // when each grant was made, under mu
 	granted  atomic.Int32
 	given    atomic.Int32
 }
@@ -100,10 +101,12 @@ type fleetLock struct {
 func (l *fleetLock) take(context.Context) (func(), bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if time.Now().Before(l.heldTill) {
+	now := time.Now()
+	if now.Before(l.heldTill) {
 		return nil, false
 	}
-	l.heldTill = time.Now().Add(l.ttl)
+	l.heldTill = now.Add(l.ttl)
+	l.grants = append(l.grants, now)
 	l.granted.Add(1)
 	return func() {
 		l.mu.Lock()
@@ -113,10 +116,28 @@ func (l *fleetLock) take(context.Context) (func(), bool) {
 	}, true
 }
 
+// spanThrough is the time from the first grant to grant number n; ok is false
+// until there are that many.
+func (l *fleetLock) spanThrough(n int) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.grants) < n {
+		return 0, false
+	}
+	return l.grants[n-1].Sub(l.grants[0]), true
+}
+
 // Two replicas tick out of phase — one added later does not share the others'
 // start time — and still one cycle runs per interval across both. A lock given
 // back when a cycle ends would let each of them run its own (found on a live
 // two-replica instance: 30 cycles each in 65 seconds at a 20-second interval).
+//
+// What is checked is how long `cycles` cycles take, not how many fit into a
+// fixed sleep: a busy machine only makes the cycles later, and counting them
+// in a fixed time failed there about once in forty runs. While the lock holds,
+// no two cycles can be closer together than its life, so `cycles` of them
+// take at least that long; one each per replica would take about half. A
+// deadline well above the nominal time keeps the loop from waiting for ever.
 func TestDataLensAggregator_OneCyclePerIntervalAcrossReplicas(t *testing.T) {
 	t.Parallel()
 	const interval = 40 * time.Millisecond
@@ -132,16 +153,24 @@ func TestDataLensAggregator_OneCyclePerIntervalAcrossReplicas(t *testing.T) {
 	stopA := run("a")
 	time.Sleep(interval / 2)
 	stopB := run("b")
+
 	const cycles = 20
-	time.Sleep(cycles * interval)
+	deadline := time.Now().Add(10 * time.Second)
+	for lock.granted.Load() < cycles && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	// Counted before the stop: a cycle in flight when the contexts are cancelled
 	// fails — nothing was computed — and gives the lock back, as it should.
 	kept := lock.given.Load()
 	stopB()
 	stopA()
-	got := int(lock.granted.Load())
-	assert.LessOrEqual(t, got, cycles+2, "one cycle per interval across the fleet, not one per replica (that would be about %d)", 2*cycles)
-	assert.GreaterOrEqual(t, got, cycles-2, "a cycle runs every interval")
+
+	require.GreaterOrEqual(t, int(lock.granted.Load()), cycles, "a cycle runs every interval")
+	span, ok := lock.spanThrough(cycles)
+	require.True(t, ok)
+	onePerReplica := time.Duration(cycles-1) * interval / 2
+	assert.GreaterOrEqual(t, span, time.Duration(cycles-1)*lock.ttl,
+		"one cycle per interval across the fleet, not one per replica (that would take about %s)", onePerReplica)
 	assert.Equal(t, int32(0), kept, "a cycle that succeeded keeps the lock for the interval")
 }
 
@@ -152,6 +181,9 @@ func TestDataLensAggregator_FailedCycleGivesTheLockBack(t *testing.T) {
 	// no tables: every level of the cycle fails
 	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() }) // as newAggSQLiteNamed: not to hand the database to the next run
 	lock := &fleetLock{ttl: time.Minute}
 	svc := NewDataLensAggregatorService(db, dialecttest.SQLite(), config.DataLensConfig{Agg: config.DataLensAggConfig{Interval: "20ms"}})
 	svc.SetScheduledRunLock(lock.take)

@@ -89,7 +89,7 @@ func runPartitionUsageLogs(opt usagepart.ConvertOptions, out io.Writer) error {
 	defer func() { _ = dia.Shutdown(db) }()
 
 	if !opt.DryRun {
-		opt.Progress = func(copied int64) { _, _ = fmt.Fprintf(out, "  copied %s rows so far\n", thousands(copied)) } // progress: best-effort
+		opt.Progress = func(copied int64) { _, _ = fmt.Fprintf(out, "  copied %s rows so far\n", thousands(copied)) }
 	}
 	rep, err := usagepart.Convert(context.Background(), db, opt)
 	// Said also when the conversion stopped: what changed before is the part

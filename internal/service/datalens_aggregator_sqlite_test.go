@@ -67,6 +67,11 @@ func newAggSQLiteNamed(t *testing.T, name string) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
+	// Closed when the test ends. A shared-cache in-memory database lives as
+	// long as a connection to it is open: one left open is what the next run of
+	// the same test found (-count=2 and up) — the rows of the run before, and
+	// its totals counted twice.
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	// api_keys: the user dimension reads a row's key holder (usageUserExpr).
 	require.NoError(t, db.AutoMigrate(
 		&model.UsageLog{},

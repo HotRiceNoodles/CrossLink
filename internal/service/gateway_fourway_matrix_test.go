@@ -58,23 +58,39 @@ func (cr *capturedRequest) count() int {
 	return cr.hits
 }
 
+// wantsStream reports whether a request body asked for a streamed answer.
+func wantsStream(body []byte) bool {
+	var probe struct {
+		Stream bool `json:"stream"`
+	}
+	return json.Unmarshal(body, &probe) == nil && probe.Stream
+}
+
 // openAIUpstream answers the OpenAI chat protocol and captures request bodies.
+// A stream request gets a stream (one frame with usage, then [DONE]): a 200
+// that carried no frame at all is a route that failed, not a stream.
 func openAIUpstream(t *testing.T, status int) (*httptest.Server, *capturedRequest) {
 	t.Helper()
 	cr := &capturedRequest{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		cr.record(body)
+		if status == http.StatusOK && wantsStream(body) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\ndata: [DONE]\n\n")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`)
+		_, _ = fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, cr
 }
 
 // anthropicUpstream answers the Anthropic messages protocol and captures
-// request bodies + the anthropic-version header.
+// request bodies + the anthropic-version header. A stream request gets a
+// stream, as openAIUpstream gives one.
 func anthropicUpstream(t *testing.T, status int) (*httptest.Server, *capturedRequest, *string) {
 	t.Helper()
 	cr := &capturedRequest{}
@@ -83,9 +99,25 @@ func anthropicUpstream(t *testing.T, status int) (*httptest.Server, *capturedReq
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		cr.record(body)
 		versionHeader = r.Header.Get("anthropic-version")
+		if status == http.StatusOK && wantsStream(body) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "event: message_start\n"+
+				`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"m","stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}`+"\n\n"+
+				"event: content_block_start\n"+
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`+"\n\n"+
+				"event: content_block_delta\n"+
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`+"\n\n"+
+				"event: content_block_stop\n"+
+				`data: {"type":"content_block_stop","index":0}`+"\n\n"+
+				"event: message_delta\n"+
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`+"\n\n"+
+				"event: message_stop\n"+
+				`data: {"type":"message_stop"}`+"\n\n")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		fmt.Fprint(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}}`)
+		_, _ = fmt.Fprint(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}}`)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, cr, &versionHeader

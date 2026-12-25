@@ -204,6 +204,13 @@ func (s *CacheService) modelConfig(ctx context.Context, modelName string) *model
 		s.modelCache.Delete(modelName)
 	}
 
+	// A NUL byte in the name: PostgreSQL refuses to look it up (SQLSTATE
+	// 22021), and it is no model in any case — the default policy answers,
+	// as it does for a lookup that found nothing.
+	if strings.ContainsRune(modelName, 0) {
+		return &modelCacheEntry{hitMultiplier: 1}
+	}
+
 	// Bounded lookup (r78e: previously this dial had no own deadline and a
 	// blackhole DB held the request until the client hung up). Any error —
 	// including the bound — keeps the previous (0,false) semantics: default

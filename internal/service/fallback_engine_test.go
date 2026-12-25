@@ -436,7 +436,7 @@ func TestClearProbe_ReleasesEachIteration(t *testing.T) {
 
 func TestShouldRetry_EmptyErrorType(t *testing.T) {
 	// context.Canceled produces empty error type
-	if shouldRetry([]string{}, context.Canceled) {
+	if shouldRetry([]string{}, provider.ClassifyError(context.Canceled)) {
 		t.Fatal("context.Canceled should not be retryable")
 	}
 }
@@ -444,12 +444,12 @@ func TestShouldRetry_EmptyErrorType(t *testing.T) {
 func TestShouldRetry_DefaultBehavior(t *testing.T) {
 	// Empty retry_on uses IsRetryableError
 	serverErr := &provider.ProviderError{ErrorType: provider.ErrorServer}
-	if !shouldRetry([]string{}, serverErr) {
+	if !shouldRetry([]string{}, serverErr.ErrorType) {
 		t.Fatal("server error should be retryable with default config")
 	}
 
 	authErr := &provider.ProviderError{ErrorType: provider.ErrorAuth}
-	if shouldRetry([]string{}, authErr) {
+	if shouldRetry([]string{}, authErr.ErrorType) {
 		t.Fatal("auth error should not be retryable")
 	}
 }
@@ -458,10 +458,10 @@ func TestShouldRetry_CustomFilter(t *testing.T) {
 	rateLimitErr := &provider.ProviderError{ErrorType: provider.ErrorRateLimit}
 	serverErr := &provider.ProviderError{ErrorType: provider.ErrorServer}
 
-	if shouldRetry([]string{"server"}, rateLimitErr) {
+	if shouldRetry([]string{"server"}, rateLimitErr.ErrorType) {
 		t.Fatal("rate_limit should not match retry_on=[server]")
 	}
-	if !shouldRetry([]string{"server"}, serverErr) {
+	if !shouldRetry([]string{"server"}, serverErr.ErrorType) {
 		t.Fatal("server should match retry_on=[server]")
 	}
 }
@@ -587,7 +587,10 @@ func TestExecuteStream_StreamMaxDurationAppliesDeadline(t *testing.T) {
 	result := engine.ExecuteStream(context.Background(), routes,
 		func(ctx context.Context, _ *router.RouteResult) (<-chan domain.SSEChunk, error) {
 			_, hasDeadline = ctx.Deadline()
+			// A stream with one frame: connected is only served once the first
+			// frame is in (see awaitFirstFrame).
 			ch := make(chan domain.SSEChunk, 1)
+			ch <- domain.SSEChunk{Done: true}
 			close(ch)
 			return ch, nil
 		})
@@ -609,7 +612,10 @@ func TestExecuteStream_NoDeadlineWhenUncapped(t *testing.T) {
 	result := engine.ExecuteStream(context.Background(), routes,
 		func(ctx context.Context, _ *router.RouteResult) (<-chan domain.SSEChunk, error) {
 			_, hasDeadline = ctx.Deadline()
+			// A stream with one frame: connected is only served once the first
+			// frame is in (see awaitFirstFrame).
 			ch := make(chan domain.SSEChunk, 1)
+			ch <- domain.SSEChunk{Done: true}
 			close(ch)
 			return ch, nil
 		})

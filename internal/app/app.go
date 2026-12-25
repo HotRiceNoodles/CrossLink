@@ -355,16 +355,16 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Background refresh: keep the error-classification rule table hot-reloaded
 	go infra.Classifier.RunRefreshLoop(appCtx)
 
-	// Circuit prober: while any circuit is open, probe the upstream cheaply
-	// every interval and close it as soon as recovery is verified. Enabled by
-	// default; the interval/enabled settings take effect on restart.
+	// Circuit prober: while any circuit is open, probe the upstream with a
+	// 1-token chat every interval and close it as soon as recovery is
+	// verified. Enabled by default; the interval/enabled settings take effect
+	// on restart.
 	if rcProbe := admin.LoadResilienceConfig(db); rcProbe.CircuitProbeEnabled != 0 {
 		prober := service.NewCircuitProber(
 			infra.Health, infra.Registry,
 			repos.ProviderRepo, repos.ProviderModelCRUDRepo,
 			secrets.SecretResolver,
 			time.Duration(rcProbe.CircuitProbeInterval)*time.Second,
-			cfg.Gateway.CircuitProbePath,
 		)
 		go prober.Run(appCtx)
 	}
@@ -445,6 +445,13 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Video gateway
 	videoTaskSvc := service.NewVideoTaskService(rdb, secrets.EncStore, infra.Registry, svcs.UsageSvc)
 	videoTaskSvc.SetBudgetSvc(svcs.BudgetSvc) // completion-time budget reporting
+	// Billing rows that settle with no request around — a video task's
+	// completion, an executed batch file — take the request handlers' durable
+	// path (write-ahead log, bounded workers, emergency spool) to the ledger,
+	// instead of one database write whose failure cost the row for good.
+	svcs.UsageSvc.SetDurableSink(func(entry *service.UsageEntry) {
+		handler.SubmitUsageEntry(svcs.UsageSvc, entry)
+	})
 	// Bill video tasks whether or not anyone polls their status (audit #13).
 	videoTaskSvc.StartSettlement(appCtx)
 	ext.Deps.VideoTaskSvc = videoTaskSvc // expose to commercial overlay
@@ -519,6 +526,12 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Stalled-stream cap: close an established SSE stream whose upstream went
 	// silent (0 = disabled; see server.stream_idle_timeout).
 	provider.SetStreamIdleTimeout(cfg.Server.StreamIdleTimeout)
+	// First-frame deadline of a connected stream (0 = unbounded; see
+	// server.stream_first_frame_timeout) and how often a stream still waiting
+	// for that frame keeps the client's connection warm (0 = never; see
+	// server.stream_keepalive_interval).
+	service.SetStreamFirstFrameTimeout(cfg.Server.StreamFirstFrameTimeout)
+	service.SetStreamKeepAliveInterval(cfg.Server.StreamKeepAliveInterval)
 	// Non-streaming per-attempt cap (was a hardcoded 30s that failed every
 	// long reasoning generation as a 502; see gateway.provider_timeout).
 	service.SetPerProviderTimeout(cfg.Gateway.ProviderTimeout)

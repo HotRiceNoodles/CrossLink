@@ -36,6 +36,9 @@ type framesStreamProvider struct {
 	// firstDelay stands in for the upstream's time-to-first-byte, so the
 	// recorded first-token latency is distinguishable from "never set".
 	firstDelay time.Duration
+	// cut closes the upstream channel without a [DONE] marker — the stream was
+	// truncated, not finished.
+	cut bool
 }
 
 func (p *framesStreamProvider) Chat(context.Context, *domain.OpenAIRequest, string) (*domain.OpenAIResponse, error) {
@@ -48,7 +51,9 @@ func (p *framesStreamProvider) StreamChat(context.Context, *domain.OpenAIRequest
 	for _, f := range p.frames {
 		ch <- f
 	}
-	ch <- domain.SSEChunk{Done: true}
+	if !p.cut {
+		ch <- domain.SSEChunk{Done: true}
+	}
 	close(ch)
 	return ch, nil
 }
@@ -146,7 +151,8 @@ func TestOpenAIStream_NoUsage_EstimateCountsReasoningAndToolCalls(t *testing.T) 
 
 	_, row := runFramesStream(t, frames)
 
-	want := token.Estimate(reasoning) + token.Estimate(toolName) + token.Estimate(toolArgs)
+	// One estimate over everything the stream carried, not one per piece.
+	want := token.Estimate(reasoning + toolName + toolArgs)
 	assert.Equal(t, want, row.OutputTokens, "the estimate covers reasoning and tool-call name/arguments, nothing else")
 	assert.Greater(t, row.OutputTokens, 0)
 	assert.Zero(t, row.ReasoningTokens, "no usage frame: nothing is known about the reasoning subset")

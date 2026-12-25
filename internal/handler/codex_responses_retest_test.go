@@ -32,8 +32,9 @@ import (
 type respRetestProvider struct {
 	name  string
 	calls int
-	args  string // tool-call arguments the fake upstream returns
-	text  string // plain content alternative
+	args  string             // tool-call arguments the fake upstream returns
+	text  string             // plain content alternative
+	usage domain.OpenAIUsage // reported when set; zero value = the upstream reports no usage
 }
 
 func (p *respRetestProvider) Name() string { return p.name }
@@ -48,7 +49,7 @@ func (p *respRetestProvider) Chat(_ context.Context, _ *domain.OpenAIRequest, _ 
 	} else {
 		msg.Content = p.text
 	}
-	return &domain.OpenAIResponse{Choices: []domain.OpenAIChoice{{Message: msg}}}, nil
+	return &domain.OpenAIResponse{Choices: []domain.OpenAIChoice{{Message: msg}}, Usage: p.usage}, nil
 }
 func (p *respRetestProvider) StreamChat(context.Context, *domain.OpenAIRequest, string) (<-chan domain.SSEChunk, error) {
 	return nil, nil

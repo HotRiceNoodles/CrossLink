@@ -89,7 +89,10 @@ func TestCodexAcceptanceResponsesRawMaskReleasesRewrittenEvents(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	secret := "sk-" + strings.Repeat("a", 30)
-	sse := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"i1\",\"delta\":\"" + secret + "\"}\n\n"
+	// A whole stream: one that ended without its terminal event is reported
+	// as broken off (responsesRelayEndOfStream), mask or no mask.
+	sse := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"i1\",\"delta\":\"" + secret + "\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
 	if err := streamRawGuarded(c, strings.NewReader(sse), nil, "synthetic", newResponsesStreamGate(svc, "", 1, 1, 1)); err != nil {
 		t.Fatal(err)
 	}
