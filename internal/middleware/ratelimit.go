@@ -265,8 +265,9 @@ func estimateTokens(c *gin.Context) int {
 				} `json:"function"`
 			} `json:"tool_calls"`
 		} `json:"messages"`
-		MaxTokens           int `json:"max_tokens"`
-		MaxCompletionTokens int `json:"max_completion_tokens"`
+		MaxTokens           int             `json:"max_tokens"`
+		MaxCompletionTokens int             `json:"max_completion_tokens"`
+		Tools               json.RawMessage `json:"tools"`
 	}
 	if json.Unmarshal(bodyBytes, &probe) != nil {
 		return 0
@@ -284,6 +285,7 @@ func estimateTokens(c *gin.Context) int {
 			total += token.Estimate(tc.Function.Arguments)
 		}
 	}
+	total += toolsTokens(probe.Tools)
 	if total == 0 {
 		return 0
 	}
@@ -332,6 +334,37 @@ func estimateContentTokens(raw json.RawMessage) int {
 	return n
 }
 
+// toolsTokens estimates what a request's tool definitions cost in prompt
+// tokens: names, descriptions and schemas all reach the model. They were not
+// counted at all, and a request carrying twenty long tools reserved as if it
+// carried none. Both wire shapes are read: flat (Messages, Responses) and the
+// chat one, where the definition sits under "function".
+func toolsTokens(raw json.RawMessage) int {
+	if len(raw) == 0 || raw[0] != '[' {
+		return 0
+	}
+	var tools []struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+		InputSchema json.RawMessage `json:"input_schema"`
+		Function    json.RawMessage `json:"function"`
+	}
+	if json.Unmarshal(raw, &tools) != nil {
+		return 0
+	}
+	n := 0
+	for _, t := range tools {
+		if len(t.Function) > 0 {
+			n += toolsTokens(json.RawMessage("[" + string(t.Function) + "]"))
+			continue
+		}
+		n += token.Estimate(t.Name) + token.Estimate(t.Description) +
+			token.Estimate(string(t.Parameters)) + token.Estimate(string(t.InputSchema))
+	}
+	return n
+}
+
 // outputTokenReservation estimates the output-token portion of a TPM reservation.
 // TPM is a rate-shaping quota reconciled to actual usage by ReportTokens, so
 // reserving the full max_tokens (worst case) systematically overestimates
@@ -357,6 +390,7 @@ func estimateResponsesTokens(bodyBytes []byte) int {
 		Input           json.RawMessage `json:"input"`
 		Instructions    string          `json:"instructions"`
 		MaxOutputTokens int             `json:"max_output_tokens"`
+		Tools           json.RawMessage `json:"tools"`
 	}
 	if json.Unmarshal(bodyBytes, &probe) != nil {
 		return 0
@@ -365,6 +399,7 @@ func estimateResponsesTokens(bodyBytes []byte) int {
 	if probe.Instructions != "" {
 		total += token.Estimate(probe.Instructions)
 	}
+	total += toolsTokens(probe.Tools)
 	if len(probe.Input) > 0 {
 		var s string
 		if json.Unmarshal(probe.Input, &s) == nil && probe.Input[0] == '"' {
@@ -400,10 +435,11 @@ func estimateResponsesTokens(bodyBytes []byte) int {
 }
 
 // isNonTokenEndpoint reports gateway paths whose handlers do not account chat
-// tokens (images, audio, embeddings, batch, video). TPMLimit skips these so the
+// tokens (models, images, audio, embeddings, batch, video). TPMLimit skips these so the
 // default 2000-token reservation is not silently leaked per request.
 func isNonTokenEndpoint(path string) bool {
-	return strings.HasPrefix(path, "/v1/videos") ||
+	return strings.HasPrefix(path, "/v1/models") ||
+		strings.HasPrefix(path, "/v1/videos") ||
 		strings.HasPrefix(path, "/v1/images/") ||
 		strings.HasPrefix(path, "/v1/audio/") ||
 		strings.HasPrefix(path, "/v1/embeddings") ||
@@ -665,6 +701,7 @@ func isRateLimitedWithHeaders(c *gin.Context, rdb *redis.Client, key string, rpm
 	if count > int64(rpm) {
 		retryAfter := retryAfterFromTTL(c.Request.Context(), rdb, key)
 		c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
+		c.Header("X-RateLimit-Reset", rateLimitReset(retryAfter))
 		c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", rpm))
 		c.Header("X-RateLimit-Remaining", "0")
 		writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", "rate limit exceeded")
@@ -713,6 +750,7 @@ func isKeyRateLimitedWithHeaders(c *gin.Context, rdb *redis.Client, rpmKey, thro
 			retryAfter = int(throttleTTL) + 1
 		}
 		c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
+		c.Header("X-RateLimit-Reset", rateLimitReset(retryAfter))
 		c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", limit))
 		c.Header("X-RateLimit-Remaining", "0")
 		if throttleTTL > 0 {
@@ -735,15 +773,6 @@ func isKeyRateLimitedWithHeaders(c *gin.Context, rdb *redis.Client, rpmKey, thro
 	return false
 }
 
-// abortTPMLimit aborts with a 429 TPM error, using dynamic Retry-After from Redis TTL.
-func abortTPMLimit(c *gin.Context, rdb *redis.Client, key string, limit int, message string) {
-	retryAfter := retryAfterFromTTL(c.Request.Context(), rdb, key)
-	c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
-	c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", limit))
-	c.Header("X-RateLimit-Remaining", "0")
-	writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", message)
-}
-
 // retryAfterFromTTL returns the remaining seconds until the rate limit window resets.
 // Falls back to 60 seconds if TTL lookup fails.
 func retryAfterFromTTL(ctx context.Context, rdb *redis.Client, key string) int {
@@ -763,9 +792,27 @@ func setRateLimitHeaders(c *gin.Context, limit, remaining int, rdb *redis.Client
 	c.Header("X-RateLimit-Remaining", fmt.Sprintf("%d", remaining))
 }
 
+// rateLimitReset is X-RateLimit-Reset: the moment the window that refused the
+// request starts over, as a Unix timestamp in seconds — Retry-After's own
+// figure, read off the clock. The header was documented and never sent.
+func rateLimitReset(retryAfter int) string {
+	return fmt.Sprintf("%d", time.Now().Add(time.Duration(retryAfter)*time.Second).Unix())
+}
+
 func abortRateLimit(c *gin.Context) {
 	c.Header("Retry-After", "60")
+	c.Header("X-RateLimit-Reset", rateLimitReset(60))
 	writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", "rate limit exceeded")
+}
+
+// abortTPMLimit aborts with a 429 TPM error, using dynamic Retry-After from Redis TTL.
+func abortTPMLimit(c *gin.Context, rdb *redis.Client, key string, limit int, message string) {
+	retryAfter := retryAfterFromTTL(c.Request.Context(), rdb, key)
+	c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
+	c.Header("X-RateLimit-Reset", rateLimitReset(retryAfter))
+	c.Header("X-RateLimit-Limit", fmt.Sprintf("%d", limit))
+	c.Header("X-RateLimit-Remaining", "0")
+	writeGatewayError(c, http.StatusTooManyRequests, "rate_limit_error", message)
 }
 
 // resolveTeamID returns the team ID from API key context or JWT admin context.

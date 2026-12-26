@@ -623,6 +623,24 @@ func extractAnthropicContent(body []byte) *ExtractedContent {
 		}
 	}
 
+	// Tool definitions reach the model like the system prompt does — the chat
+	// path reads them, this one did not: a description was a place to put
+	// instructions where no rule looked.
+	var tools []map[string]json.RawMessage
+	if raw, ok := root["tools"]; ok && json.Unmarshal(raw, &tools) == nil {
+		for ti := range tools {
+			desc, ok := RawString(tools[ti]["description"])
+			if !ok || desc == "" {
+				continue
+			}
+			cb.source("", "tool_definition", -1, "", fmt.Sprintf("/tools/%d/description", ti))
+			cb.add(desc, ZoneToolDesc, "", func(masked string) {
+				tools[ti]["description"], _ = json.Marshal(masked)
+				root["tools"], _ = json.Marshal(tools)
+			})
+		}
+	}
+
 	return cb.build(func() []byte {
 		if hasMsgs {
 			root["messages"], _ = json.Marshal(msgs)
@@ -634,7 +652,8 @@ func extractAnthropicContent(body []byte) *ExtractedContent {
 
 // extractResponsesContent covers instructions, string input, and array input
 // items: message content text, function_call.arguments and
-// function_call_output.output.
+// function_call_output.output (a string, or an array of content parts), and
+// the tools' descriptions.
 func extractResponsesContent(body []byte) *ExtractedContent {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(body, &root) != nil {
@@ -690,14 +709,68 @@ func extractResponsesContent(body []byte) *ExtractedContent {
 				})
 			case "function_call_output":
 				cb.source("tool", "tool_result", ii, callID, fmt.Sprintf("/input/%d/output", ii))
-				out, ok := RawString(it["output"])
-				if !ok || out == "" {
+				rawOut := it["output"]
+				if s, isStr := RawString(rawOut); isStr {
+					if s == "" {
+						continue
+					}
+					cb.add(s, ZoneFunctionOutput, "", func(masked string) {
+						it["output"], _ = json.Marshal(masked)
+					})
 					continue
 				}
-				cb.add(out, ZoneFunctionOutput, "", func(masked string) {
-					it["output"], _ = json.Marshal(masked)
-				})
+				// An array of content parts — input_text, output_text or text
+				// — is the same text in its other legal shape. It was not
+				// read: what a tool returned went to the model unchecked.
+				var outParts []map[string]json.RawMessage
+				if json.Unmarshal(rawOut, &outParts) != nil {
+					continue
+				}
+				for pi := range outParts {
+					cb.meta.Path = fmt.Sprintf("/input/%d/output/%d/text", ii, pi)
+					switch t, _ := RawString(outParts[pi]["type"]); t {
+					case "text", "input_text", "output_text":
+					default:
+						continue
+					}
+					text, ok := RawString(outParts[pi]["text"])
+					if !ok || text == "" {
+						continue
+					}
+					cb.add(text, ZoneFunctionOutput, "", func(masked string) {
+						outParts[pi]["text"], _ = json.Marshal(masked)
+						it["output"], _ = json.Marshal(outParts)
+					})
+				}
 			}
+		}
+	}
+
+	// Tool definitions reach the model like the instructions do. A Responses
+	// definition is flat; the chat shape (under "function") is accepted too.
+	var tools []map[string]json.RawMessage
+	if raw, ok := root["tools"]; ok && json.Unmarshal(raw, &tools) == nil {
+		for ti := range tools {
+			holder, nested := tools[ti], tools[ti]["function"]
+			if len(nested) > 0 {
+				var fnMap map[string]json.RawMessage
+				if json.Unmarshal(nested, &fnMap) != nil {
+					continue
+				}
+				holder = fnMap
+			}
+			desc, ok := RawString(holder["description"])
+			if !ok || desc == "" {
+				continue
+			}
+			cb.source("", "tool_definition", -1, "", fmt.Sprintf("/tools/%d/description", ti))
+			cb.add(desc, ZoneToolDesc, "", func(masked string) {
+				holder["description"], _ = json.Marshal(masked)
+				if len(nested) > 0 {
+					tools[ti]["function"], _ = json.Marshal(holder)
+				}
+				root["tools"], _ = json.Marshal(tools)
+			})
 		}
 	}
 

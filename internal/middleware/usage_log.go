@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,88 +43,147 @@ func UsageLog(usageSvc *service.UsageService) gin.HandlerFunc {
 		// "bad_request / 网关拦截" rows with no why.
 		ew := &errCaptureWriter{ResponseWriter: c.Writer}
 		c.Writer = ew
-		c.Next()
-
-		status := c.Writer.Status()
-		if status < 400 {
-			return
-		}
-
-		if _, logged := c.Get("usage_logged"); logged {
-			return
-		}
-
-		var keyID, teamID int64
-		orgID := c.GetInt64("org_id")
-		if key := GetAPIKeyFromContext(c); key != nil {
-			keyID = key.ID
-			if key.TeamID != nil {
-				teamID = *key.TeamID
+		// A panic below this point unwinds past c.Next(): Recovery, which sits
+		// above this middleware, answers it 500, and nothing recorded it — the
+		// request that took its handler down was the one request with no row.
+		// The deferred check runs while the panic is on its way up and files
+		// it; the panic itself goes on untouched, stack and all.
+		returned := false
+		defer func() {
+			if !returned {
+				logFailedRequest(usageSvc, c, ew, start, http.StatusInternalServerError, true)
 			}
-		}
-		routeType := logRouteTypeFromPath(c.FullPath())
-		errorType := mapStatusToErrorType(c, status)
-
-		if !usageSvc.IsMiddlewareLogEnabled(errorType) {
-			return
-		}
-
-		// Gather every context read BEFORE detaching — gin.Context is pooled
-		// and reused the moment this request returns.
-		entry := &service.UsageEntry{
-			GinRequestID: c.GetString("request_id"),
-			RouteType:    routeType,
-			// No model here by construction: the request died before one was
-			// parsed, so the row names none (see service.UsageNoModel).
-			ModelRequested: service.UsageNoModel,
-			ModelUsed:      service.UsageNoModel,
-			StatusCode:     status,
-			ErrorType:      errorType,
-			ErrorMessage:   sanitizeErrMessage(extractErrMessage(ew.buf)),
-			ErrorStage:     c.GetString("error_stage"),
-			LatencyMs:      time.Since(start).Milliseconds(),
-			APIKeyID:       keyID,
-			TeamID:         teamID,
-			OrgID:          orgID,
-		}
-		AttributeUsage(c, entry)
-		// Same goroutine as the context reads above: the failure row
-		// carries the upstream request id / loop signals too (empty when
-		// no upstream call happened — cache hits, gateway rejections).
-		StampRequestSignals(c, entry)
-		// Guardrail context keys (set for every fired rule, blocks included):
-		// the client-facing body is deliberately generic ("blocked by
-		// guardrail"), so rule/reason detail travels in the usage row only.
-		if v, ok := c.Get("guardrail_triggered"); ok {
-			entry.GuardrailTriggered, _ = v.(bool)
-			if entry.GuardrailTriggered && entry.ErrorStage == "" {
-				entry.ErrorStage = "guardrail"
-			}
-		}
-		entry.GuardrailRule = c.GetString("guardrail_rule")
-		if v, ok := c.Get("security_events"); ok {
-			if j, ok := v.(datatypes.JSON); ok {
-				entry.SecurityEvents = j
-			}
-		}
-
-		select {
-		case usageMidSem <- struct{}{}:
-		default:
-			usageMidDroppedTotal.Inc()
-			slog.Warn("usage middleware log dropped: logging semaphore full", "status", status, "error_type", errorType)
-			return
-		}
-		go func() {
-			defer func() {
-				recover()
-				<-usageMidSem
-			}()
-			logCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			usageSvc.Log(logCtx, entry)
 		}()
+		c.Next()
+		returned = true
+
+		logFailedRequest(usageSvc, c, ew, start, c.Writer.Status(), false)
 	}
+}
+
+// logFailedRequest writes the row of a request the gateway answered with an
+// error and that wrote no row of its own. panicked says the error is a panic
+// on its way up: the 500 is Recovery's, the body is not written yet, and the
+// model is whatever the handler had parsed by then.
+func logFailedRequest(usageSvc *service.UsageService, c *gin.Context, ew *errCaptureWriter, start time.Time, status int, panicked bool) {
+	if status < 400 {
+		return
+	}
+
+	if _, logged := c.Get("usage_logged"); logged {
+		return
+	}
+
+	var keyID, teamID int64
+	orgID := c.GetInt64("org_id")
+	if key := GetAPIKeyFromContext(c); key != nil {
+		keyID = key.ID
+		if key.TeamID != nil {
+			teamID = *key.TeamID
+		}
+	}
+	routeType := logRouteTypeFromPath(c.FullPath())
+	errorType := mapStatusToErrorType(c, status)
+
+	if !usageSvc.IsMiddlewareLogEnabled(errorType) {
+		return
+	}
+
+	modelName, message, stage := service.UsageNoModel, sanitizeErrMessage(extractErrMessage(ew.buf)), c.GetString("error_stage")
+	if panicked {
+		if m := c.GetString("model"); m != "" {
+			modelName = m
+		}
+		// Not the panic value: that is whatever the handler was holding, and
+		// Recovery logs it with its stack.
+		message, stage = "panic in the request handler", "panic"
+	}
+	if modelName == service.UsageNoModel {
+		// The model the request asked for, when its body was read before the
+		// gateway refused it. A limiter's or a route scope's refusal was filed
+		// under no model at all, and one model being throttled showed up
+		// nowhere per model.
+		if m := requestedModelOf(c); m != "" {
+			modelName = m
+		}
+	}
+
+	// Gather every context read BEFORE detaching — gin.Context is pooled
+	// and reused the moment this request returns.
+	entry := &service.UsageEntry{
+		GinRequestID: c.GetString("request_id"),
+		RouteType:    routeType,
+		// No model here by construction unless a handler parsed one before
+		// it panicked: a request that dies before that names none (see
+		// service.UsageNoModel).
+		ModelRequested: modelName,
+		ModelUsed:      modelName,
+		StatusCode:     status,
+		ErrorType:      errorType,
+		ErrorMessage:   message,
+		ErrorStage:     stage,
+		LatencyMs:      time.Since(start).Milliseconds(),
+		APIKeyID:       keyID,
+		TeamID:         teamID,
+		OrgID:          orgID,
+	}
+	AttributeUsage(c, entry)
+	// Same goroutine as the context reads above: the failure row
+	// carries the upstream request id / loop signals too (empty when
+	// no upstream call happened — cache hits, gateway rejections).
+	StampRequestSignals(c, entry)
+	// Guardrail context keys (set for every fired rule, blocks included):
+	// the client-facing body is deliberately generic ("blocked by
+	// guardrail"), so rule/reason detail travels in the usage row only.
+	if v, ok := c.Get("guardrail_triggered"); ok {
+		entry.GuardrailTriggered, _ = v.(bool)
+		if entry.GuardrailTriggered && entry.ErrorStage == "" {
+			entry.ErrorStage = "guardrail"
+		}
+	}
+	entry.GuardrailRule = c.GetString("guardrail_rule")
+	if v, ok := c.Get("security_events"); ok {
+		if j, ok := v.(datatypes.JSON); ok {
+			entry.SecurityEvents = j
+		}
+	}
+
+	select {
+	case usageMidSem <- struct{}{}:
+	default:
+		usageMidDroppedTotal.Inc()
+		slog.Warn("usage middleware log dropped: logging semaphore full", "status", status, "error_type", errorType)
+		return
+	}
+	go func() {
+		defer func() {
+			// A panic here must not take the process down — but it must not
+			// vanish either: it means the billing path is broken.
+			if r := recover(); r != nil {
+				slog.Error("usage middleware log panicked", "panic", r, "status", status, "error_type", errorType)
+			}
+			<-usageMidSem
+		}()
+		logCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		usageSvc.Log(logCtx, entry)
+	}()
+}
+
+// requestedModelOf is the model a request body names, read the way
+// RequireModel and the response cache read it (the probe is cached on the
+// context by whichever of them ran): "" when no body was read or it names
+// none.
+func requestedModelOf(c *gin.Context) string {
+	body := GetBodyBytes(c)
+	if len(body) == 0 {
+		return ""
+	}
+	probe := RequestProbeFor(c, body)
+	if !probe.Valid {
+		return ""
+	}
+	return probe.Model
 }
 
 func logRouteTypeFromPath(pattern string) string {

@@ -56,10 +56,8 @@ func ResponsesSettlement(billing *ResponsesBilling, pricing ResponsesPricing, in
 // the 3B translated path).
 func ResponsesSettlementWithTTL(billing *ResponsesBilling, pricing ResponsesPricing, inTok, outTok, cacheRead, cacheCreation, cacheWrite1h int, inPrice, outPrice float64, cache CachePricing) (ResponsesCost, float64) {
 	mult := 1.0
-	if billing != nil && billing.ServiceTier != "" {
-		if m, ok := pricing.ServiceTierMultipliers[billing.ServiceTier]; ok && m > 0 {
-			mult = m
-		}
+	if billing != nil {
+		mult = TierMultiplier(pricing, billing.ServiceTier)
 	}
 	cc := cache.CostWithTTL(inTok, outTok, cacheRead, cacheCreation, cacheWrite1h, inPrice, outPrice)
 	toolCost := 0.0
@@ -71,6 +69,19 @@ func ResponsesSettlementWithTTL(billing *ResponsesBilling, pricing ResponsesPric
 		}
 	}
 	return ResponsesCost{TokenCost: cc.Cost, TierMult: mult, ToolCost: toolCost, TotalCost: cc.Cost*mult + toolCost}, cc.Discount * mult
+}
+
+// TierMultiplier is the mapping's price multiplier for a service tier —
+// the one configured for that tier, and 1 for any other: a tier the mapping
+// does not price, and no tier at all, are billed at list.
+func TierMultiplier(pricing ResponsesPricing, tier string) float64 {
+	if tier == "" {
+		return 1.0
+	}
+	if m, ok := pricing.ServiceTierMultipliers[tier]; ok && m > 0 {
+		return m
+	}
+	return 1.0
 }
 
 // ResponsesRequestBilling reads the service tier and the requested builtin

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -88,6 +89,15 @@ func RecordDispatchOutcome(ctx context.Context, rdb *redis.Client, providerName,
 	// asking again would be answered the same way. Counted, a handful of such
 	// requests was enough to de-weight the route for everybody.
 	if provider.RequestRejection(err) {
+		return
+	}
+	// A request the client walked out of is no verdict either: the dispatch
+	// came back with the request's own cancellation before the upstream
+	// answered. Counted, clients that hang up on a slow answer de-weighted the
+	// route for everybody else. A deadline the gateway set on the attempt is
+	// not a cancellation — a route that kept the gateway waiting is still the
+	// route's failure.
+	if errors.Is(err, context.Canceled) {
 		return
 	}
 	minute := currentMinuteKeySuffix()

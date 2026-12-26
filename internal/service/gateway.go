@@ -58,6 +58,9 @@ type ChatResult struct {
 	// UsageFromUpstr reports whether the upstream sent a real input token count
 	// (false: InputTokens is the gateway's estimate, as on the stream path).
 	UsageFromUpstr bool
+	// UsageEstimated: at least one of the counts is the gateway's estimate,
+	// not a number the upstream reported (see model.UsageLog.TokensEstimated).
+	UsageEstimated bool
 	LatencyMs      int64
 	ProviderName   string
 	ProviderID     int64
@@ -248,6 +251,7 @@ func (s *GatewayService) Chat(ctx context.Context, req *domain.AnthropicRequest,
 		InputTokens:                inputTokens,
 		OutputTokens:               outputTokens,
 		UsageFromUpstr:             usageFromUpstr,
+		UsageEstimated:             !usageFromUpstr || openaiResp.Usage.CompletionTokens == 0,
 		LatencyMs:                  latency,
 		ProviderName:               providerName,
 		ProviderID:                 route.ProviderRow.ID,
@@ -454,6 +458,8 @@ loop:
 		InputTokens:                st.InputTokens(),
 		OutputTokens:               st.OutputTokens(),
 		UsageFromUpstr:             st.UsageSeen(),
+		UsageEstimated:             st.TokensEstimated(),
+		TerminalSeen:               sawDone && !stopped,
 		LatencyMs:                  latency,
 		ProviderName:               providerName,
 		ProviderID:                 route.ProviderRow.ID,
@@ -497,6 +503,8 @@ type StreamResult struct {
 	InputTokens    int
 	OutputTokens   int
 	UsageFromUpstr bool // InputTokens is real upstream usage, not the seed estimate
+	UsageEstimated bool // at least one count is the gateway's estimate (ChatResult.UsageEstimated)
+	TerminalSeen   bool // the upstream ended the stream with its terminal marker, every event handed to the caller; false for a stream that broke off or that the caller stopped pulling (usage_logs.stream_end)
 	LatencyMs      int64
 	ProviderName   string
 	ProviderID     int64

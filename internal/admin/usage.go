@@ -186,6 +186,9 @@ var usageListColumns = []string{
 	"team_id", "org_id", "session_id", "template_id",
 	"user_id", "project_id", "application_id", "cost_center_id",
 	"fallback_count", "retry_count", "guardrail_triggered", "guardrail_rule",
+	// How a stream ended and whether its tokens are estimates (000151): the
+	// list's expand row is where a 200 row that is not a whole answer shows.
+	"stream_end", "tokens_estimated",
 	"plan_overflow", "affinity_hit",
 	"cache_hit", "agent_type", "security_events",
 	"upstream_request_id", "prompt_hash", "loop_depth",

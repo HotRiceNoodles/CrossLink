@@ -296,6 +296,7 @@ var auditReasonCatalog = []string{
 	"terminal_state",
 	"test_failed",
 	"threshold_range",
+	"timezone_locked", // setup.go: the statistics time zone is set once, at first-time setup
 	"token_generation_failed",
 	"token_mint_failed",
 	"tolerance_feedback_failed",

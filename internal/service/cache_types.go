@@ -15,5 +15,5 @@ type CacheServiceInterface interface {
 	GetCacheHitMultiplier(ctx context.Context, model string) float64
 	GetTTLForEndpoint(path string) time.Duration
 	Get(ctx context.Context, key string) (*CacheEntry, bool)
-	Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice float64) error
+	Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice float64, bookedInputTokens, bookedOutputTokens int) error
 }

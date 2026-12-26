@@ -3,6 +3,7 @@ package secret
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 )
 
@@ -23,6 +24,28 @@ func IsReference(s string) bool {
 // for callers that only have a string (e.g. the settings snapshot builder).
 func IsEncryptedRef(s string) bool {
 	return strings.HasPrefix(s, "enc://") || strings.HasPrefix(s, "enc2://")
+}
+
+// sealedHeadLen is how much of a sealed value DescribeRef names.
+const sealedHeadLen = 8
+
+// DescribeRef names a secret reference for a log line or an error. For env://
+// and its like, the part after "://" is a locator and is named in full: it is
+// what an operator needs in order to find the value. For the at-rest schemes
+// that part is the sealed value itself, and it is named by scheme, a short
+// head and its length instead — enough to tell two stored values apart and to
+// match a row, without a blob that then travels with every log line and every
+// error answer. The head is the start of the base64 nonce, public by construction.
+func DescribeRef(ref string) string {
+	if !IsEncryptedRef(ref) {
+		return ref
+	}
+	scheme, body, _ := ParseScheme(ref)
+	head := body
+	if len(head) > sealedHeadLen {
+		head = head[:sealedHeadLen]
+	}
+	return fmt.Sprintf("%s://%s...(%d chars)", scheme, head, len(body))
 }
 
 // ParseScheme splits a URI reference into scheme and key path.

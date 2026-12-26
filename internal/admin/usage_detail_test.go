@@ -237,3 +237,33 @@ func TestUsageList_CarriesEngineCacheCreatedTokens(t *testing.T) {
 		t.Fatalf("engine_cache_created_tokens = %v, want 696", resp.Data[0]["engine_cache_created_tokens"])
 	}
 }
+
+// A 200 row whose stream broke off, or whose tokens are the gateway's
+// estimate, looks like any other in the list: the two markers are what tell
+// it apart, so they ride list rows beside the status code.
+func TestUsageList_CarriesStreamEndAndEstimateMarkers(t *testing.T) {
+	t.Parallel()
+	db := newUsageTestDB(t)
+	seedUsageLog(t, db, func(l *model.UsageLog) { l.StreamEnd = model.StreamEndInterrupted; l.TokensEstimated = true })
+
+	h := NewUsageHandler(db, "", nil)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/usage?page=1&page_size=20", nil)
+	setAdminContext(c, 1, 1, "admin")
+	h.List(c)
+
+	var resp struct {
+		Data []map[string]any `json:"data"`
+	}
+	decodeResponse(t, w, &resp)
+	if len(resp.Data) != 1 {
+		t.Fatalf("rows = %d, want 1", len(resp.Data))
+	}
+	if got := resp.Data[0]["stream_end"]; got != model.StreamEndInterrupted {
+		t.Fatalf("stream_end = %v, want %q", got, model.StreamEndInterrupted)
+	}
+	if got, ok := resp.Data[0]["tokens_estimated"].(bool); !ok || !got {
+		t.Fatalf("tokens_estimated = %v, want true", resp.Data[0]["tokens_estimated"])
+	}
+}

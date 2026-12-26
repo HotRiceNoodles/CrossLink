@@ -161,7 +161,11 @@ type OpenAIMessage struct {
 	ReasoningContent string `json:"reasoning_content,omitempty"`
 	// Reasoning is the same text under its other wire name: newer vLLM builds
 	// renamed reasoning_content to reasoning. See absorbReasoning.
-	Reasoning  string           `json:"reasoning,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"`
+	// Refusal is the model's refusal as a field of its own (Chat Completions
+	// puts it beside a null content): kept apart from Content so the chat
+	// route passes it on as it came, and the translated routes can carry it.
+	Refusal    string           `json:"refusal,omitempty"`
 	ToolCalls  []OpenAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string           `json:"tool_call_id,omitempty"`
 	// CacheMarker carries the Anthropic prompt-cache marker of the inbound
@@ -266,6 +270,19 @@ type OpenAIResponse struct {
 	// block fidelity — e.g. compaction blocks under beta): re-emitted verbatim
 	// by OpenAIToAnthropic. json:"-" keeps them off the OpenAI wire.
 	AnthropicExtraBlocks []ContentBlock `json:"-"`
+	// AnthropicContent is the content array of the Messages response this one
+	// was translated from, as it came: every block in its order — a text block
+	// with its citations, a tool call with the input as it was written. A
+	// Messages client gets exactly it back (OpenAIToAnthropic). Rebuilt from
+	// the OpenAI-shaped fields, the answer lost the citations and ran the
+	// text of several blocks together.
+	AnthropicContent []ContentBlock `json:"-"`
+	// AnthropicStopReason and AnthropicStopSequence are the Messages API's own
+	// words for how the turn ended. A stop_reason names more endings than a
+	// finish_reason does — stop_sequence and pause_turn both read as a plain
+	// stop on the way in — and names the sequence that ended it.
+	AnthropicStopReason   string  `json:"-"`
+	AnthropicStopSequence *string `json:"-"`
 }
 
 type OpenAIChoice struct {
@@ -493,12 +510,20 @@ type OpenAIChunk struct {
 	Choices           []OpenAIChunkChoice `json:"choices"`
 	Usage             *OpenAIChunkUsage   `json:"usage,omitempty"`
 	SystemFingerprint string              `json:"system_fingerprint,omitempty"`
+	// ServiceTier is the tier the upstream says it served the answer at —
+	// on the wire it rides every chunk of a chat stream.
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 type OpenAIChunkChoice struct {
 	Index        int              `json:"index"`
 	Delta        OpenAIChunkDelta `json:"delta"`
 	FinishReason *string          `json:"finish_reason"`
+	// StopReason and StopSequence are the Messages API's own words for how the
+	// turn ended, on the frame that carries FinishReason, when the upstream
+	// spoke Messages (OpenAIResponse.AnthropicStopReason).
+	StopReason   string  `json:"-"`
+	StopSequence *string `json:"-"`
 }
 
 type OpenAIChunkDelta struct {
@@ -507,8 +532,14 @@ type OpenAIChunkDelta struct {
 	ReasoningContent string `json:"reasoning_content,omitempty"`
 	// Reasoning is the same text under its other wire name: newer vLLM builds
 	// renamed reasoning_content to reasoning. See absorbReasoning.
-	Reasoning string                `json:"reasoning,omitempty"`
+	Reasoning string `json:"reasoning,omitempty"`
+	// Refusal is one piece of the model's refusal (OpenAIMessage.Refusal).
+	Refusal   string                `json:"refusal,omitempty"`
 	ToolCalls []OpenAIChunkToolCall `json:"tool_calls,omitempty"`
+	// Citations is what a Messages upstream cites on a text delta (retrieval,
+	// web search). The chat wire has no field for them; they ride beside the
+	// text so a Messages client gets the sentence with its sources.
+	Citations json.RawMessage `json:"-"`
 	// 类二 M-C stream carries (json:"-" — OpenAI wire has no such concepts):
 	// SignatureDelta rides an anthropic signature_delta event through the
 	// double translation so the client stream keeps the thinking signature;

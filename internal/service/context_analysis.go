@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 
 	"github.com/crosslink/internal/domain"
@@ -22,6 +23,26 @@ type ContextBuckets struct {
 
 func (b ContextBuckets) Total() int {
 	return b.SystemTokens + b.HistoryTokens + b.QuestionTokens + b.ToolTokens + b.ToolOutputTokens
+}
+
+// Scaled is the buckets with every token count multiplied by f (message
+// counts are not tokens and stay). What the calibration factor does to an
+// estimate.
+func (b ContextBuckets) Scaled(f float64) ContextBuckets {
+	scale := func(n int) int {
+		if n <= 0 {
+			return n
+		}
+		return int(math.Round(float64(n) * f))
+	}
+	return ContextBuckets{
+		SystemTokens:     scale(b.SystemTokens),
+		HistoryTokens:    scale(b.HistoryTokens),
+		QuestionTokens:   scale(b.QuestionTokens),
+		ToolTokens:       scale(b.ToolTokens),
+		ToolOutputTokens: scale(b.ToolOutputTokens),
+		MessageCount:     b.MessageCount,
+	}
 }
 
 // Analysis flag bits (design §4.2). Low bits first, high bits reserved for

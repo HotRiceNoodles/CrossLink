@@ -41,6 +41,12 @@ type CacheEntry struct {
 	// zero-cost grace period).
 	Priced     bool `json:"priced,omitempty"`
 	Compressed bool `json:"compressed,omitempty"`
+
+	// TokensEstimated: at least one of the counts above is the gateway's
+	// estimate, not a number the upstream reported — the answer that filled
+	// the entry carried no usage for that side, and the request it answered
+	// was booked on an estimate. A HIT says so on its row, as that request did.
+	TokensEstimated bool `json:"tokens_estimated,omitempty"`
 }
 
 type CacheStats struct {
@@ -284,7 +290,14 @@ func (s *CacheService) Get(ctx context.Context, key string) (*CacheEntry, bool) 
 	return &entry, true
 }
 
-func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice float64) error {
+// Set stores one answer under key with the billing facts of the request that
+// produced it: the prices the handler published, and — bookedInputTokens /
+// bookedOutputTokens — the token counts it booked the turn for. The entry's
+// own counts are read from the answer's usage; a side the answer leaves empty
+// is taken from what the handler booked. That is the estimate it made for a
+// count the upstream did not report, and the request was billed on it: a HIT
+// has to bill the same counts, not the zero the answer alone would say.
+func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice float64, bookedInputTokens, bookedOutputTokens int) error {
 	entry := CacheEntry{
 		Model:       model,
 		Endpoint:    endpoint,
@@ -328,6 +341,12 @@ func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, bod
 			entry.InputTokens = u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
 			entry.OutputTokens = u.OutputTokens
 		}
+	}
+	if entry.InputTokens == 0 && bookedInputTokens > 0 {
+		entry.InputTokens, entry.TokensEstimated = bookedInputTokens, true
+	}
+	if entry.OutputTokens == 0 && bookedOutputTokens > 0 {
+		entry.OutputTokens, entry.TokensEstimated = bookedOutputTokens, true
 	}
 	data, err := json.Marshal(entry)
 	if err != nil {

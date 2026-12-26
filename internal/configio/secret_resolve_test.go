@@ -65,6 +65,11 @@ func TestResolveForExport_EncButNoEncStore(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when enc:// present but encStore is nil")
 	}
+	// The export stops, and its error says which kind of value stopped it —
+	// not the sealed value itself, which would then sit in every log of it.
+	if strings.Contains(err.Error(), "c29tZXRoaW5n") || !strings.Contains(err.Error(), "enc2://") {
+		t.Errorf("the error names the scheme and not the sealed value, got %q", err)
+	}
 }
 
 func TestResolveForImport_PlaintextReencrypted(t *testing.T) {

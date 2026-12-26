@@ -82,7 +82,7 @@ func (r *SecretResolver) Resolve(ctx context.Context, ref string) (string, error
 
 	val, err := store.GetSecret(ctx, keyPath)
 	if err != nil {
-		return "", fmt.Errorf("resolve %s: %w", ref, err)
+		return "", fmt.Errorf("resolve %s: %w", DescribeRef(ref), err)
 	}
 
 	r.cache.Set(ref, val)

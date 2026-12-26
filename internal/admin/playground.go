@@ -491,7 +491,11 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 		}
 		outputTally.Add(delta.Content)
 		outputTally.Add(delta.ReasoningContent)
+		outputTally.Add(delta.Refusal)
 		modelRespBuf.WriteString(delta.Content)
+		if delta.Refusal != "" {
+			modelRespBuf.WriteString(delta.Refusal)
+		}
 		for _, tc := range delta.ToolCalls {
 			outputTally.Add(tc.Function.Name)
 			outputTally.Add(tc.Function.Arguments)

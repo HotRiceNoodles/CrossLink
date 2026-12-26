@@ -16,6 +16,7 @@ func EstimateOutputTokens(resp *OpenAIResponse) int {
 		msg := &resp.Choices[i].Message
 		tally.Add(ContentText(msg.Content))
 		tally.Add(msg.ReasoningText())
+		tally.Add(msg.Refusal)
 		for _, tc := range msg.ToolCalls {
 			tally.Add(tc.Function.Name)
 			tally.Add(tc.Function.Arguments)

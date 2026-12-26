@@ -25,7 +25,7 @@ func resolveForExport(encStore *secret.EncryptedDBStore, val string) (string, er
 	}
 	if scheme == "enc" || scheme == "enc2" {
 		if encStore == nil {
-			return "", fmt.Errorf("encrypted secret %q present but no CL_ENCRYPTION_KEY configured", val)
+			return "", fmt.Errorf("encrypted secret %s present but no CL_ENCRYPTION_KEY configured", secret.DescribeRef(val))
 		}
 		return encStore.Decrypt(val)
 	}

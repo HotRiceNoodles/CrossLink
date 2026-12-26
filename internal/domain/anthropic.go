@@ -2,6 +2,13 @@ package domain
 
 import "encoding/json"
 
+// AnthropicDefaultMaxTokens is the output limit a request that named none
+// gets on the Anthropic wire, which requires one: the highest limit every
+// Anthropic model takes. The ONE definition of that default — the reverse
+// translation fills it in, and a provider whose models answer longer replaces
+// it through extra_config.default_max_tokens.
+const AnthropicDefaultMaxTokens = 4096
+
 // AnthropicRequest corresponds to POST /v1/messages request body.
 type AnthropicRequest struct {
 	Model         string             `json:"model"`
@@ -41,6 +48,12 @@ type ContentBlock struct {
 
 	// image fields
 	Source json.RawMessage `json:"source,omitempty"`
+
+	// Citations is a text block's citations, where the model gives them
+	// (retrieval, web search): carried as they came. The struct had no room
+	// for them, so a Messages client reading a Messages upstream — a text
+	// block, a document, anything cited — got the sentence without its sources.
+	Citations json.RawMessage `json:"citations,omitempty"`
 
 	// CacheControl is the Anthropic prompt-cache marker ("cache_control"),
 	// carried verbatim — RawMessage preserves the exact bytes (ephemeral and
@@ -101,13 +114,30 @@ func (b *ContentBlock) UnmarshalJSON(data []byte) error {
 }
 
 // MarshalJSON re-emits unrecognized-typed blocks verbatim (Raw); recognized
-// types marshal through the typed fields exactly as before.
+// types marshal through the typed fields exactly as before — with one
+// exception: a text block always carries its text, empty included. The field
+// is omitted when empty, so an upstream that answered with nothing came out as
+// {"type":"text"}: not a text block to a typed client, which builds one from
+// the field and found none.
 func (b ContentBlock) MarshalJSON() ([]byte, error) {
 	if len(b.Raw) > 0 {
 		return b.Raw, nil
 	}
 	type alias ContentBlock
-	return json.Marshal(alias(b))
+	out, err := json.Marshal(alias(b))
+	if err != nil || b.Type != "text" || b.Text != "" {
+		return out, err
+	}
+	// Spliced in before the closing brace, so every other field stays where
+	// the typed marshaling put it.
+	n := len(out)
+	if n == 0 || out[n-1] != '}' {
+		return out, nil
+	}
+	if out[n-2] == '{' {
+		return append(out[:n-1], `"text":""}`...), nil
+	}
+	return append(out[:n-1], `,"text":""}`...), nil
 }
 
 type AnthropicTool struct {

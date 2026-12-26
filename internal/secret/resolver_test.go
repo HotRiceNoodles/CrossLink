@@ -1,7 +1,12 @@
 package secret
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -77,6 +82,52 @@ func TestResolveUnknownScheme(t *testing.T) {
 	_, err := r.Resolve(context.Background(), "unknown://key")
 	if err == nil {
 		t.Error("expected error for unknown scheme")
+	}
+}
+
+// Every caller logs a failed resolve, and one answer carries it to the admin.
+// For a sealed value the error used to carry the whole blob along.
+func TestResolveErrorNamesASealedValueWithoutPrintingIt(t *testing.T) {
+	cp := testCryptoProvider()
+	key := func(b byte) string {
+		return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32))
+	}
+	written, err := NewEncryptedDBStore(key(2), cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := written.Encrypt("sk-written-under-another-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.TrimPrefix(sealed, "enc2://")
+
+	active, err := NewEncryptedDBStore(key(1), cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewSecretResolver(5 * time.Minute)
+	r.Register(active)
+	r.Register(active.AsV2())
+	r.Register(&mockStore{name: "vault", err: errors.New("vault is sealed")})
+
+	_, err = r.Resolve(context.Background(), sealed)
+	if err == nil {
+		t.Fatal("a value sealed under another key must not resolve")
+	}
+	if strings.Contains(err.Error(), body) {
+		t.Errorf("the error carries the sealed value: %q", err)
+	}
+	for _, want := range []string{"resolve enc2://", body[:sealedHeadLen], fmt.Sprintf("(%d chars)", len(body)), "message authentication failed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
+
+	// A locator is what the operator needs in order to look the value up.
+	_, err = r.Resolve(context.Background(), "vault://secret/data/providers#acme")
+	if err == nil || !strings.Contains(err.Error(), "vault://secret/data/providers#acme") {
+		t.Errorf("a locator is named in full, got %v", err)
 	}
 }
 

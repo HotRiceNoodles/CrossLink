@@ -20,6 +20,9 @@ type ResponsesRequest struct {
 	Reasoning          json.RawMessage `json:"reasoning,omitempty"`
 	User               string          `json:"user,omitempty"`
 	Metadata           json.RawMessage `json:"metadata,omitempty"`
+	// Text is the response's text configuration: its format (a JSON schema or
+	// object the answer must fit) is the chat wire's response_format.
+	Text json.RawMessage `json:"text,omitempty"`
 }
 
 // ResponsesTool is a function tool definition in the Responses API. Unlike
@@ -87,7 +90,7 @@ type ResponsesInputItem struct {
 
 // ResponsesOutputItem models an item in the Responses response Output array.
 type ResponsesOutputItem struct {
-	Type      string                 `json:"type"` // message | function_call
+	Type      string                 `json:"type"` // message | function_call | reasoning
 	ID        string                 `json:"id,omitempty"`
 	Role      string                 `json:"role,omitempty"` // message
 	Status    string                 `json:"status,omitempty"`
@@ -95,11 +98,18 @@ type ResponsesOutputItem struct {
 	CallID    string                 `json:"call_id,omitempty"`   // function_call
 	Name      string                 `json:"name,omitempty"`      // function_call
 	Arguments string                 `json:"arguments,omitempty"` // function_call
+	// Summary is a reasoning item's summary parts (summary_text). A chat
+	// upstream's reasoning, which it streams in the open, is carried here: the
+	// Responses wire has no field for raw reasoning text of a chat model.
+	Summary []ResponsesContentPart `json:"summary,omitempty"`
 }
 
 type ResponsesContentPart struct {
-	Type string `json:"type"` // output_text | refusal_text
+	Type string `json:"type"` // output_text | refusal
 	Text string `json:"text,omitempty"`
+	// Refusal carries a refusal part's text: the Responses wire keys it
+	// "refusal", not "text".
+	Refusal string `json:"refusal,omitempty"`
 }
 
 // ResponsesResponse models the OpenAI Responses API non-streaming response.
@@ -112,6 +122,13 @@ type ResponsesResponse struct {
 	Output             []ResponsesOutputItem `json:"output"`
 	Usage              ResponsesUsage        `json:"usage"`
 	PreviousResponseID string                `json:"previous_response_id,omitempty"`
+	// IncompleteDetails says why a response ended incomplete (Status
+	// "incomplete"): max_output_tokens or content_filter.
+	IncompleteDetails *ResponsesIncompleteDetails `json:"incomplete_details,omitempty"`
+}
+
+type ResponsesIncompleteDetails struct {
+	Reason string `json:"reason"`
 }
 
 type ResponsesUsage struct {

@@ -92,7 +92,7 @@ type streamFrag struct {
 	chunkIdx int
 	choice   int // index into chunk.Chunk.Choices
 	toolIdx  int // index into delta.ToolCalls; -1 otherwise
-	kind     int // 0=content, 1=tool arguments, 2=reasoning
+	kind     int // 0=content, 1=tool arguments, 2=reasoning, 3=refusal
 	start    int // offset within the group text
 	end      int
 }
@@ -255,6 +255,11 @@ func (w *StreamGuardrailWrapper) recordChunk(chunk domain.SSEChunk) int {
 		if delta.ReasoningContent != "" {
 			w.addFrag(fmt.Sprintf("c%d:2", wireIdx), streamFrag{chunkIdx: idx, choice: ci, toolIdx: -1, kind: 2}, delta.ReasoningContent)
 		}
+		if delta.Refusal != "" {
+			// A refusal is the model's writing in a field of its own: checked,
+			// and masked back into that field.
+			w.addFrag(fmt.Sprintf("c%d:3", wireIdx), streamFrag{chunkIdx: idx, choice: ci, toolIdx: -1, kind: 3}, delta.Refusal)
+		}
 		for ti := range delta.ToolCalls {
 			args := delta.ToolCalls[ti].Function.Arguments
 			if args == "" {
@@ -290,6 +295,7 @@ func (w *StreamGuardrailWrapper) noteUsage(chunk *domain.OpenAIChunk) {
 		delta := &chunk.Choices[ci].Delta
 		w.output.Add(delta.Content)
 		w.output.Add(delta.ReasoningContent)
+		w.output.Add(delta.Refusal)
 		for ti := range delta.ToolCalls {
 			w.output.Add(delta.ToolCalls[ti].Function.Name)
 			w.output.Add(delta.ToolCalls[ti].Function.Arguments)
@@ -485,6 +491,8 @@ func (w *StreamGuardrailWrapper) setFragText(frag streamFrag, text string) {
 		delta.Content = text
 	case 2:
 		delta.ReasoningContent = text
+	case 3:
+		delta.Refusal = text
 	case 1:
 		if frag.toolIdx >= 0 && frag.toolIdx < len(delta.ToolCalls) {
 			delta.ToolCalls[frag.toolIdx].Function.Arguments = text
@@ -585,6 +593,9 @@ func (w *StreamGuardrailWrapper) nextWindow(ctx context.Context) StreamResult {
 		}
 		if delta.ReasoningContent != "" {
 			w.buf.WriteString(delta.ReasoningContent)
+		}
+		if delta.Refusal != "" {
+			w.buf.WriteString(delta.Refusal)
 		}
 		for ti := range delta.ToolCalls {
 			if args := delta.ToolCalls[ti].Function.Arguments; args != "" {

@@ -89,6 +89,16 @@ func secretResolverFor(t *testing.T, mode string) (*secret.SecretResolver, *secr
 // the response and the key the adapter was given, or "" if it was not called.
 func gatewayChat(t *testing.T, resolver *secret.SecretResolver, models router.ProviderModelRepo, adapter *keyCapturingProvider) (*httptest.ResponseRecorder, string) {
 	t.Helper()
+	registry := provider.NewRegistry()
+	registry.Register(adapter.Name(), adapter)
+	return gatewayChatThrough(t, resolver, models, registry, adapter)
+}
+
+// gatewayChatThrough is gatewayChat over a registry of the caller's making: an
+// empty one is what a restart under another key leaves, startup having
+// skipped the provider whose stored key it cannot open.
+func gatewayChatThrough(t *testing.T, resolver *secret.SecretResolver, models router.ProviderModelRepo, registry *provider.Registry, adapter *keyCapturingProvider) (*httptest.ResponseRecorder, string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
@@ -102,8 +112,6 @@ func gatewayChat(t *testing.T, resolver *secret.SecretResolver, models router.Pr
 	orgID := int64(7)
 	gs := guardrail.NewGuardrailService(db, nil)
 	gs.RefreshSettings(t.Context())
-	registry := provider.NewRegistry()
-	registry.Register(adapter.Name(), adapter)
 	routes := router.NewResolver(registry, models, nil,
 		map[router.StrategyName]router.RoutingStrategy{router.StrategyWeightedRandom: &router.WeightedRandomStrategy{}}, nil, nil, resolver, nil)
 	svcs := &service.Services{UsageSvc: service.NewUsageService(repository.NewUsageLogRepo(db)), ActiveTracker: service.NewActiveRequestTracker(nil)}
@@ -149,5 +157,24 @@ func TestGatewayWiringDropsAProviderWhoseStoredSecretCannotBeOpened(t *testing.T
 	w, key := gatewayChat(t, standard, &oneModel{storedKey: stored}, adapter)
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "%s", w.Body.String())
 	assert.Contains(t, w.Body.String(), "cannot be opened", "%s", w.Body.String())
+	assert.Empty(t, key, "nothing reached the adapter")
+}
+
+// What that deployment really looks like after the restart: the provider is
+// not in the registry at all, RegisterProvidersFromDB having skipped it. Its
+// mappings drop out before the secret check, and the client was told the
+// routes were circuit-open or disabled — to retry later, for as long as the
+// key stays wrong.
+func TestGatewayWiringNamesTheKeyWhenStartupSkippedTheProvider(t *testing.T) {
+	_, gmStore := secretResolverFor(t, "gm")
+	stored, err := gmStore.Encrypt("sk-upstream-in-plaintext")
+	require.NoError(t, err)
+	standard, _ := secretResolverFor(t, "standard")
+
+	adapter := &keyCapturingProvider{got: make(chan string, 4)}
+	w, key := gatewayChatThrough(t, standard, &oneModel{storedKey: stored}, provider.NewRegistry(), adapter)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code, "%s", w.Body.String())
+	assert.Contains(t, w.Body.String(), "cannot be opened", "%s", w.Body.String())
+	assert.NotContains(t, w.Body.String(), "retry later", "%s", w.Body.String())
 	assert.Empty(t, key, "nothing reached the adapter")
 }

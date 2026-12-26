@@ -172,7 +172,9 @@ type ServerConfig struct {
 	// StreamMaxDuration caps the total duration of one SSE stream to the
 	// upstream provider (0 = uncapped). Client disconnects always propagate
 	// regardless of this value; the cap only bounds runaway streams whose
-	// client stays connected.
+	// client stays connected. It also caps one non-streaming request's whole
+	// route chain: each attempt has gateway.provider_timeout of its own, and a
+	// chain of N routes could hold a request for N of them.
 	StreamMaxDuration time.Duration `mapstructure:"stream_max_duration"`
 	// StreamIdleTimeout closes an established SSE stream when the upstream
 	// sends no bytes for this long (0 = disabled). A connected-but-silent
@@ -307,6 +309,15 @@ type GatewayConfig struct {
 	// Streaming is NOT affected (its caps are stream_max_duration /
 	// stream_idle_timeout). Env override: CL_GATEWAY_PROVIDER_TIMEOUT.
 	ProviderTimeout time.Duration `mapstructure:"provider_timeout"`
+	// UpstreamProxy sends every upstream request through this proxy: an http,
+	// https, socks5 or socks5h URL, with or without user:password. Empty (the
+	// default) sends requests direct. Opt-in on purpose — HTTPS_PROXY,
+	// HTTP_PROXY and NO_PROXY are not read, so nothing changes for a deployment
+	// that has them set for other software. With a proxy, the outbound address
+	// policy (internal_allow_cidrs) judges the proxy's address; an internal
+	// proxy has to be admitted like any other internal address. Read at
+	// startup. Env override: CL_GATEWAY_UPSTREAM_PROXY.
+	UpstreamProxy string `mapstructure:"upstream_proxy"`
 	// UpstreamMaxConnsPerHost caps concurrent upstream connections per host
 	// per provider instance (0 = default 200). Concurrent streams beyond the
 	// cap queue on the pool and inflate first-token latency; raise for
@@ -619,6 +630,17 @@ func (c *Config) Validate() error {
 
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port must be between 1 and 65535, got %d", c.Server.Port)
+	}
+	if raw := strings.TrimSpace(c.Gateway.UpstreamProxy); raw != "" {
+		// Checked here so a typo is a startup error, not upstream requests
+		// failing one by one.
+		u, err := url.Parse(raw)
+		switch {
+		case err != nil:
+			return fmt.Errorf("gateway.upstream_proxy is not a URL: %v", err)
+		case (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "":
+			return fmt.Errorf("gateway.upstream_proxy must be an http, https or socks5 URL, got %q", raw)
+		}
 	}
 	switch c.Database.Driver {
 	case "", "postgres":
@@ -937,6 +959,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("gateway.key_concurrency_limit", 0)
 	v.SetDefault("gateway.org_concurrency_limit", 0)
 	v.SetDefault("gateway.provider_timeout", "180s")
+	// Registered empty so CL_GATEWAY_UPSTREAM_PROXY is honored env-only.
+	v.SetDefault("gateway.upstream_proxy", "")
 	v.SetDefault("gateway.upstream_max_conns_per_host", 200)
 	// Registered (0 = defaults 20/400) so the CL_GATEWAY_UPSTREAM_MAX_IDLE_*
 	// env overrides are honored env-only — viper's AutomaticEnv only resolves

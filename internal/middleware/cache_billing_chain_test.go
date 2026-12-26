@@ -45,6 +45,8 @@ type hitBillRecorder struct {
 	lastMu          sync.Mutex
 	lastIn, lastOut float64
 	lastCost        service.CacheCost
+	lastTokens      [2]int
+	lastEstimated   bool
 }
 
 func (h *hitBillRecorder) bill(c *gin.Context, cached *service.CacheEntry, cost service.CacheCost) {
@@ -54,6 +56,8 @@ func (h *hitBillRecorder) bill(c *gin.Context, cached *service.CacheEntry, cost 
 	h.lastMu.Lock()
 	h.lastIn, h.lastOut = cached.InputPrice, cached.OutputPrice
 	h.lastCost = cost
+	h.lastTokens = [2]int{cached.InputTokens, cached.OutputTokens}
+	h.lastEstimated = cached.TokensEstimated
 	h.lastMu.Unlock()
 }
 
@@ -61,8 +65,24 @@ func (h *hitBillRecorder) bill(c *gin.Context, cached *service.CacheEntry, cost 
 // one miniredis, mirroring app.go's gateway order for the billing-relevant
 // middlewares (rate/TPM omitted — not under test here). The sqlite handle is
 // returned so a test can seed the provider_models row the per-model cache
-// policy (TTL, disabled, HIT multiplier) is resolved from.
+// policy (TTL, disabled, HIT multiplier) is resolved from. Its stand-in for
+// the non-stream handler answers with usage; buildChainWith takes another.
 func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client, *gorm.DB, *hitBillRecorder) {
+	t.Helper()
+	return buildChainWith(t, apiKey, func(c *gin.Context) {
+		// Stand-in for the non-stream handler: publishes the billing context
+		// the real handler sets, and a cacheable 200 body with usage.
+		c.Set("input_tokens", 12)
+		c.Set("output_tokens", 6)
+		c.Set("input_price", 3.0)
+		c.Set("output_price", 12.0)
+		c.Set("currency", "CNY")
+		c.Set("usage_logged", true)
+		c.Data(http.StatusOK, "application/json", []byte(`{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":12,"completion_tokens":6}}`))
+	})
+}
+
+func buildChainWith(t *testing.T, apiKey *model.APIKey, handler gin.HandlerFunc) (*gin.Engine, *redis.Client, *gorm.DB, *hitBillRecorder) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -103,17 +123,7 @@ func buildChain(t *testing.T, apiKey *model.APIKey) (*gin.Engine, *redis.Client,
 	r.Use(BudgetCheck(budgetSvc, nil, nil, nil))
 	r.Use(ReportBudgetUsage(budgetSvc, nopAlertSvc{}, nil, nil, nil))
 	r.Use(Cache(cacheSvc, cp, nil, rec.bill, nil))
-	r.POST("/v1/chat/completions", func(c *gin.Context) {
-		// Stand-in for the non-stream handler: publishes the billing context
-		// the real handler sets, and a cacheable 200 body with usage.
-		c.Set("input_tokens", 12)
-		c.Set("output_tokens", 6)
-		c.Set("input_price", 3.0)
-		c.Set("output_price", 12.0)
-		c.Set("currency", "CNY")
-		c.Set("usage_logged", true)
-		c.Data(http.StatusOK, "application/json", []byte(`{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":12,"completion_tokens":6}}`))
-	})
+	r.POST("/v1/chat/completions", handler)
 	return r, rdb, gdb, rec
 }
 

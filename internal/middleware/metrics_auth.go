@@ -22,8 +22,8 @@ func GatewayMetricsAuth(authKey string) gin.HandlerFunc {
 			return
 		}
 		key := c.GetHeader("Authorization")
-		if len(key) > 7 && key[:7] == "Bearer " {
-			key = key[7:]
+		if token, ok := BearerCredentials(key); ok {
+			key = token
 		}
 		if key == "" {
 			key = c.GetHeader("x-api-key")

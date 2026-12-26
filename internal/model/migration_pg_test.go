@@ -341,6 +341,56 @@ func TestUsageEngineCacheCreatedMigration(t *testing.T) {
 	require.False(t, db.Migrator().HasColumn("usage_logs", "engine_cache_created_tokens"))
 }
 
+// The 000151 migration adds the stream-end and estimate markers to usage_logs:
+// it must apply cleanly on the real pre-migration shape — by then a table
+// partitioned by month (000150), and the columns have to reach every
+// partition — leave existing rows unmarked, and round-trip down without
+// losing them. 不可 t.Parallel。
+func TestUsageStreamEndMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 150)
+	db := pg.DB
+
+	// Rows written before the migration: one in a month of its own, one past
+	// the months the partitioning laid out, in the default partition.
+	month := time.Now().UTC().AddDate(0, 2, 0).Format("2006-01-02 15:04:05+00")
+	beyond := time.Now().UTC().AddDate(10, 0, 0).Format("2006-01-02 15:04:05+00")
+	insertUsageLog(t, db, "legacy-month", ", created_at", ", '"+month+"'")
+	insertUsageLog(t, db, "legacy-default", ", created_at", ", '"+beyond+"'")
+	require.NoError(t, m.Steps(1), "000151 up must apply cleanly")
+
+	legacy := func(id string) {
+		t.Helper()
+		var row struct {
+			StreamEnd       string
+			TokensEstimated bool
+		}
+		require.NoError(t, db.Raw(`SELECT stream_end, tokens_estimated FROM usage_logs WHERE request_id = ?`, id).Scan(&row).Error)
+		require.Empty(t, row.StreamEnd, "%s: a row written before the column existed is unmarked", id)
+		require.False(t, row.TokensEstimated, "%s: a row written before the column existed is unmarked", id)
+	}
+	legacy("legacy-month")
+	legacy("legacy-default")
+
+	insertUsageLog(t, db, "new-month", ", created_at, stream_end, tokens_estimated", ", '"+month+"', 'client_disconnected', true")
+	insertUsageLog(t, db, "new-default", ", created_at, stream_end, tokens_estimated", ", '"+beyond+"', 'interrupted', false")
+	type marker struct {
+		RequestID       string
+		StreamEnd       string
+		TokensEstimated bool
+	}
+	var marked []marker
+	require.NoError(t, db.Raw(`SELECT request_id, stream_end, tokens_estimated FROM usage_logs WHERE request_id LIKE 'new-%' ORDER BY request_id`).Scan(&marked).Error)
+	require.Equal(t, []marker{{"new-default", "interrupted", false}, {"new-month", "client_disconnected", true}}, marked,
+		"the longest value fits the column, in every partition")
+
+	require.NoError(t, m.Steps(-1), "000151 down must apply cleanly")
+	require.False(t, db.Migrator().HasColumn("usage_logs", "stream_end"))
+	require.False(t, db.Migrator().HasColumn("usage_logs", "tokens_estimated"))
+	var survived int64
+	require.NoError(t, db.Raw(`SELECT COUNT(*) FROM usage_logs WHERE request_id LIKE 'legacy-%' OR request_id LIKE 'new-%'`).Scan(&survived).Error)
+	require.EqualValues(t, 4, survived, "rollback drops columns, not rows")
+}
+
 // Key 申领（000134）：在真实的 133 形态上迁移，建表、两个索引齐全，三个系统角色各拿到
 // 该拿的动作；回滚把表和所有角色手里的这两个动作一并清掉。不可 t.Parallel。
 func TestKeyRequestMigration(t *testing.T) {

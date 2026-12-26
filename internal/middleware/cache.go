@@ -268,7 +268,15 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 			outPrice, _ := c.Get("output_price")
 			ip, _ := inPrice.(float64)
 			op, _ := outPrice.(float64)
-			if err := cacheSvc.Set(ctx, key, probe.Model, c.Request.URL.Path, capture.body.Bytes(), ttl, ip, op); err != nil {
+			// The token counts the handler booked go with them: for a side the
+			// answer reports no usage for, that is the gateway's estimate, and
+			// this request was billed on it. An entry that kept only what the
+			// answer says billed every HIT of such an answer 0 tokens, 0 cost.
+			inTok, _ := c.Get("input_tokens")
+			outTok, _ := c.Get("output_tokens")
+			it, _ := inTok.(int)
+			ot, _ := outTok.(int)
+			if err := cacheSvc.Set(ctx, key, probe.Model, c.Request.URL.Path, capture.body.Bytes(), ttl, ip, op, it, ot); err != nil {
 				slog.Warn("cache set failed", "error", err)
 			}
 		}

@@ -42,7 +42,9 @@ var ErrResolveContention = errors.New("resolve contention")
 // model was left out because its stored key could not be opened with the
 // active encryption key: the same 503 class, but not a condition a retry
 // cures — the operator has to restore the key. It lets the handler tell the
-// two apart.
+// two apart. Such a provider is either registered and dropped as a candidate,
+// or was never registered at all, startup and the registry sync having
+// skipped it: both come back as this.
 var ErrSecretUnopenable = errors.New("stored provider secret cannot be opened")
 
 // ErrModelNotFound is returned by Resolve when no mapping is registered for
@@ -687,7 +689,12 @@ func (r *Resolver) probeResolve(ctx context.Context, cacheKey string, fn func(co
 					// falls through to the caller).
 					continue
 				}
-				return p.result, p.err
+				// A copy per waiter: the owner and everyone who waited for its
+				// probe used to be handed the very same routes, and a route is
+				// priced in place for the request that holds it (priceRoutes,
+				// Reprice) — concurrent waiters of a cold-start resolve wrote
+				// each other's prices.
+				return copyRoutes(p.result), p.err
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -729,6 +736,25 @@ func (r *Resolver) probeResolve(ctx context.Context, cacheKey string, fn func(co
 		close(p.done)
 		return result, err
 	}
+}
+
+// copyRoutes returns a caller's own copy of a probe outcome: one shallow copy
+// per route, the way applyZonePin stamps one. The request-only state lives in
+// the route's own fields (prices, Pricing, the rule and zone trace); what the
+// copies share — the provider row, the plan config, the overrides — is read-only
+// past the resolver.
+func copyRoutes(routes []*RouteResult) []*RouteResult {
+	if routes == nil {
+		return nil
+	}
+	out := make([]*RouteResult, len(routes))
+	for i, rt := range routes {
+		if rt != nil {
+			cp := *rt
+			out[i] = &cp
+		}
+	}
+	return out
 }
 
 func (r *Resolver) forgetProbe(cacheKey string, p *resolveProbe) {
@@ -871,6 +897,13 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 		}
 	}
 	if len(candidates) == 0 {
+		// A provider whose stored key cannot be opened is never registered —
+		// RegisterProvidersFromDB and the registry sync both skip it — so its
+		// mappings drop out above as unregistered, and the one cause here that
+		// neither a retry nor a circuit timer clears went unsaid.
+		if leftOut, every := r.unopenableUnregistered(ctx, rejected); every {
+			return nil, unopenablePlanError(modelName, leftOut)
+		}
 		if len(openCircuits) > 0 {
 			// Carry the upstream cause (error type + message recorded when the
 			// circuit opened) into logs and the client-facing rejection.
@@ -1000,13 +1033,49 @@ func (r *Resolver) resolvePlan(ctx context.Context, modelName string, orgID int6
 			kept = append(kept, rc)
 		}
 		if len(kept) == 0 {
-			return nil, fmt.Errorf("%w (%w) for model: %s: %d provider(s) left out, restore the key the data was written with (CL_ENCRYPTION_KEY, or the previous key in CL_PREVIOUS_ENCRYPTION_KEY)",
-				ErrNoActiveProvider, ErrSecretUnopenable, modelName, leftOut)
+			return nil, unopenablePlanError(modelName, leftOut)
 		}
 		routeCandidates = kept
 	}
 
 	return &routePlan{candidates: routeCandidates, strategyName: strategyName, wildcardOnly: !exact}, nil
+}
+
+// unopenablePlanError is the refusal for a model whose routes were all left
+// out for a stored key the active encryption key cannot open.
+func unopenablePlanError(modelName string, leftOut int) error {
+	return fmt.Errorf("%w (%w) for model: %s: %d provider(s) left out, restore the key the data was written with (CL_ENCRYPTION_KEY, or the previous key in CL_PREVIOUS_ENCRYPTION_KEY)",
+		ErrNoActiveProvider, ErrSecretUnopenable, modelName, leftOut)
+}
+
+// unopenableUnregistered looks at the mappings classifyMappings dropped only
+// for a provider missing from the registry, and asks of each whether its
+// stored key is why: it returns how many routes that accounts for, and
+// whether it accounts for all of them (false when none was dropped as
+// unregistered). A provider missing for any other reason — its key opens —
+// keeps the generic refusal. Runs only on a request that is already refused.
+func (r *Resolver) unopenableUnregistered(ctx context.Context, rejected []RejectedMapping) (leftOut int, every bool) {
+	if r.secretResolver == nil {
+		return 0, false
+	}
+	unregistered := 0
+	seen := make(map[string]bool)
+	for _, rj := range rejected {
+		if rj.Reason != RejectProviderUnregistered {
+			continue
+		}
+		unregistered++
+		_, err := r.secretResolver.Resolve(ctx, rj.Model.Provider.APIKey)
+		if err == nil {
+			continue
+		}
+		leftOut++
+		if name := rj.Model.Provider.Name; !seen[name] {
+			seen[name] = true
+			slog.Error("provider is not in the registry and its stored key cannot be opened, leaving its routes out", "provider", name, "error", err)
+		}
+	}
+	return leftOut, unregistered > 0 && leftOut == unregistered
 }
 
 // exactModels loads the model's exact mappings over the DB, or — when a

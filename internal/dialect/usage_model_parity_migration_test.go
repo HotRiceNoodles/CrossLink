@@ -70,6 +70,7 @@ func fullUsageLog() *model.UsageLog {
 		SystemTokens: &sys, HistoryTokens: &hist, QuestionTokens: &q, ToolTokens: &tool,
 		ToolOutputTokens: &toolOut, ContextWindow: &ctxWin, ContextUtilizationBp: &util,
 		AnalysisFlags: &flags, ContextSnapshot: datatypes.JSON(`{"v":1}`),
+		StreamEnd: model.StreamEndClientDisconnected, TokensEstimated: true,
 		CreatedAt: time.Date(2026, 10, 12, 8, 0, 0, 0, time.UTC),
 	}
 }
@@ -130,6 +131,9 @@ func assertFullUsageLog(t *testing.T, got *model.UsageLog) {
 		got.ContextUtilizationBp == nil || *got.ContextUtilizationBp != 8123 || got.AnalysisFlags == nil || *got.AnalysisFlags != 7 ||
 		got.ContextSnapshot == nil {
 		t.Fatalf("context-analysis columns lost: %+v", got)
+	}
+	if got.StreamEnd != model.StreamEndClientDisconnected || !got.TokensEstimated {
+		t.Fatalf("stream-end / estimate markers (000151) lost: %+v", got)
 	}
 }
 

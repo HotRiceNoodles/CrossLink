@@ -4,7 +4,9 @@ server:
   write_timeout: 120s
   # stream_max_duration: 10m  # Cap on total SSE stream duration to upstream (0/unset = uncapped).
                              # Client disconnects always propagate regardless; this only bounds
-                             # runaway streams whose client stays connected.
+                             # runaway streams whose client stays connected. It also caps the whole
+                             # route chain of one non-streaming request (each attempt keeps its own
+                             # gateway.provider_timeout).
   # trusted_proxies:       # Reverse proxy IPs trusted for X-Forwarded-For
   #   - "127.0.0.1"        # (ClientIP / rate limiting / CORS). Empty = trust none.
                           # Only list known proxy IPs — spoofable header otherwise.
@@ -87,6 +89,14 @@ gateway:
                                               # queue and inflate first-token latency; raise for
                                               # high-concurrency deployments, or add provider rows
                                               # for the same upstream (pools are per instance).
+  # upstream_proxy: "http://user:pass@proxy.internal:3128"
+                                              # Send every upstream request through this proxy (http,
+                                              # https, socks5; empty = direct). Opt-in: HTTPS_PROXY /
+                                              # HTTP_PROXY are NOT read, so nothing changes where they
+                                              # are set for other software. The outbound address policy
+                                              # then judges the PROXY's address — an internal proxy has
+                                              # to be in internal_allow_cidrs. Read at startup.
+                                              # Env: CL_GATEWAY_UPSTREAM_PROXY
 
 # Zero-cost demo mode. When enabled, the gateway idempotently seeds a mock
 # provider (mock-sonnet, mock-gpt4) + a PUBLIC mock-only API key, and serves the

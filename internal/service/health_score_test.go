@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"testing"
 	"time"
 
@@ -104,5 +105,26 @@ func TestRecordDispatchOutcome_IncrementsTotalAndErrs(t *testing.T) {
 	}
 	if errs != "2" {
 		t.Errorf("expected errs=2 (failures only), got %q", errs)
+	}
+}
+
+// A request the client walked out of is no verdict on the route: the dispatch
+// came back with the request's own cancellation. Counted, clients hanging up on
+// a slow answer de-weighted the route for everybody else.
+func TestRecordDispatchOutcome_ClientCancelIsNoOutcome(t *testing.T) {
+	rdb, mr := newScoreTestRedis(t)
+	ctx := context.Background()
+	minute := currentMinuteKeySuffix()
+	// What http.Client.Do answers for a request whose context was cancelled.
+	RecordDispatchOutcome(ctx, rdb, "zhipu", "glm-5.2", &url.Error{Op: "Post", URL: "http://up/v1/chat/completions", Err: context.Canceled})
+	// What a relay reports for a client that left mid-stream.
+	RecordDispatchOutcome(ctx, rdb, "zhipu", "glm-5.2", fmt.Errorf("relay stopped: %w", context.Canceled))
+	// A deadline the gateway set on the attempt itself is still the route's failure.
+	RecordDispatchOutcome(ctx, rdb, "zhipu", "glm-5.2", &url.Error{Op: "Post", URL: "http://up/v1/chat/completions", Err: context.DeadlineExceeded})
+
+	total, _ := mr.Get("guard:total:zhipu:glm-5.2:" + minute)
+	errs, _ := mr.Get("guard:errs:zhipu:glm-5.2:" + minute)
+	if total != "1" || errs != "1" {
+		t.Errorf("two cancellations must count for nothing and one deadline for one failure; got total=%q errs=%q", total, errs)
 	}
 }

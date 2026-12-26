@@ -63,8 +63,13 @@ func ContextAssembler(reg *service.TemplateRegistry, hook AssemblerHook) gin.Han
 				return
 			}
 		}
+		// Numbers are kept as written. Decoded the plain way they became
+		// float64, and the reassembly below put them back as floats: an id or a
+		// tool argument above 2^53 lost its low digits, and 1e2 came back as 100.
 		var raw map[string]any
-		if json.Unmarshal(body, &raw) != nil {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if dec.Decode(&raw) != nil {
 			c.Next() // not valid JSON — let downstream handle/report
 			return
 		}
@@ -128,6 +133,19 @@ func ContextAssembler(reg *service.TemplateRegistry, hook AssemblerHook) gin.Han
 			}
 			raw["system"] = rendered.SystemPrompt
 			raw["messages"] = prependMessages(getMessages(raw), rendered.FewShot)
+		case "responses":
+			// The Responses API has no messages: its instructions are the
+			// system prompt, and its input carries the turns. Treated as chat,
+			// the template went into a messages field the endpoint does not
+			// read — dropped by a translation, refused by a passthrough.
+			if hasInstructions(raw["instructions"]) {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error_code": "system_conflict", "error": "request already has instructions; remove them or the x_context"})
+				return
+			}
+			raw["instructions"] = rendered.SystemPrompt
+			if input, ok := responsesInputWithFewShot(raw["input"], rendered.FewShot); ok {
+				raw["input"] = input
+			}
 		default: // openai
 			msgs := getMessages(raw)
 			if hasSystemMessage(msgs) {
@@ -200,7 +218,46 @@ func autoFormat(path string) string {
 	if path == "/v1/messages" {
 		return "anthropic"
 	}
+	if path == "/v1/responses" {
+		return "responses"
+	}
 	return "openai"
+}
+
+// hasInstructions reports a request's instructions field as a conflict with
+// the template: anything but an absent, null or empty one.
+func hasInstructions(v any) bool {
+	if isNil(v) {
+		return false
+	}
+	if s, ok := v.(string); ok {
+		return s != ""
+	}
+	return true
+}
+
+// responsesInputWithFewShot is the Responses input with the template's
+// few-shot turns in front of it. The input is a string (one user turn) or an
+// array of items; a string becomes an array holding that turn. false when
+// there is nothing to put in front, or the input is of neither shape — the
+// request is then left as the client wrote it, for the upstream to judge.
+func responsesInputWithFewShot(input any, fewShot []service.FewShotMessage) (any, bool) {
+	if len(fewShot) == 0 {
+		return nil, false
+	}
+	var turns []any
+	if s, ok := input.(string); ok && s != "" {
+		turns = []any{gin.H{"role": "user", "content": s}}
+	} else if items, ok := input.([]any); ok {
+		turns = items
+	} else if input != nil {
+		return nil, false
+	}
+	out := make([]any, 0, len(fewShot)+len(turns))
+	for _, fs := range fewShot {
+		out = append(out, gin.H{"role": fs.Role, "content": fs.Content})
+	}
+	return append(out, turns...), true
 }
 
 func getMessages(raw map[string]any) []any {

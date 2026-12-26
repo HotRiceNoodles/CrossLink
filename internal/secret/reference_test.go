@@ -51,3 +51,24 @@ func TestParseScheme(t *testing.T) {
 		t.Error("ParseScheme('://no-scheme') should return ok=false")
 	}
 }
+
+func TestDescribeRef(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"enc2://Qm9Hbm9uY2VjaXBoZXJ0ZXh0dGFn", "enc2://Qm9Hbm9u...(28 chars)"},
+		{"enc://ab", "enc://ab...(2 chars)"},
+		{"enc2://", "enc2://...(0 chars)"},
+		{"env://MY_KEY", "env://MY_KEY"},
+		{"vault://secret/data/key#field", "vault://secret/data/key#field"},
+		{"aws-sm://my-secret", "aws-sm://my-secret"},
+		{"sk-plaintext", "sk-plaintext"},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := DescribeRef(tt.input); got != tt.want {
+			t.Errorf("DescribeRef(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}

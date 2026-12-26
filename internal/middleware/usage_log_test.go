@@ -326,3 +326,60 @@ func waitForUsageRow(t *testing.T, db *gorm.DB) model.UsageLog {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A handler that panics is answered 500 by Recovery, which sits above UsageLog:
+// the panic unwound past this middleware and the request had no row at all —
+// the one that took its handler down was the one nobody could see.
+func TestUsageLog_RecordsAPanickingRequest(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: glogger.Default.LogMode(glogger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&model.UsageLog{}); err != nil {
+		t.Fatal(err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	svc := service.NewUsageService(repository.NewUsageLogRepo(db))
+
+	r := gin.New()
+	r.Use(Recovery())
+	r.Use(func(c *gin.Context) {
+		c.Set("api_key", &model.APIKey{ID: 7})
+		c.Next()
+	})
+	r.Use(UsageLog(svc))
+	r.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Set("model", "gpt-4o")
+		panic("SECRET-PANIC-VALUE from somewhere in the request")
+	})
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want the 500 Recovery answers", w.Code)
+	}
+
+	row := waitForUsageRow(t, db)
+	if row.StatusCode != http.StatusInternalServerError {
+		t.Errorf("StatusCode = %d, want 500", row.StatusCode)
+	}
+	if row.ErrorType != "server_error" {
+		t.Errorf("ErrorType = %q, want server_error", row.ErrorType)
+	}
+	if row.ErrorStage == nil || *row.ErrorStage != "panic" {
+		t.Errorf("ErrorStage = %v, want panic", row.ErrorStage)
+	}
+	if row.ErrorMessage == nil || *row.ErrorMessage != "panic in the request handler" {
+		t.Errorf("ErrorMessage = %v, want the fixed text", row.ErrorMessage)
+	}
+	if row.ModelRequested != "gpt-4o" || row.ModelUsed != "gpt-4o" {
+		t.Errorf("model = %q/%q, want the model the handler had parsed", row.ModelRequested, row.ModelUsed)
+	}
+	if row.RouteType != "openai" || row.APIKeyID == nil || *row.APIKeyID != 7 {
+		t.Errorf("route/key = %q/%v, want openai/7", row.RouteType, row.APIKeyID)
+	}
+}

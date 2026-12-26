@@ -480,6 +480,49 @@ func (e *FallbackEngine) ExecuteNonStream(
 	routes []*router.RouteResult,
 	callFn func(ctx context.Context, route *router.RouteResult) (any, error),
 ) *FallbackResult {
+	// The whole chain is bounded in time, as a stream is by stream_max_duration:
+	// each attempt has its own cap (gateway.provider_timeout), and a chain of
+	// N routes could hold one request for N of them.
+	//
+	// The cap cancels; it is not a deadline on the context the attempts are
+	// given. perProviderCtx shares a parent's deadline out among the attempts
+	// still to come — right for a deadline the caller brings, wrong for this
+	// one: a 30-minute cap over a chain of forty routes left each of them 45
+	// seconds of the 180 it is allowed, and a long generation was cut short on
+	// every route in turn. Cancelling ends the attempt in flight all the same;
+	// the loop then records nothing against the route — the failure stays
+	// untyped while the context is done (typeAttemptFailure).
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var capped atomic.Bool
+	if max := StreamMaxDuration(); max > 0 {
+		timer := time.AfterFunc(max, func() {
+			capped.Store(true)
+			cancel()
+		})
+		defer timer.Stop()
+	}
+	return e.chainCapped(e.nonStreamChain(ctx, routes, callFn), capped.Load())
+}
+
+// chainCapped names the chain's own cap where it is what ended a chain. Its
+// attempts then stopped on a cancelled context, which everywhere else reads as
+// the client's doing; as the timeout it is, the request is answered 504.
+func (e *FallbackEngine) chainCapped(result *FallbackResult, capped bool) *FallbackResult {
+	if capped && result != nil && result.FinalError != nil {
+		result.FinalError = fmt.Errorf("%w: the route chain exceeded server.stream_max_duration (%s)",
+			context.DeadlineExceeded, StreamMaxDuration())
+	}
+	return result
+}
+
+// nonStreamChain is ExecuteNonStream's chain, on a context that ends with the
+// request or with the chain's cap (see ExecuteNonStream).
+func (e *FallbackEngine) nonStreamChain(
+	ctx context.Context,
+	routes []*router.RouteResult,
+	callFn func(ctx context.Context, route *router.RouteResult) (any, error),
+) *FallbackResult {
 	// A rotation's previous key stands in when the upstream refuses the
 	// current one (000140); one wrapper covers every loop below.
 	callFn = e.withPreviousKey(ctx, callFn)
