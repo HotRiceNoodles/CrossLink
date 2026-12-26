@@ -13,7 +13,7 @@
 
 기존 OpenAI 또는 Anthropic SDK로 여러 공급자의 모델을 호출하세요. CrossLink가 프로토콜을 변환하고 장애 시 공급자를 전환합니다. 하나의 대시보드에서 API 키, 사용량, MCP 도구 권한을 관리할 수 있습니다.
 
-**[빠른 시작](#빠른-시작) · [로컬 데모](#로컬-데모) · [실제 모델 연결](#실제-모델-연결) · [SDK 마이그레이션](#sdk-마이그레이션) · [문서](docs/README.md)**
+**[빠른 시작](#빠른-시작) · [로컬 데모](#로컬-데모) · [실제 모델 연결](#실제-모델-연결) · [SDK 마이그레이션](#sdk-마이그레이션) · [에이전트 클라이언트](#에이전트-클라이언트-호환성) · [문서](docs/README.md)**
 
 </div>
 
@@ -133,10 +133,11 @@ docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --ta
 
 두 예제 모두 앞서 설정한 환경 변수를 사용합니다. DeepSeek에 연결한 `team-chat`을 두 SDK에서 호출해 프로토콜 변환을 확인하세요.
 
-| SDK | `base_url` | HTTP |
+| API | `base_url` | HTTP |
 |---|---|---|
-| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
-| Anthropic | `http://localhost` | `POST /v1/messages` |
+| OpenAI Chat Completions | `http://localhost/v1` | `POST /v1/chat/completions` |
+| OpenAI Responses | `http://localhost/v1` | `POST /v1/responses` |
+| Anthropic Messages | `http://localhost` | `POST /v1/messages` |
 
 <details>
 <summary>OpenAI · Python</summary>
@@ -183,12 +184,34 @@ print(response.content[0].text)
 
 기존 앱을 이전할 때는 먼저 기존 모델명을 매핑하세요. 대시보드에서 한 번에 최대 100개의 기존 키를 가져와 모델과 프로토콜을 제한할 수 있습니다. 한 클라이언트의 `base_url`을 바꾸고 요청을 검증한 후 나머지를 이전하세요.
 
+## 에이전트 클라이언트 호환성
+
+**클라이언트 13종 모두 호환성 테스트를 통과했습니다.**
+
+표의 ‘세 프로토콜 모두’는 OpenAI Chat Completions, OpenAI Responses, Anthropic Messages를 뜻합니다.
+
+| 번호 | 클라이언트 | 유형 | 프로토콜 | 결과 |
+|---:|---|---|---|:---:|
+| 1 | Codex | 개발 도구 | OpenAI 프로토콜 | 통과 |
+| 2 | Claude Code | 터미널 CLI | Anthropic | 통과 |
+| 3 | OpenClaw | 개인 AI 비서 | 세 프로토콜 모두 | 통과 |
+| 4 | OpenCode | 터미널 CLI | 세 프로토콜 모두 | 통과 |
+| 5 | AnythingLLM | RAG 클라이언트 | OpenAI 호환 | 통과 |
+| 6 | ZCode | 클라이언트 | 세 프로토콜 모두 | 통과 |
+| 7 | WorkBuddy | 클라이언트 | OpenAI 호환 | 통과 |
+| 8 | Trae | AI IDE | 세 프로토콜 모두 | 통과 |
+| 9 | OpenDesign | 클라이언트 | OpenAI + Anthropic | 통과 |
+| 10 | AutoClaw | 클라이언트 | 세 프로토콜 모두 | 통과 |
+| 11 | Cherry Studio | 범용 AI GUI | 세 프로토콜 모두 | 통과 |
+| 12 | Dify | AI 앱 오케스트레이션 플랫폼 | OpenAI 호환 | 통과 |
+| 13 | n8n | 워크플로 오케스트레이션 플랫폼 | 세 프로토콜 모두 | 통과 |
+
 ## 더 알아보기
 
 - [라우팅 및 장애 조치](docs/routing-and-failover.md) · 가중치, 순환, 지연 시간, 비용 기반 전략과 `x-crosslink-fallback-*` 헤더
 - [모델 매핑](docs/model-mapping.md) · 앱의 모델명을 유지하면서 공급자 변경
 - [MCP 게이트웨이](docs/mcp-gateway.md) · 서버 등록, 도구 검색, 권한 및 감사
-- [API 참조](docs/api-reference.md) · 요청 형식, 오류 및 [로컬 OpenAPI 명세](http://localhost/openapi.json). Community에서는 Playground에서 Responses를 제공합니다. 공개 `/v1/responses` 경로는 상용 버전에서 지원합니다.
+- [API 참조](docs/api-reference.md) · 요청 형식, 오류 및 [로컬 OpenAPI 명세](http://localhost/openapi.json).
 - [배포](docs/deployment.md) · 수동 설치, 미러, 소스 빌드(Go 1.26.2+), GM 암호화 및 확장. [아키텍처](docs/architecture.md)와 [변경 내역](CHANGELOG.md)도 참고하세요.
 
 <details>

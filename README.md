@@ -13,7 +13,7 @@
 
 Keep your OpenAI or Anthropic SDK when you switch providers. CrossLink translates requests and handles failover. Manage API keys, usage and MCP tool permissions from one dashboard.
 
-**[Quick start](#quick-start) · [Local demo](#local-demo) · [Connect a provider](#connect-a-provider) · [Migrate an SDK](#migrate-an-sdk) · [Docs](docs/README.md)**
+**[Quick start](#quick-start) · [Local demo](#local-demo) · [Connect a provider](#connect-a-provider) · [Migrate an SDK](#migrate-an-sdk) · [Agent clients](#agent-client-compatibility) · [Docs](docs/README.md)**
 
 </div>
 
@@ -133,10 +133,11 @@ docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --ta
 
 Both examples reuse the environment variables above. Try calling the same DeepSeek-backed `team-chat` model from each SDK to see protocol translation in action.
 
-| SDK | `base_url` | HTTP |
+| API | `base_url` | HTTP |
 |---|---|---|
-| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
-| Anthropic | `http://localhost` | `POST /v1/messages` |
+| OpenAI Chat Completions | `http://localhost/v1` | `POST /v1/chat/completions` |
+| OpenAI Responses | `http://localhost/v1` | `POST /v1/responses` |
+| Anthropic Messages | `http://localhost` | `POST /v1/messages` |
 
 <details>
 <summary>OpenAI · Python</summary>
@@ -183,12 +184,34 @@ print(response.content[0].text)
 
 **Keeping existing clients?** Map their existing model names first. To preserve client keys, import up to 100 at a time in the dashboard and scope them by model and protocol. Switch `base_url` on one client, verify a request, then migrate the remaining traffic.
 
+## Agent client compatibility
+
+**All 13 clients passed the compatibility tests.**
+
+“All three” covers OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
+
+| No. | Client | Type | Protocols | Result |
+|---:|---|---|---|:---:|
+| 1 | Codex | Developer tool | OpenAI protocol | Passed |
+| 2 | Claude Code | Terminal CLI | Anthropic | Passed |
+| 3 | OpenClaw | Personal AI assistant | All three | Passed |
+| 4 | OpenCode | Terminal CLI | All three | Passed |
+| 5 | AnythingLLM | RAG client | OpenAI-compatible | Passed |
+| 6 | ZCode | Client | All three | Passed |
+| 7 | WorkBuddy | Client | OpenAI-compatible | Passed |
+| 8 | Trae | AI IDE | All three | Passed |
+| 9 | OpenDesign | Client | OpenAI + Anthropic | Passed |
+| 10 | AutoClaw | Client | All three | Passed |
+| 11 | Cherry Studio | General-purpose AI GUI | All three | Passed |
+| 12 | Dify | AI app orchestration | OpenAI-compatible | Passed |
+| 13 | n8n | Workflow automation | All three | Passed |
+
 ## Explore CrossLink
 
 - [Routing and failover](docs/routing-and-failover.md) · Compare weighted, round-robin, latency and cost strategies. Trace provider switches with `x-crosslink-fallback-*` headers.
 - [Model mapping](docs/model-mapping.md) · Change upstreams while keeping model names stable for your apps.
 - [MCP gateway](docs/mcp-gateway.md) · Register servers, discover tools, assign permissions and audit calls.
-- [API reference](docs/api-reference.md) · Inspect request formats, errors and the [local OpenAPI spec](http://localhost/openapi.json). Community includes Responses in the Playground. The public `/v1/responses` route requires a commercial edition.
+- [API reference](docs/api-reference.md) · Inspect request formats, errors and the [local OpenAPI spec](http://localhost/openapi.json).
 - [Deployment](docs/deployment.md) · Manual installation, mirrors, native builds (Go 1.26.2+), GM cryptography and scaling. See also [architecture](docs/architecture.md) and the [changelog](CHANGELOG.md).
 
 <details>

@@ -13,7 +13,7 @@
 
 用现有的 OpenAI 或 Anthropic SDK 调用不同供应商的模型。CrossLink 负责协议转换和故障转移，你可以在同一个后台管理 API 密钥、用量和 MCP 工具权限。
 
-**[快速开始](#快速开始) · [本地 Demo](#本地-demo) · [接入真实模型](#接入真实模型) · [SDK 迁移](#sdk-迁移) · [文档](docs/README.md)**
+**[快速开始](#快速开始) · [本地 Demo](#本地-demo) · [接入真实模型](#接入真实模型) · [SDK 迁移](#sdk-迁移) · [Agent 客户端](#agent-客户端适配清单) · [文档](docs/README.md)**
 
 </div>
 
@@ -133,10 +133,11 @@ docker compose --env-file .env -f deployments/docker-compose.prod.yaml logs --ta
 
 两个示例都复用上一步的环境变量。试着用 Anthropic SDK 请求映射到 DeepSeek 的 `team-chat`，观察同一个模型如何用两种协议返回结果。
 
-| SDK | `base_url` | HTTP |
+| API | `base_url` | HTTP |
 |---|---|---|
-| OpenAI | `http://localhost/v1` | `POST /v1/chat/completions` |
-| Anthropic | `http://localhost` | `POST /v1/messages` |
+| OpenAI Chat Completions | `http://localhost/v1` | `POST /v1/chat/completions` |
+| OpenAI Responses | `http://localhost/v1` | `POST /v1/responses` |
+| Anthropic Messages | `http://localhost` | `POST /v1/messages` |
 
 <details>
 <summary>OpenAI · Python</summary>
@@ -183,12 +184,34 @@ print(response.content[0].text)
 
 **迁移已有应用**时，先把应用原有的模型名映射到上游，再切换 `base_url`。如需保留客户端密钥，可在后台批量导入现有密钥（每次最多 100 条），限制可用模型和协议。先验证一条请求，再逐步切换流量。
 
+## Agent 客户端适配清单
+
+**13 款客户端全部通过适配测试。**
+
+表中的“三协议”指 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages。
+
+| 序号 | 客户端 | 形态 / 定位 | 协议范围 | 适配结果 |
+|---:|---|---|---|:---:|
+| 1 | Codex | 开发工具 | OpenAI 协议 | 通过 |
+| 2 | Claude Code | 终端 CLI | Anthropic | 通过 |
+| 3 | OpenClaw | 个人 AI 助理 | 三协议 | 通过 |
+| 4 | OpenCode | 终端 CLI | 三协议 | 通过 |
+| 5 | AnythingLLM | RAG 客户端 | OpenAI 兼容 | 通过 |
+| 6 | ZCode | 客户端 | 三协议 | 通过 |
+| 7 | WorkBuddy | 客户端 | OpenAI 兼容 | 通过 |
+| 8 | Trae | AI IDE | 三协议 | 通过 |
+| 9 | OpenDesign | 客户端 | OpenAI + Anthropic | 通过 |
+| 10 | AutoClaw | 客户端 | 三协议 | 通过 |
+| 11 | Cherry Studio | 通用 AI GUI | 三协议 | 通过 |
+| 12 | Dify | AI 应用编排平台 | OpenAI 兼容 | 通过 |
+| 13 | n8n | 工作流编排平台 | 三协议 | 通过 |
+
 ## 深入了解
 
 - [路由与容灾](docs/routing-and-failover.md) · 比较加权随机、轮询、最低延迟、最低成本等策略，使用 `x-crosslink-fallback-*` 响应头排查切换。
 - [模型映射](docs/model-mapping.md) · 为应用保留稳定的模型名，在网关侧切换或增加上游。
 - [MCP 网关](docs/mcp-gateway.md) · 注册服务、发现工具、配置调用权限和审计。
-- [API 参考](docs/api-reference.md) · 查看请求格式、错误码及[本机 OpenAPI 定义](http://localhost/openapi.json)。社区版可在 Playground 体验 Responses，公开的 `/v1/responses` 路由属于商业版。
+- [API 参考](docs/api-reference.md) · 查看请求格式、错误码及[本机 OpenAPI 定义](http://localhost/openapi.json)。
 - [部署与配置](docs/deployment.md) · 手动安装、国内镜像、源码构建（Go 1.26.2+）、国密及多实例部署。另见[架构设计](docs/architecture.md)和[更新日志](CHANGELOG.md)。
 
 <details>
