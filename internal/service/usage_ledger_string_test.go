@@ -143,6 +143,7 @@ func TestBuildUsageLog_CutsExternallySuppliedStringsToTheirColumns(t *testing.T)
 		GuardrailRule:      long,
 		AgentType:          long,
 		ServiceTier:        long,
+		StreamEnd:          long,
 		SessionID:          long,
 		UpstreamErrorCode:  long,
 		UpstreamErrorType:  long,
@@ -174,6 +175,7 @@ func TestBuildUsageLog_CutsExternallySuppliedStringsToTheirColumns(t *testing.T)
 	assert.Equal(t, usageColGuardrailRule, width(log.GuardrailRule))
 	assert.Equal(t, usageColAgentType, width(log.AgentType))
 	assert.Equal(t, usageColServiceTier, width(log.ServiceTier))
+	assert.Equal(t, usageColStreamEnd, width(log.StreamEnd))
 	assert.Equal(t, usageColSessionID, width(log.SessionID))
 	assert.Equal(t, usageColUpstreamError, width(text(log.UpstreamErrorCode)))
 	assert.Equal(t, usageColUpstreamError, width(text(log.UpstreamErrorType)))
@@ -215,7 +217,7 @@ func TestUsageLedgerColumnWidths(t *testing.T) {
 		"ErrorType": usageColErrorType, "UpstreamErrorCode": usageColUpstreamError,
 		"UpstreamErrorType": usageColUpstreamError, "UpstreamErrorParam": usageColUpstreamParam,
 		"ErrorStage": usageColErrorStage, "GuardrailRule": usageColGuardrailRule,
-		"AgentType": usageColAgentType, "ServiceTier": usageColServiceTier,
+		"AgentType": usageColAgentType, "ServiceTier": usageColServiceTier, "StreamEnd": usageColStreamEnd,
 		"SessionID": usageColSessionID, "ImageSize": usageColImageAttribute,
 		"ImageQuality": usageColImageAttribute, "UpstreamRequestID": usageColUpstreamRequestID,
 		"RoutingRuleName": usageColRoutingRuleName, "RoutingZone": usageColRoutingZone,

@@ -126,6 +126,17 @@ type UsageLog struct {
 	ImageCount   *int64         `gorm:"default:null" json:"image_count,omitempty"` // image requests: number of images (NULL = non-image)
 	ImageSize    *string        `gorm:"size:16" json:"image_size,omitempty"`       // image requests: e.g. "1024x1024"
 	ImageQuality *string        `gorm:"size:16" json:"image_quality,omitempty"`    // image requests: e.g. "hd"
+
+	// StreamEnd is how a stream request ended, one of the StreamEnd* values
+	// below (migration 000151). Empty for a non-stream request, for a request
+	// that failed before it could stream, and for rows written before the
+	// column existed. A stream that broke off is a 200 row like a complete one
+	// — this is what tells them apart.
+	StreamEnd string `gorm:"size:32;not null;default:''" json:"stream_end,omitempty"`
+	// TokensEstimated: at least one of the token counts is the gateway's
+	// estimate, not a number the upstream reported (the cost is an estimate
+	// too). false for rows written before the column existed, whatever they were.
+	TokensEstimated bool `gorm:"not null;default:false" json:"tokens_estimated"`
 	// Context quality analysis (docs/plans/2026-08-18-context-analysis-design.md §4.1).
 	// NULL = unanalyzed (cache-hit or analysis failure), never 0.
 	SystemTokens         *int           `gorm:"default:null" json:"system_tokens,omitempty"`
@@ -187,3 +198,23 @@ type UsageLog struct {
 }
 
 func (UsageLog) TableName() string { return "usage_logs" }
+
+// Values of UsageLog.StreamEnd — how a stream request ended, on a 200 row.
+const (
+	// StreamEndCompleted: the upstream ended the stream with its terminal
+	// marker and the whole answer went out. On the /v1/responses passthrough
+	// lane the upstream's own error event counts as one: it is the upstream's
+	// verdict on the turn, relayed as it came — not a stream that broke off.
+	StreamEndCompleted = "completed"
+	// StreamEndInterrupted: the stream broke off before its terminal marker —
+	// the upstream cut it, went silent until a timeout, exceeded a cap, or
+	// failed inside the stream with an error frame. The client was told with
+	// a stream_interrupted event.
+	StreamEndInterrupted = "interrupted"
+	// StreamEndClientDisconnected: the client went away before the stream
+	// ended, or a write to it failed.
+	StreamEndClientDisconnected = "client_disconnected"
+	// StreamEndGuardrailStopped: the output guardrail ended the stream. The
+	// rule is in GuardrailRule.
+	StreamEndGuardrailStopped = "guardrail_stopped"
+)

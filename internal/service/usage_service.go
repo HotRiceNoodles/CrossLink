@@ -242,6 +242,11 @@ type UsageEntry struct {
 	// filled; zero values mean the request was not classified.
 	ClassifierID     int64
 	ClassifierDetail datatypes.JSON
+	// StreamEnd / TokensEstimated: see model.UsageLog. Serialized through the
+	// disk spool like the rest of the entry, so a line written before the
+	// fields existed decodes as "" / false.
+	StreamEnd       string
+	TokensEstimated bool
 }
 
 func (e *UsageEntry) cost() float64 {
@@ -314,6 +319,8 @@ func buildUsageLog(entry *UsageEntry) *model.UsageLog {
 		CacheDiscount:            entry.CacheDiscount,
 		ServiceTier:              ledgerString(entry.ServiceTier, usageColServiceTier),
 		ToolsUsed:                ledgerJSON(entry.ToolsUsed),
+		StreamEnd:                ledgerString(entry.StreamEnd, usageColStreamEnd),
+		TokensEstimated:          entry.TokensEstimated,
 		SessionID:                ledgerString(entry.SessionID, usageColSessionID),
 		PlanOverflow:             entry.PlanOverflow,
 		AffinityHit:              entry.AffinityHit,

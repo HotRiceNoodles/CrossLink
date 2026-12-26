@@ -23,6 +23,7 @@ const (
 	usageColGuardrailRule     = 255
 	usageColAgentType         = 32
 	usageColServiceTier       = 16
+	usageColStreamEnd         = 32
 	usageColSessionID         = 255
 	usageColImageAttribute    = 16
 	usageColUpstreamRequestID = 128

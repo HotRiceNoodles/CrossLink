@@ -81,9 +81,12 @@ func TestDataLensAggregatorAppliesRawLogsRetention(t *testing.T) {
 	pg := dialecttest.PG(t)
 	db := pg.DB
 	exportDir := t.TempDir()
-	june2025 := usagepart.MonthOf(time.Date(2025, time.June, 1, 0, 0, 0, 0, time.UTC))
+	june2025 := usagepart.Month{Year: 2025, Month: time.June}
 	oldMonth := func() {
-		require.NoError(t, usagepart.EnsureMonths(t.Context(), db, june2025, june2025))
+		// Cut in the session's zone, as the table's own months are.
+		cal, err := usagepart.CalendarOf(t.Context(), db)
+		require.NoError(t, err)
+		require.NoError(t, cal.Ensure(t.Context(), june2025, june2025))
 		require.NoError(t, db.Exec(`INSERT INTO usage_logs (request_id, route_type, model_requested, model_used, status_code, created_at)
 			VALUES ('old', 'openai', 'm', 'm', 200, '2025-06-15T10:00:00Z'::timestamptz)`).Error)
 	}
