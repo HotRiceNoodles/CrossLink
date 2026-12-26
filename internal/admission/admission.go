@@ -153,6 +153,12 @@ var extensionParamRules = map[string]map[string]extensionParamRule{
 		// default to an Anthropic-protocol upstream whatever its api_version,
 		// translated on an OpenAI-protocol hop.
 		"output_config": {EnvelopeKey: "anthropic.output_config", ValueType: "output_config"},
+		// output_format is output_config's beta name: structured outputs were
+		// asked for under it before the field was renamed. Unmodeled, it was an
+		// unknown field — carried raw to a Messages upstream and dropped on any
+		// other — so a client still on the name that asked for a JSON schema
+		// was answered in prose. Same carry, same rules.
+		"output_format": {EnvelopeKey: "anthropic.output_config", ValueType: "output_config"},
 	},
 }
 
@@ -272,6 +278,12 @@ func Admit(source string, rawBody []byte, betaHeader string) (*domain.ProtocolEx
 		}
 		if rule, ok := extRules[k]; ok {
 			if rule.ValueType == "output_config" {
+				// Both names on one request: output_config is the client's word,
+				// and the beta one rides as the unmodeled field it then is.
+				if _, hasCurrent := top["output_config"]; hasCurrent && k == "output_format" {
+					env = carryRawParam(env, source, k, v)
+					continue
+				}
 				// An object: split into modeled subfields and the rest. Never
 				// rejected — see admitOutputConfig.
 				env = admitOutputConfig(env, k, rule.EnvelopeKey, v)
