@@ -132,12 +132,7 @@ func (p *PostgresDialect) RunMigrations(ctx context.Context) error {
 		return fmt.Errorf("inspect schema version: %w", err)
 	}
 	if !skip {
-		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-			return fmt.Errorf("run migrations: %w", err)
-		}
-		if err := assertSchemaVersionCurrent(m, p.MigrationDir()); err != nil {
-			return err
-		}
+		return bringSchemaUp(m, p.MigrationDir())
 	}
 	return nil
 }
