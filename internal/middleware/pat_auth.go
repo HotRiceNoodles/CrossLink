@@ -71,12 +71,12 @@ func PATAuthMiddleware(patSvc PATValidator, users UserResolver, action string) g
 func PATAuthMiddlewareScoped(patSvc PATValidator, users UserResolver, orgs PATOrgMembershipResolver, teams PATTeamMembershipResolver, action string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 1. Authorization header only, "Bearer clpat_" prefix.
-		header := c.GetHeader("Authorization")
-		if !strings.HasPrefix(header, "Bearer "+service.PatTokenPrefix) {
+		bearer, ok := BearerCredentials(c.GetHeader("Authorization"))
+		if !ok || !strings.HasPrefix(bearer, service.PatTokenPrefix) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid authorization"})
 			return
 		}
-		token := strings.TrimPrefix(header, "Bearer ")
+		token := bearer
 		if len(token) <= len(service.PatTokenPrefix) {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid authorization"})
 			return

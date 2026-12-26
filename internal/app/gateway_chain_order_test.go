@@ -58,9 +58,12 @@ func TestGatewayChain_MiddlewareOrder(t *testing.T) {
 		"gwGroup.Use(middleware.GuardrailsRequest(",
 		"gwGroup.Use(middleware.RateLimitFromProvider(",
 		"gwGroup.Use(middleware.BudgetCheck(",
+		// The budget settle wraps the limiter: a request the limiter refuses
+		// gets its reserved call handed back (ReportBudgetUsage refunds an
+		// aborted chain). After the limiter it never ran for such a request.
+		"gwGroup.Use(middleware.ReportBudgetUsage(",
 		"gwGroup.Use(middleware.TPMLimitFromProvider(",
 		"gwGroup.Use(middleware.ReportTokens(",
-		"gwGroup.Use(middleware.ReportBudgetUsage(",
 		"gwGroup.Use(middleware.UnknownParams(",
 		"gwGroup.Use(middleware.Admission())",
 		"gwGroup.Use(middleware.Cache(",

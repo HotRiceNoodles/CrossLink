@@ -54,11 +54,21 @@ func ReportBudgetUsage(budgetSvc service.BudgetServiceInterface, alertSvc servic
 			// Call-count reconciliation. Calls are counted atomically at
 			// admission (ReserveCall in BudgetCheck); here we only refund
 			// paths that must not consume the limit: video status polling,
-			// idempotent replays, and requests rejected before any upstream
-			// work (skip_call_count). Keys that somehow arrive without an
+			// idempotent replays, requests rejected before any upstream
+			// work (skip_call_count), and requests a middleware of the
+			// gateway refused after admission — the TPM limit, an admission
+			// rule, a route's scope — which abort the chain before any
+			// handler runs. Nothing upstream was asked for those either, and
+			// a key whose every request was refused used to run out of its
+			// calls without one of them reaching a model. A stream served
+			// from the response cache aborts the chain as well and still
+			// counts, as it always has. Keys that somehow arrive without an
 			// admission reservation fall back to the legacy post-completion
 			// count.
 			_, skip := c.Get("skip_call_count")
+			if _, cacheHit := c.Get("cache_hit"); c.IsAborted() && !cacheHit {
+				skip = true
+			}
 			if reserved, _ := c.Get("call_reserved"); reserved == true {
 				if skip {
 					if pkv, ok := c.Get("call_reserved_pk"); ok {

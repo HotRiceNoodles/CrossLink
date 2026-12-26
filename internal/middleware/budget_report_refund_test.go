@@ -17,6 +17,8 @@ import (
 type fakeBudgetSvc struct {
 	settles    []settleCall
 	checkSpent map[string]float64 // keyed by scope:targetID
+	refunds    []string           // RefundCall: keyID:periodKey
+	calls      []string           // ReportCallUsage: keyID
 }
 
 type settleCall struct {
@@ -48,8 +50,11 @@ func (f *fakeBudgetSvc) CheckCallLimit(ctx context.Context, keyID, period string
 func (f *fakeBudgetSvc) ReserveCall(ctx context.Context, keyID, period string, maxCalls int) (int, bool, string) {
 	return 0, false, ""
 }
-func (f *fakeBudgetSvc) RefundCall(ctx context.Context, keyID, periodKey string) {}
+func (f *fakeBudgetSvc) RefundCall(ctx context.Context, keyID, periodKey string) {
+	f.refunds = append(f.refunds, keyID+":"+periodKey)
+}
 func (f *fakeBudgetSvc) ReportCallUsage(ctx context.Context, keyID, period string) {
+	f.calls = append(f.calls, keyID)
 }
 
 func newReportTestCtx(t *testing.T, apiKeyPresent bool) (*gin.Context, *httptest.ResponseRecorder) {
@@ -255,6 +260,76 @@ func TestReportBudgetUsage_OrgAlertUsesCumulativeSpent(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for admin org CheckAndAlert")
+		}
+	})
+}
+
+// A key's call is counted at admission (ReserveCall in BudgetCheck). Whatever
+// the gateway itself refused after that — the TPM limit, an admission rule, a
+// route's scope — never reached a model, and must hand the call back: a key
+// whose every request was refused used to run out of its calls without one of
+// them reaching a model. Such a refusal stops the chain before any handler
+// runs, which is what tells it apart here.
+func TestReportBudgetUsage_RefundsACallTheGatewayRefusedAfterAdmission(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	serve := func(t *testing.T, reserved bool, handler gin.HandlerFunc, after ...gin.HandlerFunc) (*fakeBudgetSvc, *httptest.ResponseRecorder) {
+		t.Helper()
+		svc := &fakeBudgetSvc{}
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Set("api_key", &model.APIKey{ID: 21, MaxCalls: 5, CallPeriod: "monthly"})
+			if reserved {
+				c.Set("call_reserved", true)
+				c.Set("call_reserved_pk", "2026-12")
+			}
+		})
+		r.Use(ReportBudgetUsage(svc, nil, nil, nil, nil))
+		r.Use(after...)
+		r.POST("/v1/chat/completions", handler)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+		return svc, w
+	}
+	ok := func(c *gin.Context) { c.String(http.StatusOK, "ok") }
+	refuse := func(c *gin.Context) { c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate_limit"}) }
+
+	t.Run("a middleware refused it", func(t *testing.T) {
+		svc, w := serve(t, true, ok, refuse)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d", w.Code)
+		}
+		if len(svc.refunds) != 1 || svc.refunds[0] != "21:2026-12" {
+			t.Errorf("refunds = %v, want the admitted call handed back", svc.refunds)
+		}
+	})
+	t.Run("answered by the handler", func(t *testing.T) {
+		svc, _ := serve(t, true, ok)
+		if len(svc.refunds) != 0 || len(svc.calls) != 0 {
+			t.Errorf("refunds = %v, legacy counts = %v; a served request consumes its admitted call", svc.refunds, svc.calls)
+		}
+	})
+	t.Run("served from the response cache", func(t *testing.T) {
+		svc, _ := serve(t, true, ok, func(c *gin.Context) {
+			c.Set("cache_hit", true)
+			c.AbortWithStatusJSON(http.StatusOK, gin.H{"ok": true})
+		})
+		if len(svc.refunds) != 0 {
+			t.Errorf("refunds = %v; a cache hit counts, as it always has", svc.refunds)
+		}
+	})
+	t.Run("the handler flagged it", func(t *testing.T) {
+		svc, _ := serve(t, true, func(c *gin.Context) {
+			c.Set("skip_call_count", true)
+			c.String(http.StatusOK, "replayed")
+		})
+		if len(svc.refunds) != 1 {
+			t.Errorf("refunds = %v, want the handler's flag honoured", svc.refunds)
+		}
+	})
+	t.Run("no admission reservation", func(t *testing.T) {
+		svc, _ := serve(t, false, ok, refuse)
+		if len(svc.calls) != 0 {
+			t.Errorf("legacy counts = %v; a refused request is not counted either", svc.calls)
 		}
 	})
 }

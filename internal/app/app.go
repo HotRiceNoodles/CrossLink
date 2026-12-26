@@ -334,6 +334,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Windows ephemeral range in ~100s — r12c/r13). Raise toward the steady
 	// concurrent-stream count so released conns are reused, not redialed.
 	provider.SetMaxIdleConns(cfg.Gateway.UpstreamMaxIdleConnsPerHost, cfg.Gateway.UpstreamMaxIdleConns)
+	// An upstream proxy is opted into (gateway.upstream_proxy) and taken by the
+	// transports as they are built — here, before the first provider is.
+	if err := provider.SetUpstreamProxy(cfg.Gateway.UpstreamProxy); err != nil {
+		slog.Warn("gateway.upstream_proxy ignored; upstream requests go direct", "error", err)
+	}
 	infra := ProvideInfrastructure(&InfraDeps{
 		Config:         cfg,
 		DB:             db,
@@ -1145,9 +1150,14 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// BudgetCheck before TPMLimit: a budget-rejected request must not make a
 	// TPM reservation (the aborting chain never reaches ReportTokens).
 	gwGroup.Use(middleware.BudgetCheck(svcs.BudgetSvc, teamCache, orgCache, projectCache))
+	// The budget settle wraps the limiter, not the other way round: a request
+	// the limiter refuses has the call it reserved at admission handed back by
+	// the settle that unwinds around it (ReportBudgetUsage refunds an aborted
+	// chain). Mounted after the limiter it never ran for such a request, and
+	// the call stayed spent.
+	gwGroup.Use(middleware.ReportBudgetUsage(svcs.BudgetSvc, svcs.BudgetAlertSvc, teamCache, orgCache, projectCache))
 	gwGroup.Use(middleware.TPMLimitFromProvider(rdb, settingsProvider, teamCache, orgCache))
 	gwGroup.Use(middleware.ReportTokens(rdb, orgCache))
-	gwGroup.Use(middleware.ReportBudgetUsage(svcs.BudgetSvc, svcs.BudgetAlertSvc, teamCache, orgCache, projectCache))
 	// Cache INNERMOST, above the handlers (r63 probe defect): a HIT aborts
 	// the rest of the chain, so it may only cut off handler execution.
 	// Mounted here every HIT still passes auth → rate limit → BudgetCheck
@@ -1302,13 +1312,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		if n := dia.Name(); n != "postgres" && n != "kingbase" {
 			slog.Error("DataLens aggregation requires PostgreSQL/Kingbase (aggregation SQL uses $N placeholders and expression ON CONFLICT targets); DataLens disabled on this dialect", "dialect", n)
 		} else {
-			if dia.PartitionSupport() == dialect.PartitionNative {
-				var relkind string
-				db.Raw("SELECT relkind FROM pg_class WHERE relname = 'usage_logs'").Scan(&relkind)
-				if relkind != "p" {
-					slog.Warn("usage_logs is not partitioned: run 'crosslink -partition-usage-logs' to partition it. Until then DataLens aggregation scans the whole table (slower) and raw_logs_days cannot drop a month.")
-				}
-			}
+			// A usage_logs that is not partitioned is said once by its renewal
+			// (internal/usagepart.Renew), which also runs when DataLens is off;
+			// a retention that cannot act on it is said by the retention itself.
 			// Retention day counts hot-reload via runtime settings (interval /
 			// lookback / enabled stay boot-pinned, labeled restart-required).
 			svcs.DataLensAggSvc.SetSettingsProvider(settingsProvider)

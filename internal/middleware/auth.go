@@ -297,12 +297,23 @@ func RequireRoute(routeType string) gin.HandlerFunc {
 func extractAPIKey(c *gin.Context) string {
 	apiKey := c.GetHeader("x-api-key")
 	if apiKey == "" {
-		auth := c.GetHeader("Authorization")
-		if strings.HasPrefix(auth, "Bearer ") {
-			apiKey = strings.TrimPrefix(auth, "Bearer ")
+		if token, ok := BearerCredentials(c.GetHeader("Authorization")); ok {
+			apiKey = token
 		}
 	}
 	return apiKey
+}
+
+// BearerCredentials is the credential of an Authorization header whose scheme
+// is Bearer. The scheme is case-insensitive (RFC 9110 §11.4): read with a
+// prefix comparison, "bearer …" carried no credential at all and the request
+// was refused as an unauthenticated one.
+func BearerCredentials(header string) (string, bool) {
+	const scheme = "bearer "
+	if len(header) <= len(scheme) || !strings.EqualFold(header[:len(scheme)], scheme) {
+		return "", false
+	}
+	return header[len(scheme):], true
 }
 
 // isLocalhost reports whether the client IP is a loopback address.
