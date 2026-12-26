@@ -91,7 +91,58 @@ func ResponsesToOpenAI(req *domain.ResponsesRequest) (*domain.OpenAIRequest, err
 		}
 	}
 
+	// text.format → response_format: the schema or JSON object the answer has
+	// to fit. It was not read, and a client that asked for structured output
+	// was answered in prose.
+	if len(req.Text) > 0 {
+		out.ResponseFormat = responsesTextToResponseFormat(req.Text)
+	}
+
 	return out, nil
+}
+
+// responsesTextToResponseFormat maps the Responses API's text.format onto the
+// chat response_format: a schema becomes json_schema, a bare JSON object
+// json_object. Anything else — plain text, a grammar, a schema that is not
+// one — has no way to be said on the chat wire and is left out (nil).
+func responsesTextToResponseFormat(text json.RawMessage) json.RawMessage {
+	var t struct {
+		Format *struct {
+			Type   string          `json:"type"`
+			Name   string          `json:"name"`
+			Schema json.RawMessage `json:"schema"`
+			Strict *bool           `json:"strict"`
+		} `json:"format"`
+	}
+	if json.Unmarshal(text, &t) != nil || t.Format == nil {
+		return nil
+	}
+	switch t.Format.Type {
+	case "json_schema":
+		// The chat wire wants a schema object; a missing one, or any other
+		// JSON value, cannot be forwarded as it is.
+		if len(t.Format.Schema) == 0 || t.Format.Schema[0] != '{' {
+			return nil
+		}
+		name := t.Format.Name
+		if name == "" {
+			name = "response" // the chat wire wants a name; the Responses one is optional
+		}
+		strict := t.Format.Strict != nil && *t.Format.Strict
+		out, err := json.Marshal(map[string]any{
+			"type": "json_schema",
+			"json_schema": map[string]any{
+				"name": name, "schema": t.Format.Schema, "strict": strict,
+			},
+		})
+		if err != nil {
+			return nil
+		}
+		return out
+	case "json_object":
+		return json.RawMessage(`{"type":"json_object"}`)
+	}
+	return nil
 }
 
 // responsesToolChoiceToChat maps a Responses tool_choice onto the chat one.
@@ -208,10 +259,13 @@ func rawContentToAny(raw json.RawMessage) any {
 		return s
 	}
 	var parts []struct {
-		Type     string          `json:"type"`
-		Text     string          `json:"text"`
-		ImageURL string          `json:"image_url"`
-		File     json.RawMessage `json:"file"`
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL string `json:"image_url"`
+		// Detail is how closely the model looks at the image (low, high,
+		// auto) — the chat wire carries it beside the URL.
+		Detail string          `json:"detail"`
+		File   json.RawMessage `json:"file"`
 	}
 	if json.Unmarshal(raw, &parts) != nil {
 		return string(raw)
@@ -241,7 +295,11 @@ func rawContentToAny(raw json.RawMessage) any {
 			}
 		case "input_image":
 			if p.ImageURL != "" {
-				out = append(out, map[string]any{"type": "image_url", "image_url": map[string]any{"url": p.ImageURL}})
+				imageURL := map[string]any{"url": p.ImageURL}
+				if p.Detail != "" {
+					imageURL["detail"] = p.Detail
+				}
+				out = append(out, map[string]any{"type": "image_url", "image_url": imageURL})
 			}
 		case "input_file":
 			if len(p.File) > 0 {
@@ -265,6 +323,24 @@ var finishReasonToResponsesStatus = map[string]string{
 	"content_filter": "incomplete",
 }
 
+// incompleteReasons says why, in the Responses API's vocabulary, a response
+// ended incomplete: the client is told with it, on the response object's
+// incomplete_details, and the stream's terminal event is response.incomplete
+// rather than response.completed.
+var incompleteReasons = map[string]string{
+	"length":         "max_output_tokens",
+	"content_filter": "content_filter",
+}
+
+// reasoningText is what a chat upstream reports as the model's reasoning:
+// reasoning_content, or the same text under its other wire name, reasoning.
+func reasoningText(reasoningContent, reasoning string) string {
+	if reasoningContent != "" {
+		return reasoningContent
+	}
+	return reasoning
+}
+
 // OpenAIToResponses translates an internal OpenAI response into a Responses API
 // response (3B reverse path). choices[0] only; text → message item,
 // tool_calls → function_call items (after the message item).
@@ -275,6 +351,9 @@ func OpenAIToResponses(resp *domain.OpenAIResponse, model string) *domain.Respon
 		Status: "completed",
 		Model:  model,
 		Usage:  ResponsesUsageFromOpenAI(resp.Usage),
+		// A list, empty or not — never null: an answer with nothing in it is
+		// still an array on this wire (it went out as "output": null).
+		Output: []domain.ResponsesOutputItem{},
 	}
 	if len(resp.Choices) == 0 {
 		return out
@@ -283,19 +362,40 @@ func OpenAIToResponses(resp *domain.OpenAIResponse, model string) *domain.Respon
 	if status, ok := finishReasonToResponsesStatus[ch.FinishReason]; ok {
 		out.Status = status
 	}
+	if reason, ok := incompleteReasons[ch.FinishReason]; ok {
+		out.IncompleteDetails = &domain.ResponsesIncompleteDetails{Reason: reason}
+	}
 
-	// Text message item (only if there is text content).
-	if text := domain.ContentText(ch.Message.Content); text != "" {
+	// The model's reasoning, where the upstream gives it in the open (chat
+	// upstreams of reasoning models do): a reasoning item whose summary it is.
+	// It was not read at all, and a reasoning model's whole chain of thought
+	// vanished between the upstream and the client.
+	if reasoning := reasoningText(ch.Message.ReasoningContent, ch.Message.Reasoning); reasoning != "" {
 		out.Output = append(out.Output, domain.ResponsesOutputItem{
+			Type:    "reasoning",
+			ID:      generateReasoningID(),
+			Summary: []domain.ResponsesContentPart{{Type: "summary_text", Text: reasoning}},
+		})
+	}
+
+	// Message item (only if there is something the model wrote): the reply as
+	// an output_text part, and a refusal it gave as a field of its own as a
+	// refusal part. The refusal used to be dropped with the whole item, and a
+	// refused answer came back with no output at all.
+	if text, refusal := domain.ContentText(ch.Message.Content), ch.Message.Refusal; text != "" || refusal != "" {
+		item := domain.ResponsesOutputItem{
 			Type:   "message",
 			ID:     generateMessageID(),
 			Role:   "assistant",
 			Status: "completed",
-			Content: []domain.ResponsesContentPart{{
-				Type: "output_text",
-				Text: text,
-			}},
-		})
+		}
+		if text != "" {
+			item.Content = append(item.Content, domain.ResponsesContentPart{Type: "output_text", Text: text})
+		}
+		if refusal != "" {
+			item.Content = append(item.Content, domain.ResponsesContentPart{Type: "refusal", Refusal: refusal})
+		}
+		out.Output = append(out.Output, item)
 	}
 	// Function call items (one per tool call).
 	for _, tc := range ch.Message.ToolCalls {

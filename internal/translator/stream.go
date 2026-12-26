@@ -40,6 +40,7 @@ type StreamTranslator struct {
 	anthropicIterations    []domain.AnthropicUsageIteration
 	anthropicTopLevelUsage *domain.AnthropicUsage
 	pendingStopReason      string
+	pendingStopSequence    *string // the stop sequence that ended the turn, when one did
 	blockIndex             int
 
 	// Block type tracking: "text", "thinking", or "" (no active block)
@@ -56,6 +57,9 @@ type StreamTranslator struct {
 	nextTool  int
 	// activeTool is the call whose block is open; nil = none.
 	activeTool *toolStreamState
+	// pendingText is text that arrived while a tool block was open: it goes
+	// out, as a text block of its own, once the tool blocks are closed.
+	pendingText strings.Builder
 }
 
 // toolStreamState tracks one in-flight tool call. Anthropic content blocks are
@@ -93,6 +97,15 @@ func (t *StreamTranslator) OutputTokens() int {
 	}
 	return t.outputTokens
 }
+
+// TokensEstimated reports whether the input or the output count is the
+// gateway's estimate rather than a number the upstream reported: the input is,
+// when no usage frame carried one; the output is, when the final frame's count
+// is missing and the tally of what the stream wrote stands in for it.
+func (t *StreamTranslator) TokensEstimated() bool {
+	return !t.usageSeen || (!t.finalOutputUsageSeen && t.outputTally.Estimate() > t.outputTokens)
+}
+
 func (t *StreamTranslator) ReasoningTokens() int     { return t.reasoningTokens }
 func (t *StreamTranslator) CacheReadTokens() int     { return t.cacheReadTokens }
 func (t *StreamTranslator) CacheCreationTokens() int { return t.cacheCreationTokens }
@@ -204,13 +217,13 @@ func (t *StreamTranslator) finishStopReason(finishReason string) string {
 	return stopReasonFor(finishReason, len(t.toolOrder) > 0)
 }
 
-func (t *StreamTranslator) finishStream(stopReason string) []domain.SSEEvent {
+func (t *StreamTranslator) finishStream(stopReason string, stopSequence *string) []domain.SSEEvent {
 	if stopReason == "" {
 		stopReason = "end_turn"
 	}
 	t.state = stateDone
 	return []domain.SSEEvent{
-		messageDelta(stopReason, t.deltaUsage(), t.usageSeen),
+		messageDelta(stopReason, stopSequence, t.deltaUsage(), t.usageSeen),
 		messageStop(),
 	}
 }
@@ -218,7 +231,7 @@ func (t *StreamTranslator) finishStream(stopReason string) []domain.SSEEvent {
 func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSEEvent {
 	if sseChunk.Done {
 		if t.state == stateFinishing {
-			return t.finishStream(t.pendingStopReason)
+			return t.finishStream(t.pendingStopReason, t.pendingStopSequence)
 		}
 		return nil
 	}
@@ -243,7 +256,7 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 			t.applyUsage(chunk.Usage, true)
 		}
 		if t.state == stateFinishing {
-			events = append(events, t.finishStream(t.pendingStopReason)...)
+			events = append(events, t.finishStream(t.pendingStopReason, t.pendingStopSequence)...)
 		}
 		return events
 	}
@@ -318,8 +331,26 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 		events = append(events, t.translateToolCallDelta(delta.Delta.ToolCalls)...)
 	}
 
-	// Handle text content
-	if delta.Delta.Content != "" {
+	// Handle text content — and a refusal, which is the model's writing as
+	// well: the chat wire carries it as a field of its own beside a null
+	// content, and it used to be dropped with the empty answer.
+	text := delta.Delta.Content
+	if delta.Delta.Refusal != "" {
+		text += delta.Delta.Refusal
+	}
+	if text != "" && t.activeTool != nil {
+		// Text after a tool call. A tool_use block cannot be paused to let text
+		// through — its argument fragments may still be coming, and an Anthropic
+		// block cannot be reopened once stopped — so the text waits behind the
+		// tool blocks and goes out when they close. It used to be dropped: the
+		// three branches below only knew a thinking block and a fresh start, and
+		// with a tool block open none of them fired. Bounded like a tool's
+		// buffered arguments.
+		if t.pendingText.Len() <= 1<<20 {
+			t.pendingText.WriteString(text)
+		}
+		t.outputTally.Add(text)
+	} else if text != "" || (len(delta.Delta.Citations) > 0 && t.state == stateBlockActive && t.activeBlockType == "text") {
 		// Close thinking block if active, transition to text
 		if t.state == stateBlockActive && t.activeBlockType == "thinking" {
 			events = append(events, contentBlockStop(t.blockIndex))
@@ -333,8 +364,13 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 			t.state = stateBlockActive
 		}
 		if t.state == stateBlockActive && t.activeBlockType == "text" {
-			events = append(events, contentBlockDelta(t.blockIndex, delta.Delta.Content))
-			t.outputTally.Add(delta.Delta.Content)
+			if len(delta.Delta.Citations) > 0 {
+				// A Messages upstream's cited sentence keeps its sources.
+				events = append(events, contentBlockDeltaCited(t.blockIndex, text, delta.Delta.Citations))
+			} else {
+				events = append(events, contentBlockDelta(t.blockIndex, text))
+			}
+			t.outputTally.Add(text)
 		}
 	}
 
@@ -349,15 +385,20 @@ func (t *StreamTranslator) TranslateChunk(sseChunk domain.SSEChunk) []domain.SSE
 		}
 
 		stopReason := t.finishStopReason(*delta.FinishReason)
+		// The upstream's own words for how the turn ended (a Messages upstream,
+		// see OpenAIChunkChoice.StopReason): stop_sequence is not end_turn.
+		if delta.StopReason != "" {
+			stopReason = delta.StopReason
+		}
 		if chunk.Usage != nil {
 			t.applyUsage(chunk.Usage, true)
-			events = append(events, t.finishStream(stopReason)...)
+			events = append(events, t.finishStream(stopReason, delta.StopSequence)...)
 		} else {
 			// Standard OpenAI stream_options.include_usage sends the real usage
 			// in a trailing choices:[] chunk AFTER finish_reason. Defer
 			// message_delta + message_stop until that chunk or [DONE] arrives so
 			// Anthropic clients receive authoritative usage instead of estimates.
-			t.pendingStopReason = stopReason
+			t.pendingStopReason, t.pendingStopSequence = stopReason, delta.StopSequence
 			t.state = stateFinishing
 		}
 	}
@@ -441,7 +482,8 @@ func (t *StreamTranslator) openToolBlock(tool *toolStreamState) []domain.SSEEven
 }
 
 // closeActiveToolBlock closes the open tool block and flushes the calls still
-// waiting — block, buffered arguments, stop — in first-seen order.
+// waiting — block, buffered arguments, stop — in first-seen order — and then
+// the text that arrived behind a tool block, as a text block of its own.
 func (t *StreamTranslator) closeActiveToolBlock() []domain.SSEEvent {
 	var events []domain.SSEEvent
 	if t.activeTool != nil {
@@ -457,6 +499,18 @@ func (t *StreamTranslator) closeActiveToolBlock() []domain.SSEEvent {
 		t.activeTool = nil
 	}
 	if len(t.toolOrder) > 0 {
+		t.state = stateStarted
+	}
+	if t.pendingText.Len() > 0 {
+		text := t.pendingText.String()
+		t.pendingText.Reset()
+		events = append(events,
+			contentBlockStart(t.blockIndex),
+			contentBlockDelta(t.blockIndex, text),
+			contentBlockStop(t.blockIndex),
+		)
+		t.blockIndex++
+		t.activeBlockType = ""
 		t.state = stateStarted
 	}
 	return events
@@ -482,11 +536,13 @@ func (t *StreamTranslator) OnProviderDisconnect(cleanTerminal bool) []domain.SSE
 		// error(stream_interrupted) + message_stop.
 		switch t.state {
 		case stateBlockActive:
-			if len(t.toolOrder) > 0 {
-				events = append(events, t.closeActiveToolBlock()...)
-			} else {
+			if t.activeBlockType != "" {
 				events = append(events, contentBlockStop(t.blockIndex))
+				t.blockIndex++
 				t.activeBlockType = ""
+			}
+			if t.activeTool != nil {
+				events = append(events, t.closeActiveToolBlock()...)
 			}
 		case stateInit:
 			events = append(events, buildMessageStart(t.messageID, t.requestedModel, domain.AnthropicUsage{}))
@@ -500,20 +556,22 @@ func (t *StreamTranslator) OnProviderDisconnect(cleanTerminal bool) []domain.SSE
 
 	switch t.state {
 	case stateBlockActive:
-		if len(t.toolOrder) > 0 {
-			events = append(events, t.closeActiveToolBlock()...)
-		} else {
+		if t.activeBlockType != "" {
 			events = append(events, contentBlockStop(t.blockIndex))
+			t.blockIndex++
 			t.activeBlockType = ""
+		}
+		if t.activeTool != nil {
+			events = append(events, t.closeActiveToolBlock()...)
 		}
 		fallthrough
 	case stateStarted:
-		events = append(events, t.finishStream(t.finishStopReason(""))...)
+		events = append(events, t.finishStream(t.finishStopReason(""), nil)...)
 	case stateFinishing:
-		events = append(events, t.finishStream(t.pendingStopReason)...)
+		events = append(events, t.finishStream(t.pendingStopReason, t.pendingStopSequence)...)
 	case stateInit:
 		events = append(events, buildMessageStart(t.messageID, t.requestedModel, domain.AnthropicUsage{}))
-		events = append(events, messageDelta("end_turn", domain.AnthropicUsage{}, false))
+		events = append(events, messageDelta("end_turn", nil, domain.AnthropicUsage{}, false))
 		events = append(events, messageStop())
 		t.state = stateDone
 	}

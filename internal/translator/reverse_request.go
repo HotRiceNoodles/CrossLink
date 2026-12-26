@@ -37,7 +37,7 @@ func OpenAIToAnthropicRequest(req *domain.OpenAIRequest) (*domain.AnthropicReque
 		}
 	}
 
-	maxTokens := 4096
+	maxTokens := domain.AnthropicDefaultMaxTokens
 	if req.MaxTokens != nil {
 		maxTokens = *req.MaxTokens
 	} else if req.MaxCompletionTokens != nil {
@@ -78,7 +78,7 @@ func OpenAIToAnthropicRequest(req *domain.OpenAIRequest) (*domain.AnthropicReque
 				tools[i] = domain.AnthropicTool{
 					Name:        t.Function.Name,
 					Description: t.Function.Description,
-					InputSchema: t.Function.Parameters,
+					InputSchema: toolInputSchema(t.Function.Parameters),
 				}
 			}
 			toolsJSON, _ := json.Marshal(tools)
@@ -105,6 +105,20 @@ func OpenAIToAnthropicRequest(req *domain.OpenAIRequest) (*domain.AnthropicReque
 	return anthropicReq, nil
 }
 
+// toolInputSchema is a tool's parameters as an Anthropic input_schema. A tool
+// declared without parameters — most of them — has none on the chat wire
+// (parameters absent, or null): it went out as "input_schema": null, which the
+// Messages API refuses (the field is required and must be an object), so every
+// request carrying such a tool failed with a 400. An explicit empty object
+// stands in.
+func toolInputSchema(parameters json.RawMessage) json.RawMessage {
+	parameters = json.RawMessage(strings.TrimSpace(string(parameters)))
+	if len(parameters) == 0 || string(parameters) == "null" {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	return parameters
+}
+
 func assistantToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 	// Phase-2 compact 前置: carried unrecognized-typed blocks (Raw bytes —
 	// e.g. compaction replay) re-emit VERBATIM after the rebuilt blocks in
@@ -120,7 +134,7 @@ func assistantToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 	if len(msg.ThinkingBlocks) > 0 {
 		blocks := make([]domain.ContentBlock, 0, len(msg.ThinkingBlocks)+len(msg.UnknownBlocks)+2)
 		blocks = append(blocks, msg.ThinkingBlocks...)
-		if text := domain.ContentText(msg.Content); text != "" {
+		if text := answerText(msg.Content, msg.Refusal); text != "" {
 			blocks = append(blocks, domain.ContentBlock{Type: "text", Text: text})
 		}
 		for _, tc := range msg.ToolCalls {
@@ -144,7 +158,7 @@ func assistantToContentBlocks(msg domain.OpenAIMessage) []domain.ContentBlock {
 		return appendUnknown(blocks)
 	}
 	var blocks []domain.ContentBlock
-	if text := domain.ContentText(msg.Content); text != "" {
+	if text := answerText(msg.Content, msg.Refusal); text != "" {
 		blocks = append(blocks, domain.ContentBlock{Type: "text", Text: text})
 	}
 	for _, tc := range msg.ToolCalls {

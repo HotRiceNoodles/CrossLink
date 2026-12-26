@@ -136,6 +136,26 @@ func contentBlockDelta(index int, text string) domain.SSEEvent {
 	return domain.SSEEvent{Event: "content_block_delta", Data: data}
 }
 
+// contentBlockDeltaCited is contentBlockDelta for a sentence the model cites:
+// the delta carries its citations, as a Messages upstream sent them. Only ever
+// emitted for a Messages client — the event is the Messages wire's own.
+func contentBlockDeltaCited(index int, text string, citations json.RawMessage) domain.SSEEvent {
+	data, err := json.Marshal(map[string]any{
+		"type":  "content_block_delta",
+		"index": index,
+		"delta": map[string]any{
+			"type":      "text_delta",
+			"text":      text,
+			"citations": citations,
+		},
+	})
+	if err != nil {
+		// Citations that are not JSON cannot be sent on: the sentence still goes.
+		return contentBlockDelta(index, text)
+	}
+	return domain.SSEEvent{Event: "content_block_delta", Data: data}
+}
+
 func contentBlockStop(index int) domain.SSEEvent {
 	data, _ := json.Marshal(map[string]any{
 		"type":  "content_block_stop",
@@ -144,7 +164,7 @@ func contentBlockStop(index int) domain.SSEEvent {
 	return domain.SSEEvent{Event: "content_block_stop", Data: data}
 }
 
-func messageDelta(stopReason string, u domain.AnthropicUsage, includeInput bool) domain.SSEEvent {
+func messageDelta(stopReason string, stopSequence *string, u domain.AnthropicUsage, includeInput bool) domain.SSEEvent {
 	usageMap := map[string]any{
 		"output_tokens": u.OutputTokens,
 	}
@@ -170,7 +190,7 @@ func messageDelta(stopReason string, u domain.AnthropicUsage, includeInput bool)
 		"type": "message_delta",
 		"delta": map[string]any{
 			"stop_reason":   stopReason,
-			"stop_sequence": nil,
+			"stop_sequence": stopSequence,
 		},
 		"usage": usageMap,
 	})

@@ -73,7 +73,14 @@ func AnthropicToOpenAIResponse(resp *domain.AnthropicResponse) (*domain.OpenAIRe
 		// Phase-2 block fidelity: unrecognized-typed blocks ride with their
 		// Raw bytes for verbatim re-emission.
 		AnthropicExtraBlocks: extraBlocks,
-		Usage:                usage,
+		// Same-protocol fidelity: a Messages client gets the answer back as the
+		// upstream wrote it — its content array, how the turn ended and the
+		// sequence that ended it — rather than what survives a round trip
+		// through the OpenAI shape (AnthropicContent, AnthropicStopReason).
+		AnthropicContent:      append([]domain.ContentBlock(nil), resp.Content...),
+		AnthropicStopReason:   resp.StopReason,
+		AnthropicStopSequence: resp.StopSequence,
+		Usage:                 usage,
 	}, nil
 }
 

@@ -14,14 +14,21 @@ func OpenAIToAnthropic(resp *domain.OpenAIResponse, requestedModel string) (*dom
 	var toolCalls []domain.OpenAIToolCall
 
 	if len(resp.Choices) > 0 {
-		content = domain.ContentText(resp.Choices[0].Message.Content)
+		content = answerText(resp.Choices[0].Message.Content, resp.Choices[0].Message.Refusal)
 		reasoningContent = resp.Choices[0].Message.ReasoningContent
 		finishReason = resp.Choices[0].FinishReason
 		toolCalls = resp.Choices[0].Message.ToolCalls
 	}
 
+	// A Messages upstream's answer goes back to the Messages client as it was
+	// written (AnthropicContent): every block in its order, a text block with
+	// its citations. Rebuilt from the OpenAI-shaped fields, the citations were
+	// gone and the text of several blocks ran together into one.
 	var contentBlocks []domain.ContentBlock
-	if len(resp.ThinkingBlocks) > 0 {
+	switch {
+	case len(resp.AnthropicContent) > 0:
+		contentBlocks = resp.AnthropicContent
+	case len(resp.ThinkingBlocks) > 0:
 		// 类二 M-B: carried thinking blocks (from the anthropic upstream response)
 		// replay VERBATIM — signature intact — ahead of the rebuilt text/tool
 		// blocks; the reasoningContent-derived synthesis (which has no signature)
@@ -31,21 +38,35 @@ func OpenAIToAnthropic(resp *domain.OpenAIResponse, requestedModel string) (*dom
 		contentBlocks = append(contentBlocks, resp.ThinkingBlocks...)
 		contentBlocks = append(contentBlocks, rest...)
 		contentBlocks = append(contentBlocks, resp.AnthropicExtraBlocks...)
-	} else {
+	default:
 		contentBlocks = buildContentBlocks(content, reasoningContent, toolCalls)
 		if len(resp.AnthropicExtraBlocks) > 0 {
 			contentBlocks = append(contentBlocks, resp.AnthropicExtraBlocks...)
 		}
 	}
 
+	// The upstream's message id where there is one to keep: a Messages message
+	// is numbered msg_…. A chat completion's id is no message id, and the
+	// client gets one of the gateway's own, as before.
+	id := generateMessageID()
+	if strings.HasPrefix(resp.ID, "msg_") && len(resp.ID) > len("msg_") {
+		id = resp.ID
+	}
+	// How the turn ended, in the upstream's own words: a finish_reason cannot
+	// tell a stop on a stop sequence — or a paused turn — from a plain end.
+	stopReason := stopReasonFor(finishReason, len(toolCalls) > 0)
+	if resp.AnthropicStopReason != "" {
+		stopReason = resp.AnthropicStopReason
+	}
+
 	return &domain.AnthropicResponse{
-		ID:           generateMessageID(),
+		ID:           id,
 		Type:         "message",
 		Role:         "assistant",
 		Content:      contentBlocks,
 		Model:        requestedModel,
-		StopReason:   stopReasonFor(finishReason, len(toolCalls) > 0),
-		StopSequence: nil,
+		StopReason:   stopReason,
+		StopSequence: resp.AnthropicStopSequence,
 		Usage:        buildAnthropicUsage(resp.Usage),
 	}, nil
 }
@@ -97,6 +118,22 @@ func outputTokensDetails(thinking, outputTokens int) *domain.AnthropicOutputToke
 		thinking = outputTokens
 	}
 	return &domain.AnthropicOutputTokensDetails{ThinkingTokens: thinking}
+}
+
+// answerText is what the model wrote as the text of an assistant turn: its
+// content, and a refusal it gave as a field of its own — the chat wire
+// carries that beside a null content. Anthropic has no refusal block, so the
+// text stands in for it; dropped, the client got an answer with nothing in it.
+func answerText(content any, refusal string) string {
+	text := domain.ContentText(content)
+	switch {
+	case refusal == "":
+	case text == "":
+		text = refusal
+	default:
+		text += "\n" + refusal
+	}
+	return text
 }
 
 func buildContentBlocks(text, reasoningContent string, toolCalls []domain.OpenAIToolCall) []domain.ContentBlock {

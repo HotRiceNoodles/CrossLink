@@ -231,11 +231,12 @@ func (t *ReverseStreamTranslator) handleContentBlockDelta(data []byte) []domain.
 	var evt struct {
 		Index int `json:"index"`
 		Delta struct {
-			Type        string `json:"type"`
-			Text        string `json:"text,omitempty"`
-			Thinking    string `json:"thinking,omitempty"`
-			Signature   string `json:"signature,omitempty"`
-			PartialJSON string `json:"partial_json,omitempty"`
+			Type        string          `json:"type"`
+			Text        string          `json:"text,omitempty"`
+			Thinking    string          `json:"thinking,omitempty"`
+			Signature   string          `json:"signature,omitempty"`
+			PartialJSON string          `json:"partial_json,omitempty"`
+			Citations   json.RawMessage `json:"citations,omitempty"`
 		} `json:"delta"`
 	}
 	if err := json.Unmarshal(data, &evt); err != nil {
@@ -278,12 +279,14 @@ func (t *ReverseStreamTranslator) handleContentBlockDelta(data []byte) []domain.
 		return []domain.SSEChunk{{Chunk: chunk}}
 
 	case "text_delta":
+		// The citations ride beside the text (OpenAIChunkDelta.Citations): a
+		// cited sentence without them names no source.
 		chunk := &domain.OpenAIChunk{
 			ID:     t.messageID,
 			Object: "chat.completion.chunk",
 			Model:  t.model,
 			Choices: []domain.OpenAIChunkChoice{
-				{Index: 0, Delta: domain.OpenAIChunkDelta{Content: evt.Delta.Text}},
+				{Index: 0, Delta: domain.OpenAIChunkDelta{Content: evt.Delta.Text, Citations: evt.Delta.Citations}},
 			},
 		}
 		return []domain.SSEChunk{{Chunk: chunk}}
@@ -318,7 +321,8 @@ func (t *ReverseStreamTranslator) handleContentBlockDelta(data []byte) []domain.
 func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSEChunk {
 	var evt struct {
 		Delta struct {
-			StopReason string `json:"stop_reason"`
+			StopReason   string  `json:"stop_reason"`
+			StopSequence *string `json:"stop_sequence"`
 		} `json:"delta"`
 		Usage struct {
 			InputTokens              *int                                 `json:"input_tokens,omitempty"`
@@ -377,7 +381,11 @@ func (t *ReverseStreamTranslator) handleMessageDelta(data []byte) []domain.SSECh
 		Object: "chat.completion.chunk",
 		Model:  t.model,
 		Choices: []domain.OpenAIChunkChoice{
-			{Index: 0, FinishReason: &finishReason},
+			// The upstream's own words for how the turn ended ride beside the
+			// finish_reason: stop_sequence and pause_turn both read as a plain
+			// stop once folded into one, and the sequence that ended the turn
+			// has no finish_reason at all.
+			{Index: 0, FinishReason: &finishReason, StopReason: evt.Delta.StopReason, StopSequence: evt.Delta.StopSequence},
 		},
 		Usage: &domain.OpenAIChunkUsage{
 			PromptTokens:            oaiUsage.PromptTokens,

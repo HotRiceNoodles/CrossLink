@@ -11,6 +11,14 @@ func generateMessageID() string {
 	return "msg_" + hex.EncodeToString(b)
 }
 
+// generateReasoningID synthesizes a reasoning item's id (rs_ prefix, as the
+// Responses API numbers them).
+func generateReasoningID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return "rs_" + hex.EncodeToString(b)
+}
+
 var finishReasonMap = map[string]string{
 	"stop":   "end_turn",
 	"length": "max_tokens",
@@ -20,6 +28,9 @@ var finishReasonMap = map[string]string{
 	// round trip.
 	"content_filter": "refusal",
 	"tool_calls":     "tool_use",
+	// The legacy name of a tool call (the old `functions` API): a turn that
+	// ended on one is a tool_use turn like any other.
+	"function_call": "tool_use",
 }
 
 func finishReasonToStopReason(reason string) string {
