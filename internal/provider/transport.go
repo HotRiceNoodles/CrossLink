@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,6 +158,73 @@ func effectiveIdleConns() int {
 	return defaultMaxIdleConns
 }
 
+// upstreamProxyURL is the proxy every upstream request is sent through, when
+// the deployment names one (gateway.upstream_proxy). The gateway deliberately
+// does not read HTTPS_PROXY, HTTP_PROXY and NO_PROXY: those are set for whatever
+// else runs on the host, and a gateway that quietly started sending its
+// upstream traffic through them on upgrade — or failing because the outbound
+// dialer refused the proxy's address — would be a surprise. A proxy is opted
+// into.
+//
+// With one, the outbound dialer (the SSRF-safe one in production) judges the
+// proxy's address, not the upstream's: the proxy is what resolves and reaches
+// the upstream. An internal proxy has to be admitted by
+// gateway.internal_allow_cidrs like any other internal address.
+var upstreamProxyURL atomic.Pointer[url.URL]
+
+// SetUpstreamProxy names the proxy for upstream requests: an http, https,
+// socks5 or socks5h URL, with or without a user:password. Empty sends requests
+// direct. Transports take the proxy as they are built, so it has to be set
+// before the first provider is constructed (app startup does, and config
+// validation rejects a value that is not such a URL).
+func SetUpstreamProxy(raw string) error {
+	u, err := parseUpstreamProxy(raw)
+	if err != nil {
+		return err
+	}
+	upstreamProxyURL.Store(u)
+	return nil
+}
+
+// parseUpstreamProxy is the proxy a configuration value names: nil for none.
+func parseUpstreamProxy(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("upstream proxy: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("upstream proxy: want an http, https or socks5 URL, got %q", raw)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("upstream proxy: no host in %q", raw)
+	}
+	return u, nil
+}
+
+// applyUpstreamProxy sends the transport's requests through the configured
+// proxy, if one is.
+func applyUpstreamProxy(t *http.Transport) { applyProxy(t, upstreamProxyURL.Load()) }
+
+// applyProxy is applyUpstreamProxy for a given proxy. Through a proxy the TLS
+// handshake with an https upstream is Go's own rather than the custom TLS
+// dialer's, so HTTP/1.1 is pinned there too: no transport here negotiates
+// HTTP/2 (see outboundTransports).
+func applyProxy(t *http.Transport, u *url.URL) {
+	if u == nil {
+		return
+	}
+	t.Proxy = http.ProxyURL(u)
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	}
+}
+
 func newStreamTransport() *http.Transport {
 	t := &http.Transport{
 		MaxConnsPerHost:       effectiveMaxConnsPerHost(),
@@ -173,6 +242,7 @@ func newStreamTransport() *http.Transport {
 			return dialer.DialContext(ctx, network, addr)
 		}
 	}
+	applyUpstreamProxy(t)
 	registerOutboundTransport(t)
 	return t
 }
@@ -188,6 +258,7 @@ func newDefaultTransport() *http.Transport {
 		t.DialContext = guardrail.NewSSRFSafeDialer(defaultSSRFDialTimeout)
 		t.DialTLSContext = guardrail.NewSSRFSafeTLSDialer(defaultSSRFDialTimeout, nil)
 	}
+	applyUpstreamProxy(t)
 	registerOutboundTransport(t)
 	return t
 }
