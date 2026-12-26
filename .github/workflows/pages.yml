@@ -1,0 +1,42 @@
+# Publishes the static site in site/ to GitHub Pages. There is no build step:
+# the directory is uploaded as-is, so the workflow only runs when something
+# under site/ (or this file) changes on main.
+name: Pages (site)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  # Manual run from the Actions tab (also picks up a changed repo setting).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push replaces a deploy that is still running.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy site/ to Pages
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package site
+        # The artifact name is fixed: deploy-pages only accepts "github-pages".
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
