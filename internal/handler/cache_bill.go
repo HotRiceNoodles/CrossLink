@@ -52,6 +52,7 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 			TeamID:          teamID,
 			OrgID:           orgID,
 			CacheHit:        true,
+			TokensEstimated: cached.TokensEstimated,
 			SessionID:       c.GetHeader("X-Session-ID"),
 			TemplateID:      readTemplateID(c),
 			PrecomputedCost: cost.Cost,

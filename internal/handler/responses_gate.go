@@ -14,6 +14,7 @@ import (
 
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/router"
 	"github.com/gin-gonic/gin"
 )
@@ -751,6 +752,8 @@ func gateRecordEvents(g *responsesStreamGate, events []gateEvent) bool {
 // guardrail error event.
 func writeResponsesGuardrailError(c *gin.Context, r *guardrail.CheckResponse) {
 	c.Set("guardrail_triggered", true)
+	// The stream ends here, by the guardrail's verdict.
+	noteStreamEnd(c, model.StreamEndGuardrailStopped)
 	if r != nil && r.RuleName != "" {
 		c.Set("guardrail_rule", r.RuleName)
 	}
@@ -824,6 +827,12 @@ func streamRawGuarded(c *gin.Context, rc io.Reader, session *router.SessionAffin
 
 	for {
 		line, rerr := src.readLine()
+		if rerr != nil && responsesTailLapsed(c) {
+			// The tail window passed after the terminal event and the gateway
+			// closed the body; what was in flight is not sent on. The stream
+			// is closed out below as the complete one it is.
+			break
+		}
 		if errors.Is(rerr, errResponsesLineTooLong) {
 			slog.Warn("responses 3A stream: upstream line exceeds the cap, ending the relay",
 				"provider", providerName, "cap_bytes", responsesMaxSSELineBytes)

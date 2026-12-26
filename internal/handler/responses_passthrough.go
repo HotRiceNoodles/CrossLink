@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/crosslink/internal/domain"
@@ -30,6 +31,12 @@ import (
 //     mapping to allow it (extra_config responses_builtin_tools) — the
 //     operator's call, once its price is set. A translation cannot serve one
 //     at all; it used to be dropped without a word.
+//   - a built-in tool's storage is the operator's too: file_search searches
+//     the vector stores, code_interpreter reuses the containers, that the
+//     request names by id. A mapping may list the ones it releases to
+//     clients (extra_config responses_builtin_tool_resources); a request
+//     naming another is refused. With no list the tool is allowed as a
+//     whole — any of the account's.
 //   - store: the upstream may store the exchange (the API's default, and
 //     what a continuation needs) unless the mapping turns it off
 //     (responses_store: false) — then only store:false requests pass.
@@ -57,6 +64,7 @@ const (
 var (
 	responsesBuiltinDisallowed     = "tool type %q is not allowed on this model: only function tools are"
 	responsesBuiltinUntranslatable = "tool type %q cannot be served by this model: its upstream does not speak the Responses API, and a built-in tool cannot be translated"
+	responsesToolResourceForeign   = "tool %q names the resource %q, which this model does not release to clients"
 )
 
 // responsesAdmission is why a route cannot carry a request.
@@ -68,20 +76,97 @@ type responsesAdmission struct {
 // responsesPassthroughPolicy is what one passthrough mapping lets through.
 type responsesPassthroughPolicy struct {
 	builtinTools map[string]bool
-	store        bool
+	// builtinResources are the ids of the operator's storage a built-in tool
+	// may be told to use (vector store ids, container ids). Empty: not
+	// restricted.
+	builtinResources map[string]bool
+	store            bool
 }
 
 func responsesPolicyOf(route *router.RouteResult) responsesPassthroughPolicy {
 	var raw struct {
-		BuiltinTools []string `json:"responses_builtin_tools"`
-		Store        *bool    `json:"responses_store"`
+		BuiltinTools     []string `json:"responses_builtin_tools"`
+		BuiltinResources []string `json:"responses_builtin_tool_resources"`
+		Store            *bool    `json:"responses_store"`
 	}
 	_ = json.Unmarshal(route.ExtraConfig, &raw)
 	policy := responsesPassthroughPolicy{builtinTools: map[string]bool{}, store: raw.Store == nil || *raw.Store}
 	for _, typ := range raw.BuiltinTools {
 		policy.builtinTools[typ] = true
 	}
+	for _, id := range raw.BuiltinResources {
+		if id != "" {
+			if policy.builtinResources == nil {
+				policy.builtinResources = map[string]bool{}
+			}
+			policy.builtinResources[id] = true
+		}
+	}
 	return policy
+}
+
+// responsesToolResourceFields are the built-in tool parameters that name the
+// operator's storage. file_search searches the vector stores it lists;
+// code_interpreter keeps its files in the containers it lists.
+var responsesToolResourceFields = map[string]bool{"vector_store_ids": true, "container_ids": true}
+
+// responsesToolResources is what the request's tools name in those
+// parameters: a tool type and an id per naming, in the order the tools and
+// their fields sit in the request. Read raw, with field names folded as a
+// lenient decoder folds them; a parameter that is a single string counts as
+// one naming. Nothing is read from a tools value that is not an array, nor
+// from a tool that is not an object: the upstream could run no built-in
+// tool of either.
+func responsesToolResources(rawBody []byte) [][2]string {
+	var body struct {
+		Tools json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(rawBody, &body) != nil {
+		return nil
+	}
+	var tools []json.RawMessage
+	if json.Unmarshal(body.Tools, &tools) != nil {
+		return nil
+	}
+	var out [][2]string
+	for _, raw := range tools {
+		var tool map[string]json.RawMessage
+		if json.Unmarshal(raw, &tool) != nil {
+			continue
+		}
+		var toolType string
+		for name, value := range tool {
+			if strings.EqualFold(name, "type") {
+				_ = json.Unmarshal(value, &toolType)
+			}
+		}
+		names := make([]string, 0, len(tool))
+		for name := range tool {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if !responsesToolResourceFields[strings.ToLower(name)] {
+				continue
+			}
+			value := tool[name]
+			var list []string
+			var one string
+			switch {
+			case json.Unmarshal(value, &list) == nil:
+			case json.Unmarshal(value, &one) == nil:
+				list = []string{one}
+			default:
+				continue
+			}
+			for _, id := range list {
+				if id != "" {
+					out = append(out, [2]string{toolType, id})
+				}
+			}
+		}
+	}
+	return out
 }
 
 // responsesAdmit narrows the chain to the routes that can carry the request
@@ -102,6 +187,10 @@ func (h *ResponsesHandler) responsesAdmit(c *gin.Context, req *domain.ResponsesR
 	}
 	// store defaults to true upstream, as it does in the API.
 	storeWanted := req.Store == nil || *req.Store
+	// What the tools name of the operator's storage. A mapping that lists
+	// what it releases refuses the rest; one that lists nothing releases
+	// whatever its allowed tools are given.
+	resources := responsesToolResources(rawBody)
 
 	var kept []*router.RouteResult
 	var refusal *responsesAdmission
@@ -119,6 +208,14 @@ func (h *ResponsesHandler) responsesAdmit(c *gin.Context, req *domain.ResponsesR
 				if !policy.builtinTools[typ] {
 					why = &responsesAdmission{param: "tools", message: fmt.Sprintf(responsesBuiltinDisallowed, typ)}
 					break
+				}
+			}
+			if why == nil && len(policy.builtinResources) > 0 {
+				for _, named := range resources {
+					if !policy.builtinResources[named[1]] {
+						why = &responsesAdmission{param: "tools", message: fmt.Sprintf(responsesToolResourceForeign, named[0], named[1])}
+						break
+					}
 				}
 			}
 			if why == nil && storeWanted && !policy.store {

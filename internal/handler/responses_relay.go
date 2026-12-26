@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -140,6 +141,34 @@ func (e *responsesRelayError) Unwrap() error { return e.cause }
 // told here.
 func responsesRelayStopped(cause error) error {
 	return &responsesRelayError{cause: cause}
+}
+
+// attemptRelease releases what one attempt of the passthrough loop acquired,
+// at most once, in reverse order of acquisition. The loop releases on its
+// written paths by calling run itself — promptly, since the next attempt
+// starts at once — and defers the same call for the way out nobody wrote: a
+// panic unwinding through the attempt. Before, such an attempt left a
+// dispatch-guard slot taken, the idle watchdog and the tail timer armed and
+// the upstream body open until the request's own end collected them.
+type attemptRelease struct {
+	once sync.Once
+	fns  []func()
+}
+
+// add registers a release; a nil one (nothing was acquired) is not registered.
+func (a *attemptRelease) add(fn func()) {
+	if fn != nil {
+		a.fns = append(a.fns, fn)
+	}
+}
+
+// run releases everything registered so far, once.
+func (a *attemptRelease) run() {
+	a.once.Do(func() {
+		for i := len(a.fns) - 1; i >= 0; i-- {
+			a.fns[i]()
+		}
+	})
 }
 
 // relayResponsesLine forwards one line to the client and flushes. A failed

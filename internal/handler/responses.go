@@ -16,6 +16,7 @@ import (
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
 	"github.com/crosslink/internal/middleware"
+	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/pricing"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
@@ -561,10 +562,14 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 			return
 		}
 		responsesContentOf(c).noteReply(body)
-		c.Data(http.StatusOK, "application/json", body)
+		// Kept for a replay before the answer is written, not after: between
+		// the two the process could go down with the answer delivered and
+		// nothing remembered of it, and the client's retry of the same key ran
+		// the request — and paid for it — a second time.
 		if req.PreviousResponseID == "" {
 			h.cacheForIdempotency(c, http.StatusOK, body, rawBody)
 		}
+		c.Data(http.StatusOK, "application/json", body)
 		h.observeResponsesTranslatedTools(c, route, req, r) // toolset: 3B declared+invoked
 		h.logSuccess(c, route, req, start, result.FallbackCount, totalRetries)
 	default:
@@ -725,14 +730,22 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		// The whole stream — the request and every byte after it — runs under
 		// one time cap, as a translated stream does.
 		streamCtx, cancelStream := responsesStreamContext(c.Request.Context())
+		// Everything this attempt acquires is released on every way out of it:
+		// by name on the paths below, and by the deferred call when a panic
+		// unwinds past them. Left to the request's own end, a dispatch-guard
+		// slot stayed taken, the idle watchdog and the tail timer stayed armed
+		// and the upstream body stayed open; the keep-alive goroutine must be
+		// gone before this context goes back to gin's pool and is handed to
+		// another request.
+		release := &attemptRelease{}
+		defer release.run()
+		release.add(guardRelease)
+		release.add(cancelStream)
 		ctx := upstream.WithProviderName(streamCtx, pn)
 		noteResponsesOutcomes(ctx, carry, route)
 		rc, status, header, err := responsesUpstream(ctx, rp, rawBody, route.ProviderRow.APIKey)
 		if err != nil {
-			cancelStream()
-			if guardRelease != nil {
-				guardRelease()
-			}
+			release.run()
 			if h.guardRDB != nil {
 				service.RecordDispatchOutcome(context.Background(), h.guardRDB, pn, route.ProviderModel, err)
 			}
@@ -742,14 +755,11 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 			slog.Warn("responses 3A stream connect failed", "provider", pn, "error", err)
 			continue
 		}
+		release.add(func() { _ = rc.Close() })
 		if status >= 400 {
 			refused := readRefusedResponsesBody(rc)
-			_ = rc.Close()
-			cancelStream()
+			release.run()
 			noteResponsesRawRejection(c, status, refused)
-			if guardRelease != nil {
-				guardRelease()
-			}
 			refusal := provider.ErrorFromResponse(status, refused, header)
 			// The upstream rejected the request itself: its answer is the
 			// client's to see, once — here, before any byte went out, as on
@@ -794,12 +804,17 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		if idle := provider.StreamIdleTimeout(); idle > 0 {
 			source, stopWatch = provider.WatchStreamIdle(rc, idle)
 		}
+		// The tail of a finished stream is bounded here as it is by the
+		// provider's stream readers: armed when the terminal event goes by
+		// (noteResponsesDataEvent), it closes the body once the window passes.
+		tail := provider.NewStreamTail(rc)
+		c.Set(responsesTailKey, tail)
 		// The relay may sit waiting for the upstream's next line for as long as
-		// that takes: keep the client's connection warm while it does. Stopped
-		// on every way out, a panic included: the goroutine must be gone before
-		// this context goes back to gin's pool and is handed to another request.
+		// that takes: keep the client's connection warm while it does.
 		stopKeepAlive := keepRelayAlive(c)
-		defer stopKeepAlive()
+		release.add(stopKeepAlive)
+		release.add(tail.Stop)
+		release.add(stopWatch)
 		// Connected is not served on this lane any more than on the translated
 		// ones: the stream is this route's only once it showed its first line.
 		firstErr := responsesRelayFirstLine(&source, rc, c)
@@ -810,13 +825,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 			// any relay the client walked out of is.
 			err = responsesRelayStopped(c.Request.Context().Err())
 		case firstErr != nil:
-			stopKeepAlive()
-			stopWatch()
-			_ = rc.Close()
-			cancelStream()
-			if guardRelease != nil {
-				guardRelease()
-			}
+			release.run()
 			if h.guardRDB != nil {
 				service.RecordDispatchOutcome(context.Background(), h.guardRDB, pn, route.ProviderModel, firstErr)
 			}
@@ -840,15 +849,10 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		default:
 			err = streamRawWithPeek(c, source, h.session, pn)
 		}
-		stopKeepAlive()
-		stopWatch()
-		_ = rc.Close()
-		cancelStream()
-		if guardRelease != nil {
-			guardRelease()
-		}
+		release.run()
 		// 共享审核已终止并取消此响应，不能把策略终止当作供应商故障再试下一路。
 		if c.GetBool("guardrail_triggered") && c.Request.Context().Err() != nil {
+			noteStreamEnd(c, model.StreamEndGuardrailStopped)
 			h.logSuccess(c, route, req, start, 0, 0)
 			return
 		}
@@ -874,6 +878,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		// that reached a terminal event proves the route, one that did not
 		// counts against it (service.FallbackEngine.StreamSettled).
 		passthroughEngine.StreamSettled(c.Request.Context(), route, c.GetBool(responsesRawTerminalKey))
+		noteStreamEnd(c, rawStreamEnd(c, err))
 		// The relay extracted the terminal event's usage (see
 		// noteResponsesDataEvent); an upstream that never reached a terminal
 		// event leaves it unset and logSuccess estimates the turn.
@@ -1007,6 +1012,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		lastUsage = domain.MergeChunkUsage(lastUsage, chunk.Chunk.Usage)
 		if len(chunk.Chunk.Choices) > 0 {
 			responsesContentOf(c).noteText(chunk.Chunk.Choices[0].Delta.Content)
+			responsesContentOf(c).noteText(chunk.Chunk.Choices[0].Delta.Refusal)
 			responsesNoteStreamOutput(c, chunk.Chunk.Choices[0].Delta)
 			if responsesChunkWrote(chunk.Chunk.Choices[0].Delta) {
 				noteResponsesFirstToken(c)
@@ -1119,6 +1125,9 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		c.Writer.Flush()
 	}
 	h.observeResponsesStreamTools(c, route, req, invokedTools)
+	// A stream that is neither complete nor cut was abandoned by the client. (A
+	// stream the guardrail ended does not get here: its verdict was recorded.)
+	noteStreamEnd(c, streamEndOf(gotDone, false, !gotDone && !interrupted))
 	h.logSuccess(c, route, req, start, res.FallbackCount, 0)
 }
 
@@ -1179,6 +1188,13 @@ func streamRawWithPeek(c *gin.Context, rc io.Reader, session *router.SessionAffi
 	peek := &responsesStreamPeek{}
 	for {
 		line, err := src.readLine()
+		if err != nil && responsesTailLapsed(c) {
+			// The tail window passed after the terminal event and the gateway
+			// closed the body. What was in flight is not a line the upstream
+			// finished writing, and is not sent on; the stream is closed out
+			// as the complete one it is.
+			return responsesRelayEndOfStream(c, peek, providerName)
+		}
 		if err != nil {
 			if errors.Is(err, errResponsesLineTooLong) {
 				slog.Warn("responses 3A stream: upstream line exceeds the cap, ending the relay",
@@ -1242,6 +1258,23 @@ var responsesTerminalEvents = map[string]bool{
 // responsesRawTerminalKey marks a 3A stream that passed a terminal event. The
 // stream that ends without one did not finish, whoever ended it.
 const responsesRawTerminalKey = "responses_raw_terminal"
+
+// responsesTailKey holds the relay's *provider.StreamTail. It is armed when
+// the stream's terminal event goes by, and bounds the wait for an upstream
+// that then holds the connection open without [DONE] — the relay used to sit
+// on a complete answer until the idle watchdog cut the stream, and told the
+// client it was interrupted. Absent when a relay runs without a body to
+// close (unit tests), and then nothing is bounded.
+const responsesTailKey = "responses_tail"
+
+// responsesTailLapsed reports whether the tail window passed and the gateway
+// closed the upstream body itself.
+func responsesTailLapsed(c *gin.Context) bool {
+	if v, ok := c.Get(responsesTailKey); ok {
+		return v.(*provider.StreamTail).Lapsed()
+	}
+	return false
+}
 
 // responsesStreamPeek tracks what a 3A stream relay has already extracted.
 type responsesStreamPeek struct {
@@ -1307,6 +1340,10 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 	if responsesTerminalEvents[ev.Type] || ev.Type == "error" {
 		peek.terminal = true
 		c.Set(responsesRawTerminalKey, true)
+		// The stream's last word: only the sentinel may follow it.
+		if v, ok := c.Get(responsesTailKey); ok {
+			v.(*provider.StreamTail).Arm()
+		}
 	}
 	// Content log (3A stream): the reply text is the output_text deltas — the
 	// same "what the upstream produced" rule the chat/messages streams record.
@@ -1736,6 +1773,9 @@ func (h *ResponsesHandler) logDispatch(c *gin.Context, route *router.RouteResult
 	// Whether the input count is the upstream's own or an estimate decides if the
 	// calibration may learn from this turn.
 	inputFromUpstream := inputTokens > 0
+	// Both counts were missing and the gateway estimated the turn (see
+	// model.UsageLog.TokensEstimated).
+	tokensEstimated := inputTokens == 0 && outputTokens == 0
 	if inputTokens == 0 && outputTokens == 0 {
 		// A 2xx answer the upstream reported no usage for. A row that reads
 		// like a measured zero bills the turn at nothing — the upstream did
@@ -1835,11 +1875,14 @@ func (h *ResponsesHandler) logDispatch(c *gin.Context, route *router.RouteResult
 		PrecomputedCost:          cost.TotalCost,
 		CacheDiscount:            &cacheDiscount,
 		SessionID:                sessionID,
+		TemplateID:               readTemplateID(c),
 		GuardrailTriggered:       grTriggered,
 		GuardrailRule:            grRule,
 		GuardrailTruncated:       grTruncated,
 		UserMessage:              userMessage,
 		ModelResponse:            modelResponse,
+		StreamEnd:                c.GetString(streamEndKey),
+		TokensEstimated:          tokensEstimated,
 	}
 	if refused != nil {
 		refused.markRefused(entry)

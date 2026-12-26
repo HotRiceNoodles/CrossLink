@@ -37,6 +37,7 @@ func (h *ResponsesHandler) responsesContextAnalysis(c *gin.Context, req *domain.
 		maxTokens:      maxTokens,
 		modelUsed:      route.ProviderModel,
 		observeFn:      calibrationObserveOf(h.calibration),
+		factorFn:       calibrationFactorOf(h.calibration),
 		inputFromUpstr: inputFromUpstream,
 		inputTokens:    inputTokens,
 	})

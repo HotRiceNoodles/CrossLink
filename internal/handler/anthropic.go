@@ -548,11 +548,10 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		}
 	}
 	setFallbackHeaders(c, result.ModelUsed, result.FallbackCount)
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
-	c.Writer.Write(respBody)
-
-	// Cache response for idempotency
+	// Kept for a replay before the answer is written, not after: between the
+	// two the process could go down with the answer delivered and nothing
+	// remembered of it, and the client's retry of the same key ran the
+	// request — and paid for it — a second time.
 	if idemKey := c.GetHeader("X-Idempotency-Key"); idemKey != "" && h.idemCache != nil {
 		// Phase-1 binding (checklist §6.2): endpoint + request fingerprint +
 		// the actual execution target, so a later replay re-authorizes THIS
@@ -567,6 +566,9 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			ExecModel:    result.ModelUsed,
 		})
 	}
+	c.Header("Content-Type", "application/json")
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write(respBody) // the client is gone if this fails; usage is still settled below
 
 	// Cache-aware cost so the usage row and ReportBudgetUsage agree (the budget
 	// middleware prefers the precomputed "cost" context value). The 1-hour
@@ -580,6 +582,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		ModelRequested:             req.Model,
 		ModelUsed:                  result.ModelUsed,
 		ProviderID:                 result.ProviderID,
+		TokensEstimated:            result.UsageEstimated,
 		ProviderAccountID:          result.ProviderAccountID,
 		PlanOverflow:               result.PlanOverflow,
 		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
@@ -667,6 +670,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 			maxTokens:      req.MaxTokens,
 			modelUsed:      result.ModelUsed,
 			observeFn:      calibrationObserveOf(h.calibration),
+			factorFn:       calibrationFactorOf(h.calibration),
 			inputFromUpstr: result.UsageFromUpstr,
 			inputTokens:    result.InputTokens,
 		}).apply(entry)
@@ -724,6 +728,11 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 
 	var grWrapper *guardrail.CallbackStreamGuardrail
 	var messageStopSent bool
+	// How the stream ended, for usage_logs.stream_end: the output guardrail
+	// ended it, or the client left (a write to it failed, or the request was
+	// cancelled). messageStopSent alone cannot tell a complete stream from a
+	// cut one — the cut one is closed out with a message_stop as well.
+	var guardrailStopped, clientGone bool
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() && h.guardrailSvc.StreamModeFor(c.Request.Context()) != "incremental" {
 		grWrapper = guardrail.NewCallbackStreamGuardrail(h.guardrailSvc, req.Model, apiKeyID, teamID, orgID, c.Request.Context())
 		grWrapper.SetTurnPrompt(extractLastUserMessage(req.Messages))
@@ -742,6 +751,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 	result, err := h.svc.StreamChatWithConnect(alive.ctx(), req, func(ctx context.Context, event service.StreamEvent) bool {
 		select {
 		case <-ctx.Done():
+			clientGone = true
 			return false
 		default:
 		}
@@ -874,6 +884,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 						})
 						if _, werr := fmt.Fprintf(c.Writer, "event: content_block_delta\ndata: %s\n\n", maskData); werr != nil {
 							slog.Debug("anthropic stream: write failed, stopping", "error", werr)
+							clientGone = true
 							return false
 						}
 						flusher.Flush()
@@ -892,6 +903,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 						slog.Debug("anthropic stream: write failed, stopping", "error", werr)
 					}
 					messageStopSent = true
+					guardrailStopped = true
 					flusher.Flush()
 					return false
 				}
@@ -899,6 +911,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		}
 
 		if _, werr := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event.Event, event.Data); werr != nil {
+			clientGone = true
 			// Client is gone (or the write failed) â stop pulling from upstream.
 			slog.Debug("anthropic stream: write failed, stopping", "error", werr)
 			return false
@@ -949,6 +962,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 
 	// Response-side guardrail verdict.
 	if strictOverflow {
+		guardrailStopped = true
 		// Strict buffer cap exceeded â fail closed; buffered content dropped.
 		c.Set("guardrail_triggered", true)
 		c.Set("guardrail_rule", "guardrail_stream_cap")
@@ -967,6 +981,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		// before this point.
 		decision, events, grRes := grWrapper.StrictFinish(c.Request.Context())
 		if decision == guardrail.StrictBlock {
+			guardrailStopped = true
 			if grRes != nil {
 				c.Set("guardrail_triggered", true)
 				c.Set("guardrail_rule", grRes.RuleName)
@@ -988,6 +1003,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 			}
 			for _, ev := range events {
 				if _, werr := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", ev.Name(), ev.Data()); werr != nil {
+					clientGone = true
 					slog.Debug("anthropic stream: write failed during strict release", "error", werr)
 					break
 				}
@@ -998,6 +1014,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		// Window mode final-drain: check any remaining buffered content.
 		blocked, grResult := grWrapper.FinalCheck(c.Request.Context(), grWrapper.BufferText())
 		if blocked && grResult != nil {
+			guardrailStopped = true
 			c.Set("guardrail_triggered", true)
 			c.Set("guardrail_rule", grResult.RuleName)
 			if grResult.Action == "mask" && grResult.MaskedContent != "" {
@@ -1092,12 +1109,19 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		result.CacheReadTokens, result.CacheCreationTokens, result.CacheCreation1hTokens, result.InputPrice, result.OutputPrice)
 	c.Set("cost", cc.Cost)
 
+	// A stream that reached its terminal marker completed, though the client
+	// closed the connection on seeing it; one that did not was cut by the
+	// upstream or abandoned by the client (a cancelled request).
+	clientGone = clientGone || (!result.TerminalSeen && c.Request.Context().Err() != nil)
+
 	entry := &service.UsageEntry{
 		GinRequestID:               c.GetString("request_id"),
 		RouteType:                  "anthropic",
 		ModelRequested:             req.Model,
 		ModelUsed:                  result.ModelUsed,
 		ProviderID:                 result.ProviderID,
+		TokensEstimated:            result.UsageEstimated,
+		StreamEnd:                  streamEndOf(result.TerminalSeen, guardrailStopped, clientGone),
 		ProviderAccountID:          result.ProviderAccountID,
 		PlanOverflow:               result.PlanOverflow,
 		PlanOverflowFromProviderID: result.PlanOverflowFromProviderID,
@@ -1181,6 +1205,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 			maxTokens:      req.MaxTokens,
 			modelUsed:      result.ModelUsed,
 			observeFn:      calibrationObserveOf(h.calibration),
+			factorFn:       calibrationFactorOf(h.calibration),
 			inputFromUpstr: result.UsageFromUpstr,
 			inputTokens:    result.InputTokens,
 		}).apply(entry)
@@ -1444,6 +1469,7 @@ func extractGuardrailTextFromBody(body []byte, path string) string {
 		var choices []struct {
 			Message struct {
 				Content          json.RawMessage `json:"content"`
+				Refusal          string          `json:"refusal"`
 				ReasoningContent string          `json:"reasoning_content"`
 				Reasoning        string          `json:"reasoning"` // the same text under newer vLLM builds' name
 				ToolCalls        []struct {
@@ -1475,6 +1501,9 @@ func extractGuardrailTextFromBody(body []byte, path string) string {
 				parts = append(parts, ch.Message.ReasoningContent)
 			} else if ch.Message.Reasoning != "" {
 				parts = append(parts, ch.Message.Reasoning)
+			}
+			if ch.Message.Refusal != "" {
+				parts = append(parts, ch.Message.Refusal)
 			}
 			for _, tc := range ch.Message.ToolCalls {
 				if tc.Function.Arguments != "" {

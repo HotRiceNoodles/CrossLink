@@ -521,6 +521,14 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 	}
 	route := result.Route
 
+	// The client is answered in the name it asked for: the model of the
+	// response is the one it requested, not the upstream's own name for what
+	// served it — a deployment name, a snapshot, another vendor's. Messages
+	// and the translated Responses path answer that way; the chat wire handed
+	// on the upstream's, and a client that tells models apart by it (a
+	// tokenizer, a price table, a feature flag) did not recognize the answer.
+	resp.Model = req.Model
+
 	respBody, err := json.Marshal(resp)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": map[string]string{"message": "failed to marshal response"}})
@@ -544,7 +552,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		type fragTarget struct {
 			choice  int
 			toolIdx int // -1 = message content / reasoning
-			kind    int // 0=content, 1=tool arguments, 2=reasoning
+			kind    int // 0=content, 1=tool arguments, 2=reasoning, 3=refusal
 			start   int
 			end     int
 		}
@@ -566,6 +574,15 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 				s := joined.Len()
 				joined.WriteString(msg.ReasoningContent)
 				targets = append(targets, fragTarget{choice: ci, toolIdx: -1, kind: 2, start: s, end: joined.Len()})
+			}
+			if msg.Refusal != "" {
+				// A refusal is the model's writing too, in a field of its own.
+				if joined.Len() > 0 {
+					joined.WriteString("\n")
+				}
+				s := joined.Len()
+				joined.WriteString(msg.Refusal)
+				targets = append(targets, fragTarget{choice: ci, toolIdx: -1, kind: 3, start: s, end: joined.Len()})
 			}
 			for ti := range msg.ToolCalls {
 				args := msg.ToolCalls[ti].Function.Arguments
@@ -640,6 +657,8 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 							msg.Content = *masked
 						case 2:
 							msg.ReasoningContent = *masked
+						case 3:
+							msg.Refusal = *masked
 						case 1:
 							if !json.Valid([]byte(*masked)) {
 								// Masked tool arguments no longer valid JSON —
@@ -666,11 +685,10 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		}
 	}
 	setFallbackHeaders(c, route.ProviderModel, result.FallbackCount)
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
-	c.Writer.Write(respBody)
-
-	// Cache response for idempotency
+	// Kept for a replay before the answer is written, not after: between the
+	// two the process could go down with the answer delivered and nothing
+	// remembered of it, and the client's retry of the same key ran the
+	// request — and paid for it — a second time.
 	if idemKey := c.GetHeader("X-Idempotency-Key"); idemKey != "" && h.idemCache != nil {
 		_ = h.idemCache.SetWithBinding(c.Request.Context(), apiKeyID, idemKey, &service.CachedResponse{
 			StatusCode: http.StatusOK,
@@ -682,6 +700,9 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 			ExecModel:    route.ProviderModel,
 		})
 	}
+	c.Header("Content-Type", "application/json")
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write(respBody) // the client is gone if this fails; usage is still settled below
 
 	u := h.settleNonStreamUsage(c, req, route, resp)
 
@@ -718,11 +739,13 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		CacheCreationTokens:      u.cacheCreation,
 		CacheCreation1hTokens:    u.cacheCreation1h,
 		EngineCacheCreatedTokens: u.engineCacheCreated,
-		CacheDiscount:            &u.cc.Discount,
-		PrecomputedCost:          u.cc.Cost,
+		ServiceTier:              u.serviceTier,
+		CacheDiscount:            costPtr(u.discount()),
+		PrecomputedCost:          u.cost(),
 		SessionID:                sessionID,
 		TemplateID:               templateID,
 		PriceMultiplier:          priceMult,
+		TokensEstimated:          u.estimated(),
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if h.latencySvc != nil {
@@ -761,7 +784,10 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		if h.usageSvc.IsContentLogEnabled() {
 			entry.UserMessage = truncateContent(extractLastOpenAIUserMessage(req.Messages))
 			if len(resp.Choices) > 0 {
-				entry.ModelResponse = truncateContent(domain.ContentText(resp.Choices[0].Message.Content))
+				// The reply as the client reads it: the content, and a refusal
+				// the model gave as a field of its own.
+				msg := &resp.Choices[0].Message
+				entry.ModelResponse = truncateContent(strings.TrimSpace(domain.ContentText(msg.Content) + "\n" + msg.Refusal))
 			}
 		}
 		observeTools(h.toolObs, buildOpenAIToolObservation(toolsetInput{
@@ -782,6 +808,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 			maxTokens:      maxOut,
 			modelUsed:      route.ProviderModel,
 			observeFn:      calibrationObserveOf(h.calibration),
+			factorFn:       calibrationFactorOf(h.calibration),
 			inputFromUpstr: u.inputTokens > 0 && !u.inputFromEstimate,
 			inputTokens:    u.inputTokens,
 		}).apply(entry)
@@ -937,6 +964,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	var streamToolNames []string // tool names seen in streamed tool_calls deltas (toolset profiling)
 	var gotDone bool
 	var guardrailBlocked bool
+	// clientGone: the client left, or a write to it failed (see streamEndOf).
+	var clientGone bool
 	var firstTokenAt time.Time
 	// refusedOutput is the output estimate of a stream the guardrail refused,
 	// counted over everything the upstream generated, released or not.
@@ -974,6 +1003,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		cacheCreation1hTokens = accUsage.CacheCreation1hTokens()
 		engineCacheCreated = accUsage.CreatedCacheTokens()
 	}
+	// streamServiceTier: the tier the chunks report the answer was served at.
+	streamServiceTier := ""
 	consumeChunk := func(chunk *domain.OpenAIChunk) {
 		consumeUsage(chunk.Usage)
 		if len(chunk.Choices) == 0 {
@@ -983,7 +1014,11 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		if h.usageSvc.IsContentLogEnabled() && delta.Content != "" && modelRespBuf.Len() < maxResponseBuffer {
 			modelRespBuf.WriteString(delta.Content)
 		}
-		generated := delta.Content != "" || delta.ReasoningContent != ""
+		if h.usageSvc.IsContentLogEnabled() && delta.Refusal != "" && modelRespBuf.Len() < maxResponseBuffer {
+			modelRespBuf.WriteString(delta.Refusal)
+		}
+		// A refusal (a field of its own on the chat wire) is generated text too.
+		generated := delta.Content != "" || delta.ReasoningContent != "" || delta.Refusal != ""
 		for _, tc := range delta.ToolCalls {
 			outputTally.Add(tc.Function.Name)
 			outputTally.Add(tc.Function.Arguments)
@@ -991,6 +1026,10 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		}
 		outputTally.Add(delta.Content)
 		outputTally.Add(delta.ReasoningContent)
+		outputTally.Add(delta.Refusal)
+		if chunk.ServiceTier != "" {
+			streamServiceTier = chunk.ServiceTier
+		}
 		if generated && firstTokenAt.IsZero() {
 			firstTokenAt = time.Now()
 		}
@@ -1065,6 +1104,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 						}},
 					})
 					if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", maskData); err != nil {
+						clientGone = true
 						break gwLoop
 					}
 					flusher.Flush()
@@ -1074,6 +1114,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 					"error": map[string]string{"type": "guardrail_blocked", "message": "blocked by guardrail"},
 				})
 				if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", errData); err != nil {
+					clientGone = true
 					break gwLoop
 				}
 				fmt.Fprintln(c.Writer, "data: [DONE]")
@@ -1099,12 +1140,16 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				consumeChunk(chunk.Chunk)
 				continue
 			}
+			// Every frame carries the name the client asked for, as the
+			// non-stream response does (see resp.Model above).
+			chunk.Chunk.Model = req.Model
 			data, err := json.Marshal(chunk.Chunk)
 			if err != nil {
 				slog.Warn("marshal stream chunk failed", "error", err)
 				continue
 			}
 			if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
+				clientGone = true
 				break gwLoop
 			}
 			flusher.Flush()
@@ -1136,6 +1181,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 						}
 					}
 				}()
+				clientGone = true
 				break streamLoop
 			default:
 			}
@@ -1155,12 +1201,16 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				continue
 			}
 
+			// Every frame carries the name the client asked for, as the
+			// non-stream response does (see resp.Model above).
+			chunk.Chunk.Model = req.Model
 			data, err := json.Marshal(chunk.Chunk)
 			if err != nil {
 				slog.Warn("marshal stream chunk failed", "error", err)
 				continue
 			}
 			if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
+				clientGone = true
 				break streamLoop
 			}
 			flusher.Flush()
@@ -1181,9 +1231,17 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		flusher.Flush()
 	}
 
+	// A client that left without the loops noticing — the guardrail loop reads
+	// the stream without a context check of its own — still ended the stream. A
+	// stream that reached [DONE] completed, though the client closed the
+	// connection on seeing it.
+	clientGone = clientGone || (!gotDone && c.Request.Context().Err() != nil)
+
 	// Fallback to estimation if provider didn't return usage
+	outputEstimated := false
 	if outputTokens == 0 {
 		outputTokens = max(outputTally.Estimate(), refusedOutput)
+		outputEstimated = true
 	}
 	// Fallback input token estimation when provider didn't send usage in stream
 	inputFromEstimate := false
@@ -1204,7 +1262,9 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	// Prompt-cache pricing, same rule as the non-stream path.
 	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
 		inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens, route.InputPrice, route.OutputPrice)
-	c.Set("cost", cc.Cost)
+	served := servedTier(streamServiceTier, req)
+	tierMult := service.TierMultiplier(service.ParseResponsesPricing(route.ExtraConfig), served)
+	c.Set("cost", cc.Cost*tierMult)
 
 	latency := time.Since(start).Milliseconds()
 	pn := route.Provider.Name()
@@ -1241,11 +1301,14 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		CacheCreationTokens:      cacheCreationTokens,
 		CacheCreation1hTokens:    cacheCreation1hTokens,
 		EngineCacheCreatedTokens: engineCacheCreated,
-		CacheDiscount:            &cc.Discount,
-		PrecomputedCost:          cc.Cost,
+		ServiceTier:              served,
+		CacheDiscount:            costPtr(cc.Discount * tierMult),
+		PrecomputedCost:          cc.Cost * tierMult,
 		SessionID:                sessionID,
 		TemplateID:               templateID,
 		PriceMultiplier:          priceMult,
+		StreamEnd:                streamEndOf(gotDone, guardrailBlocked, clientGone),
+		TokensEstimated:          inputFromEstimate || outputEstimated,
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if h.latencySvc != nil {
@@ -1304,6 +1367,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 			maxTokens:      maxOut,
 			modelUsed:      route.ProviderModel,
 			observeFn:      calibrationObserveOf(h.calibration),
+			factorFn:       calibrationFactorOf(h.calibration),
 			inputFromUpstr: inputTokens > 0 && !inputFromEstimate,
 			inputTokens:    inputTokens,
 		}).apply(entry)

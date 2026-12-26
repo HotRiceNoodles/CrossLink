@@ -59,7 +59,7 @@ func (k *streamKeepAlive) waiting(route *router.RouteResult) {
 		k.start(route)
 		k.committed = true
 	}
-	_, _ = fmt.Fprint(k.c.Writer, keepAliveLine) // best-effort: fails only when the client is gone
+	_, _ = fmt.Fprint(k.c.Writer, keepAliveLine)
 	k.flusher.Flush()
 }
 
@@ -164,5 +164,5 @@ func (k *streamKeepAlive) noteFallbackStream(servedModel string, fallbackCount i
 		return
 	}
 	model := strings.NewReplacer("\r", " ", "\n", " ").Replace(servedModel)
-	_, _ = fmt.Fprintf(k.c.Writer, ": x-crosslink-fallback-model: %s\n: x-crosslink-fallback-count: %d\n\n", model, fallbackCount) // best-effort client write
+	_, _ = fmt.Fprintf(k.c.Writer, ": x-crosslink-fallback-model: %s\n: x-crosslink-fallback-count: %d\n\n", model, fallbackCount)
 }

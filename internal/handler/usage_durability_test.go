@@ -698,11 +698,19 @@ func TestUsageWAL_EmergencyHighWater_BlocksBeforeLossAndRecovers(t *testing.T) {
 
 	db := newUsageDB(t)
 	dir := t.TempDir()
-	// Main WAL cap 1 byte: every Write refuses (cap, not disk). Emergency
-	// cap sized so ONE typical row crosses the high-water (reserve = cap/2).
+	// Main WAL cap 1 byte: every Write refuses (cap, not disk). Emergency cap
+	// sized so ONE such row crosses the high-water (reserve = cap/2): the row
+	// has to fit under the cap and be over half of it. The cap is measured off
+	// the row's own encoding — with a fixed one, the row quietly outgrew the
+	// cap as fields were added to the entry, and was lost instead of held.
+	row := &service.UsageEntry{EventID: "hw-1", RouteType: "openai", UserMessage: strings.Repeat("x", 2600)}
+	encoded, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
 	main := NewUsageSpool(dir, 1)
 	t.Cleanup(main.Close)
-	emergency := NewUsageSpoolEmergency(dir, 4096)
+	emergency := NewUsageSpoolEmergency(dir, int64(len(encoded))+1024)
 	t.Cleanup(emergency.Close)
 	SetUsageSpool(main)
 	SetUsageSpoolEmergency(emergency)
@@ -717,11 +725,9 @@ func TestUsageWAL_EmergencyHighWater_BlocksBeforeLossAndRecovers(t *testing.T) {
 
 	lostBefore := lostRowsBefore(t)
 	heldBefore := testutil.ToFloat64(usageEmergencyHeldTotal)
-	// First double-failure row: emergency holds it; a ~2.6KB row against a
-	// 4096B cap with reserve 2048 crosses the high-water (2048B) on write.
-	submitUsageEntryFunc(&failingLogger{}, &service.UsageEntry{
-		EventID: "hw-1", RouteType: "openai", UserMessage: strings.Repeat("x", 2600),
-	}, nil)
+	// First double-failure row: emergency holds it, and it alone crosses the
+	// high-water (half the cap) on write.
+	submitUsageEntryFunc(&failingLogger{}, row, nil)
 	if got := testutil.ToFloat64(usageEmergencyHeldTotal) - heldBefore; got != 1 {
 		t.Fatalf("emergency-held delta = %v, want 1", got)
 	}

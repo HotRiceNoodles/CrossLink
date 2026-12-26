@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/crosslink/internal/domain"
@@ -15,12 +16,48 @@ import (
 // ledger row and the budget settle on it.
 type openAINonStreamUsage struct {
 	inputTokens, outputTokens int
-	// inputFromEstimate: the input count is the gateway's, not the upstream's.
+	// inputFromEstimate / outputFromEstimate: the count is the gateway's, not
+	// the upstream's.
 	inputFromEstimate                         bool
+	outputFromEstimate                        bool
 	reasoningTokens                           int
 	cacheRead, cacheCreation, cacheCreation1h int
 	engineCacheCreated                        int
 	cc                                        service.CacheCost
+	// serviceTier is the tier the answer was served at, tierMult the
+	// mapping's price for it: the cost and the cache discount are scaled by
+	// it, as the /v1/responses path scales them (service.ResponsesSettlement).
+	serviceTier string
+	tierMult    float64
+}
+
+// cost is the token cost at the tier's price: what the usage row and the
+// budget settle book.
+func (u *openAINonStreamUsage) cost() float64 { return u.cc.Cost * u.tierMult }
+
+// discount is the prompt-cache discount at the tier's price.
+func (u *openAINonStreamUsage) discount() float64 { return u.cc.Discount * u.tierMult }
+
+// estimated: at least one of the token counts is the gateway's estimate (see
+// model.UsageLog.TokensEstimated).
+func (u *openAINonStreamUsage) estimated() bool { return u.inputFromEstimate || u.outputFromEstimate }
+
+// servedTier is the service tier a chat answer was served at: the one the
+// upstream reports on the answer, and, when it reports none, the one the
+// client asked for.
+func servedTier(reported string, req *domain.OpenAIRequest) string {
+	if reported != "" {
+		return reported
+	}
+	if ext := req.Extensions; ext != nil {
+		if raw, ok := ext.RawParams["service_tier"]; ok {
+			var asked string
+			if json.Unmarshal(raw, &asked) == nil {
+				return asked
+			}
+		}
+	}
+	return ""
 }
 
 // settleNonStreamUsage books on the request context what the upstream generated
@@ -49,6 +86,7 @@ func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIR
 	}
 	if u.outputTokens == 0 {
 		u.outputTokens = domain.EstimateOutputTokens(resp)
+		u.outputFromEstimate = true
 	}
 	route.Reprice(u.inputTokens)
 	c.Set("input_tokens", u.inputTokens)
@@ -64,7 +102,9 @@ func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIR
 	// ReportBudgetUsage on the same number, as the /v1/messages path does.
 	u.cc = service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
 		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice)
-	c.Set("cost", u.cc.Cost)
+	u.serviceTier = servedTier(resp.ServiceTier, req)
+	u.tierMult = service.TierMultiplier(service.ParseResponsesPricing(route.ExtraConfig), u.serviceTier)
+	c.Set("cost", u.cost())
 	settlePlanAccount(c, route, u.inputTokens+u.outputTokens)
 	return u
 }
@@ -110,12 +150,17 @@ func (h *OpenAIHandler) refuseNonStream(c *gin.Context, req *domain.OpenAIReques
 		CacheCreationTokens:        u.cacheCreation,
 		CacheCreation1hTokens:      u.cacheCreation1h,
 		EngineCacheCreatedTokens:   u.engineCacheCreated,
-		CacheDiscount:              &u.cc.Discount,
-		PrecomputedCost:            u.cc.Cost,
+		ServiceTier:                u.serviceTier,
+		CacheDiscount:              costPtr(u.discount()),
+		PrecomputedCost:            u.cost(),
 		SessionID:                  sessionID,
 		TemplateID:                 readTemplateID(c),
 		PriceMultiplier:            readPriceMultiplier(c),
+		TokensEstimated:            u.estimated(),
 	}
 	rej.markRefused(entry)
 	submitAttributedUsage(h.usageSvc, c, entry, nil)
 }
+
+// costPtr is a float64 value as the usage entry's optional fields take it.
+func costPtr(v float64) *float64 { return &v }
