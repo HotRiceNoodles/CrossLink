@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -9,6 +10,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+// timezoneLockedError comes out of the wizard's transaction when it is asked
+// for a statistics time zone other than the one set at first-time setup;
+// current is that one.
+type timezoneLockedError struct{ current string }
+
+func (e timezoneLockedError) Error() string {
+	return "the statistics time zone is already set to " + e.current
+}
 
 // SetupHandler persists first-run setup wizard settings to system_settings.
 // All writes go to the KV table (docker-friendly, no yaml round-trip); the
@@ -91,6 +101,19 @@ func (h *SetupHandler) Apply(c *gin.Context) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		if input.Timezone != "" {
+			// The statistics time zone is chosen once, at first-time setup. It
+			// defines a day for the statistics and a month for usage_logs'
+			// partitions, so a second choice would cut both differently. The
+			// wizard offers it once; a different zone is refused however the
+			// request comes in. The same zone again — the wizard retried after
+			// its provider step failed — goes through.
+			var rows []model.SystemSetting
+			if err := tx.Where("system_settings.key = ?", "stats_timezone").Limit(1).Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) > 0 && rows[0].Value != input.Timezone {
+				return timezoneLockedError{current: rows[0].Value}
+			}
 			if err := tx.Save(&model.SystemSetting{Key: "stats_timezone", Value: input.Timezone, UpdatedAt: time.Now().UTC()}).Error; err != nil {
 				return err
 			}
@@ -115,6 +138,15 @@ func (h *SetupHandler) Apply(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
+		var locked timezoneLockedError
+		if errors.As(err, &locked) {
+			if h.auditSvc != nil {
+				h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "stats_timezone", "wizard", service.AuditDetail(map[string]any{"reason": "timezone_locked", "current": locked.current}))
+			}
+			errorResp(c, http.StatusConflict, ErrTimezoneLocked,
+				"the statistics time zone was set to "+locked.current+" at first-time setup and cannot be changed: it defines the days of the statistics and the months of the usage-log partitions")
+			return
+		}
 		if h.auditSvc != nil {
 			h.auditSvc.LogFailure(c, "system:setup_apply", "setting", "setup", "wizard", service.AuditDetail(map[string]any{"reason": "apply_failed", "error": err.Error()}))
 		}

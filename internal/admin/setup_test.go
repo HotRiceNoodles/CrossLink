@@ -115,6 +115,56 @@ func TestSetupApply_PendingStatusSetsWizardRetriable(t *testing.T) {
 	assert.Error(t, db.Where("key = ?", "setup_wizard_completed_at").First(&row).Error)
 }
 
+// The statistics time zone is chosen once, at first-time setup: it defines a
+// day for the statistics and a month for usage_logs' partitions. The wizard
+// offers it once; asked again for another zone — however the request comes
+// in — it is refused and nothing is written. The same zone again, the wizard
+// retried after its provider step failed, goes through.
+func TestSetupApply_RefusesToChangeTheTimezoneOnceItIsSet(t *testing.T) {
+	db := setupReadinessTestDB(t)
+	h := newSetupHandlerForTest(t, db)
+	defer SetStatsTimezone("") // restore package state
+
+	c, w := newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{
+		"timezone": "Asia/Shanghai", "status": "pending",
+	})
+	h.Apply(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	// The wizard's retry: the same zone, completing now.
+	c, w = newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{
+		"timezone": "Asia/Shanghai", "status": "done",
+	})
+	h.Apply(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var row model.SystemSetting
+	require.NoError(t, db.Where("key = ?", "setup_wizard_status").First(&row).Error)
+	assert.Equal(t, "done", row.Value)
+
+	// Another zone: refused, and nothing of that request is written.
+	c, w = newTestContext(t, http.MethodPost, "/admin/api/system/setup/apply", map[string]any{
+		"timezone": "America/New_York", "base_url": "https://1.2.4.8", "status": "done",
+	})
+	h.Apply(c)
+	require.Equal(t, http.StatusConflict, w.Code, w.Body.String())
+	var body struct {
+		ErrorCode string `json:"error_code"`
+		Error     string `json:"error"`
+	}
+	decodeResponse(t, w, &body)
+	assert.Equal(t, ErrTimezoneLocked, body.ErrorCode)
+	assert.Contains(t, body.Error, "Asia/Shanghai", "the message names the zone that is set")
+
+	// A struct of its own for each lookup: GORM adds a primary key it already
+	// holds to the query.
+	var tz model.SystemSetting
+	require.NoError(t, db.Where("key = ?", "stats_timezone").First(&tz).Error)
+	assert.Equal(t, "Asia/Shanghai", tz.Value)
+	assert.Equal(t, "Asia/Shanghai", statsTZName, "the Go side is not switched either")
+	var base model.SystemSetting
+	assert.Error(t, db.Where("key = ?", "gateway_base_url").First(&base).Error, "not even the other settings")
+}
+
 func TestSetupSkip(t *testing.T) {
 	db := setupReadinessTestDB(t)
 	h := newSetupHandlerForTest(t, db)

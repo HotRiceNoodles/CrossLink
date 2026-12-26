@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/crosslink/internal/admin"
@@ -54,6 +55,22 @@ func readStatsTimezoneOverride(cfg *config.Config) (string, error) {
 // on the DSN timezone parameter and rejects bare POSIX specs like "UTC-8").
 func resolveEffectiveTimezone(dbRow, cfgValue string) string {
 	return resolveEffectiveTimezoneAt(dbRow, cfgValue, time.Local, time.Now())
+}
+
+// effectiveStatsTimezone is the statistics time zone of the deployment cfg
+// describes, found the way the server finds it when it starts: the wizard's
+// row, else database.timezone, else the process zone. A tool that works on
+// the database outside the server opens its connections in it too: the
+// conversion of usage_logs cuts its months in that zone, not in whatever
+// zone the database server happens to default to.
+func effectiveStatsTimezone(cfg *config.Config) string {
+	dbRow := ""
+	if tz, err := readStatsTimezoneOverride(cfg); err != nil {
+		slog.Warn("failed to read stats_timezone override, using config timezone", "error", err)
+	} else {
+		dbRow = tz
+	}
+	return resolveEffectiveTimezone(dbRow, cfg.Database.Timezone)
 }
 
 func resolveEffectiveTimezoneAt(dbRow, cfgValue string, local *time.Location, now time.Time) string {

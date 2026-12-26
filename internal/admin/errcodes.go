@@ -179,6 +179,7 @@ const (
 	// Setup wizard
 	ErrSetupStatusInvalid = "setup_status_invalid"
 	ErrTimezoneInvalid    = "timezone_invalid"
+	ErrTimezoneLocked     = "timezone_locked"
 	ErrBaseURLInvalid     = "base_url_invalid"
 
 	// File / upload

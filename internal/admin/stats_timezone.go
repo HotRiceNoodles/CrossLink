@@ -8,6 +8,7 @@ import (
 
 	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/repository"
+	"github.com/crosslink/internal/service"
 	"gorm.io/gorm"
 )
 
@@ -50,12 +51,15 @@ func LoadStatsTimezone(db *gorm.DB) string {
 // SetStatsTimezone pins the statistics timezone (IANA name, e.g.
 // "Asia/Shanghai"). Empty resets to the process local timezone. Invalid
 // names fall back to local with a warning. Calendar-date filters in the
-// repository (audit log start_date / end_date) follow the same zone.
+// repository (audit log start_date / end_date) follow the same zone, and so
+// do budget periods: a day, week or month of a budget limit is the same one
+// the statistics count.
 func SetStatsTimezone(name string) {
 	if name == "" {
 		statsTZName = ""
 		statsLoc = time.Local
 		repository.SetStatsLocation(nil)
+		service.SetStatsLocation(time.Local)
 		return
 	}
 	loc, err := time.LoadLocation(name)
@@ -66,6 +70,7 @@ func SetStatsTimezone(name string) {
 	statsTZName = name
 	statsLoc = loc
 	repository.SetStatsLocation(loc)
+	service.SetStatsLocation(loc)
 }
 
 // A zone as spelled inside AT TIME ZONE '…': an IANA name, such as

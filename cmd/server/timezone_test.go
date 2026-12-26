@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/crosslink/internal/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -57,6 +58,19 @@ func TestResolveEffectiveTimezoneAt_UnnamedLocalUsesPOSIXOffset(t *testing.T) {
 			assert.Equal(t, "Europe/Berlin", resolveEffectiveTimezoneAt("", "Europe/Berlin", loc, now))
 		})
 	}
+}
+
+// A tool that works on the database outside the server — the conversion of
+// usage_logs, whose months are cut in the statistics zone — finds that zone
+// the way the server does. With no database to ask for the wizard's row the
+// configured zone stands; with neither it is the process zone's, never a
+// placeholder the database would reject.
+func TestEffectiveStatsTimezone(t *testing.T) {
+	assert.Equal(t, "America/New_York", effectiveStatsTimezone(&config.Config{
+		Database: config.DatabaseConfig{Timezone: "America/New_York"},
+	}), "no driver: the wizard's row cannot be read, the configured zone is used")
+	assert.Equal(t, resolveEffectiveTimezone("", ""), effectiveStatsTimezone(&config.Config{}))
+	assert.NotEqual(t, "Local", effectiveStatsTimezone(&config.Config{}))
 }
 
 func localZoneName() string {

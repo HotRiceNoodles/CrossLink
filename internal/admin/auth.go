@@ -192,8 +192,8 @@ func adminToken(c *gin.Context) string {
 		return tokenStr
 	}
 	auth := c.GetHeader("Authorization")
-	if strings.HasPrefix(auth, "Bearer ") {
-		return strings.TrimPrefix(auth, "Bearer ")
+	if token, ok := middleware.BearerCredentials(auth); ok {
+		return token
 	}
 	return auth
 }
