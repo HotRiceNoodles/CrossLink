@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#020609">
+  <title>CrossLink · 통합 LLM API 게이트웨이</title>
+  <meta name="description" content="OpenAI와 Anthropic API를 양방향으로 변환하고 요청 라우팅, 자동 장애 조치, 비용 추적을 한곳에서 관리하세요.">
+  <link rel="canonical" href="https://llm-gateway.dev/index.ko.html">
+  <link rel="alternate" hreflang="zh" href="https://llm-gateway.dev/">
+  <link rel="alternate" hreflang="en" href="https://llm-gateway.dev/index.en.html">
+  <link rel="alternate" hreflang="ar" href="https://llm-gateway.dev/index.ar.html">
+  <link rel="alternate" hreflang="ko" href="https://llm-gateway.dev/index.ko.html">
+  <link rel="alternate" hreflang="x-default" href="https://llm-gateway.dev/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="CrossLink · 통합 LLM API 게이트웨이">
+  <meta property="og:description" content="OpenAI와 Anthropic API를 양방향으로 변환하고 요청 라우팅, 자동 장애 조치, 비용 추적을 한곳에서 관리하세요.">
+  <meta property="og:url" content="https://llm-gateway.dev/index.ko.html">
+  <meta property="og:image" content="https://llm-gateway.dev/gate.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="crosslink.png" type="image/png" sizes="512x512">
+  <link rel="preload" as="image" href="gate.webp">
+  <link rel="stylesheet" href="styles.css">
+  <script src="script.js" defer></script>
+  <script src="scenes.js" defer></script>
+</head>
+<body>
+<header>
+  <a href="#home" class="brand"><img src="crosslink.png" width="50" height="50" alt="">CrossLink</a>
+  <nav id="nav"><a href="#home">홈</a>
+    <a href="#features">주요 기능</a>
+    <a href="#how-it-works">데모</a>
+    <a href="#install">설치 안내</a>
+    <a href="#quick-start">시작 가이드</a>
+    <a href="#faq">자주 묻는 질문</a></nav>
+  <div class="tools">
+    <a class="github" href="https://github.com/HotRiceNoodles/CrossLink" target="_blank" rel="noopener noreferrer" aria-label="GitHub에서 CrossLink 살펴보기" title="GitHub에서 CrossLink 살펴보기">
+      <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .3a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.24c-3.34.73-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.74.08-.73.08-.73 1.21.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5.99.1-.78.42-1.3.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.29-1.23 3.29-1.23.66 1.66.24 2.88.12 3.18.78.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.38.82 1.11.82 2.24v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .3Z"/></svg>
+      <span>GitHub</span>
+    </a>
+    <details class="languages">
+      <summary class="lang" aria-label="언어 선택"><svg class="icon globe" aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20"/></svg>KO</summary>
+      <div class="options">
+        <a href="index.html" lang="zh" hreflang="zh">简体中文</a>
+        <a href="index.en.html" lang="en" hreflang="en">English</a>
+        <a href="index.ar.html" lang="ar" hreflang="ar">العربية</a>
+        <a href="index.ko.html" lang="ko" hreflang="ko" aria-current="page">한국어</a>
+      </div>
+    </details>
+    <button class="contact" data-contact>문의하기 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></button>
+    <button id="menu" aria-label="탐색 메뉴" aria-expanded="false" aria-controls="nav"><svg class="icon menu" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></svg><svg class="icon close" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  </div>
+</header>
+<main>
+  <section id="home" aria-label="제품 개요">
+    <div class="world">
+      <img class="land active" src="gate.webp" fetchpriority="high" alt="">
+      <img class="land" src="route.webp" fetchpriority="low" alt="">
+      <img class="land" src="relay.webp" fetchpriority="low" alt="">
+      <canvas aria-hidden="true"></canvas>
+    </div>
+    <button class="portal" aria-label="다음 장면으로 이동" tabindex="-1"></button>
+    <div class="intro">
+      <div class="eyebrow">통합 LLM 게이트웨이</div>
+      <h1>CrossLink</h1>
+      <div class="caption" aria-live="polite">
+        <h2>하나의 게이트웨이로 모든 모델을</h2>
+        <p>OpenAI와 Anthropic 클라이언트를 여러 모델 제공업체에 연결하고 라우팅과 비용을 한곳에서 관리하세요.</p>
+      </div>
+      <div class="actions">
+        <a class="pill primary" href="#install">설치하기<svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+        <a class="pill demo" href="#how-it-works"><svg class="icon play" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4.6Q6 3 7.5 4L20 11q1.5 1 0 2L7.5 20Q6 21 6 19Z"/></svg>데모 체험</a>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="circle" id="prev" aria-label="이전 장면"><svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <button class="circle" id="next" aria-label="다음 장면"><svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <span id="count">01</span><div class="track"></div><span>03</span>
+    </div>
+    <a class="scroll" href="#features"><svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg>아래로 스크롤</a>
+    <button class="sound" aria-pressed="false">
+      <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <span>효과음 <b>꺼짐</b></span>
+    </button>
+  </section>
+  <section class="block split" id="features">
+    <div>
+      <div class="eyebrow">핵심 기능</div>
+      <h2>CrossLink의 주요 기능</h2>
+      <div class="sculpture"><canvas aria-hidden="true"></canvas></div>
+    </div>
+    <div class="list">
+      <details name="capabilities" open>
+        <summary><small>01</small>프로토콜 변환<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>기존 SDK를 그대로 사용하세요. CrossLink가 OpenAI와 Anthropic 형식 간에 메시지, 도구 호출, 스트리밍 응답을 양방향으로 변환합니다.</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>02</small>라우팅과 자동 장애 조치<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>하나의 모델에 여러 제공업체를 연결하고 가중치, 지연 시간 또는 비용에 따라 요청을 분배하세요. 기본 경로를 사용할 수 없으면 예비 경로로 다시 시도합니다.</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>03</small>접근 제어와 콘텐츠 보호<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>키별로 허용할 모델과 경로, 요청 한도를 설정하세요. 요청을 전달하기 전에 민감 정보, 인증 정보, 프롬프트 인젝션을 검사합니다.</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>04</small>사용량 분석과 예산 관리<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>팀과 키별로 토큰 사용량, 비용, 지연 시간을 추적하세요. 예산을 설정하고 감사 로그에서 각 요청의 경로를 확인할 수 있습니다.</p>
+      </details>
+    </div>
+  </section>
+  <section class="block" id="how-it-works">
+    <div class="eyebrow">라우팅 시뮬레이터</div>
+    <h2>요청 경로 추적</h2>
+    <p>요청을 보내면 게이트웨이가 프로토콜을 변환하고 경로를 선택하는 과정을 볼 수 있습니다. 시뮬레이션은 브라우저에서만 실행됩니다.</p>
+    <div class="lab">
+      <div class="diagram">
+        <div class="node">Anthropic<small>/v1/messages</small></div>
+        <div class="wire"></div>
+        <div class="hub"><img src="crosslink.png" width="64" height="64" alt=""> CrossLink</div>
+        <div class="fork">
+          <svg viewBox="0 0 100 160" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0 80C54 80 40 8 100 8"/><path d="M0 80C54 80 40 152 100 152"/>
+          </svg>
+        </div>
+        <div class="upstreams">
+          <div class="node">DeepSeek<small>기본 경로</small></div>
+          <div class="node">Qwen<small>예비 경로</small></div>
+        </div>
+      </div>
+      <div class="console">
+        <output aria-live="polite">요청 대기 중</output>
+        <label><input id="fail" type="checkbox"><span></span>기본 경로 장애 재현</label>
+        <button class="pill primary" id="send">요청 보내기<svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <section class="block split" id="install">
+    <div>
+      <div class="eyebrow">Docker Compose</div>
+      <h2>CrossLink 설치</h2>
+      <p>Linux에서 커뮤니티 버전을 설치하려면 Git, Bash, curl, Docker Engine 23 이상과 Docker Compose v2가 필요합니다. <code>docker info</code>가 정상적으로 실행되고 80번 포트가 비어 있는지 확인하세요.</p>
+      <p class="install-note">암호화 키가 들어 있는 <code>.env</code> 파일은 안전한 곳에 백업하세요. 기본 HTTP 설정은 신뢰할 수 있는 네트워크에서만 사용하고 외부에 공개하기 전에 HTTPS를 설정하세요.</p>
+      <div class="guide-links">
+        <a class="textlink" href="https://github.com/HotRiceNoodles/CrossLink/blob/main/docs/deployment.md" target="_blank" rel="noopener noreferrer">배포 문서 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a class="textlink" href="#quick-start">이미 설치했다면 앱 연결하기 <svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a>
+      </div>
+    </div>
+    <ol class="steps">
+      <li>
+        <h3>소스 코드 받기</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>git clone https://github.com/HotRiceNoodles/CrossLink.git &amp;&amp;
+cd CrossLink</code></pre><button class="copy" aria-label="명령어 복사 · 소스 코드 받기"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+      </li>
+      <li>
+        <h3>설치 프로그램 실행</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>bash scripts/install.sh</code></pre><button class="copy" aria-label="명령어 복사 · 설치 프로그램 실행"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+        <p>기본값인 Docker를 선택하고 데이터베이스와 Redis의 비밀번호를 설정하세요. 관리자 비밀번호를 비워 두면 자동으로 생성됩니다.</p>
+      </li>
+      <li>
+        <h3>상태 확인 및 로그인</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>curl -fsS http://localhost/health</code></pre><button class="copy" aria-label="명령어 복사 · 상태 확인 및 로그인"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+        <p><code>{"status":"ok"}</code>가 표시되면 <a href="http://localhost" dir="ltr" target="_blank" rel="noopener noreferrer">http://localhost</a>에 접속하세요. 사용자 이름은 <code>admin</code>, 비밀번호는 프로젝트 루트의 <code>.env</code> 파일에 있는 <code>ADMIN_PASSWORD</code> 값입니다. 로그인 후 안내에 따라 비밀번호를 변경하세요.</p>
+      </li>
+    </ol>
+  </section>
+  <section class="block split" id="quick-start">
+    <div>
+      <div class="eyebrow">시작 가이드</div>
+      <h2>앱 연결하기</h2>
+      <p>관리 화면에서 공급자를 활성화하고 모델을 추가한 다음 게이트웨이 키를 생성하세요. Bash에서 <code>CROSSLINK_API_KEY</code>에 게이트웨이 키를, <code>CROSSLINK_MODEL</code>에 등록한 모델 이름을 설정하세요. 프로토콜을 선택하고 예제를 실행하세요.</p>
+      <div class="guide-links">
+        <a class="textlink" href="https://github.com/HotRiceNoodles/CrossLink" target="_blank" rel="noopener noreferrer">GitHub에서 체험하기 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a class="textlink" href="#deployment">배포 안내 <svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a>
+      </div>
+    </div>
+    <div class="code">
+      <div class="tabs">
+        <button aria-pressed="true">OpenAI</button>
+        <button aria-pressed="false">Anthropic</button>
+        <button class="copy" aria-label="예제 복사"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button>
+      </div>
+      <pre tabindex="0"><code></code></pre>
+    </div>
+  </section>
+  <section class="block split" id="faq">
+    <div>
+      <div class="eyebrow">자주 묻는 질문</div>
+      <h2>자주 묻는 질문</h2>
+      <button class="contact" data-contact>문의하기 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></button>
+    </div>
+    <div class="list">
+      <details>
+        <summary>어떤 클라이언트를 연결할 수 있나요?<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>기본 API 주소를 변경할 수 있는 OpenAI 또는 Anthropic 클라이언트를 연결할 수 있습니다. 주소를 게이트웨이로 지정하고 게이트웨이 키와 등록한 모델 이름을 사용하세요.</p>
+      </details>
+      <details>
+        <summary>클라우드 모델과 로컬 모델을 함께 쓸 수 있나요?<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>네. DeepSeek, Anthropic, Azure OpenAI, AWS Bedrock, Google Vertex AI와 로컬 Ollama를 함께 연결하고 모델별로 경로를 설정할 수 있습니다.</p>
+      </details>
+      <details>
+        <summary>스트리밍과 도구 호출도 지원하나요?<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>CrossLink는 SSE 스트리밍을 지원하며 도구 호출을 양방향으로 변환합니다. 사용할 수 있는 도구와 매개변수는 제공업체의 모델에 따라 달라집니다.</p>
+      </details>
+      <details id="deployment">
+        <summary>직접 호스팅하려면 어떻게 하나요?<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>Linux에서 <a href="#install">설치 안내</a>에 따라 설치하면 Docker Compose가 PostgreSQL과 Redis를 함께 실행합니다. 수동 설치와 HTTPS 설정은 <a href="https://github.com/HotRiceNoodles/CrossLink/blob/main/docs/deployment.md" target="_blank" rel="noopener noreferrer">배포 문서</a>를 참고하세요.</p>
+      </details>
+      <details>
+        <summary>어떤 버전을 선택해야 하나요?<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>커뮤니티 버전은 프로토콜 변환, 라우팅, 사용량 추적을 제공합니다. Pro 및 Enterprise 버전의 라이선스, 배포 지원, 세부 기능은 문의해 주세요.</p>
+      </details>
+    </div>
+  </section>
+</main>
+<footer><a href="#home" class="brand"><img src="crosslink.png" width="50" height="50" alt="">CrossLink</a><span>© 2026 CrossLink</span><a href="#home">맨 위로<svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a></footer>
+<dialog aria-labelledby="contact-title">
+  <button class="circle" aria-label="닫기"><svg class="icon close" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  <div class="eyebrow">CrossLink</div>
+  <h2 id="contact-title">문의하기</h2>
+  <p>배포, 라이선스, 기업 지원에 관해 문의해 주세요.</p>
+  <a class="textlink" href="mailto:contact@llm-gateway.dev">contact@llm-gateway.dev <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+</dialog>
+</body>
+</html>

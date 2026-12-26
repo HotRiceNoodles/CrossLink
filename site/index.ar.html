@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#020609">
+  <title>CrossLink · بوابة موحّدة لواجهات النماذج اللغوية الكبيرة</title>
+  <meta name="description" content="بوابة موحّدة لتحويل الطلبات بين واجهتَي OpenAI وAnthropic وتوجيهها، مع تحويل تلقائي إلى مسار بديل وتتبّع التكاليف.">
+  <link rel="canonical" href="https://llm-gateway.dev/index.ar.html">
+  <link rel="alternate" hreflang="zh" href="https://llm-gateway.dev/">
+  <link rel="alternate" hreflang="en" href="https://llm-gateway.dev/index.en.html">
+  <link rel="alternate" hreflang="ar" href="https://llm-gateway.dev/index.ar.html">
+  <link rel="alternate" hreflang="ko" href="https://llm-gateway.dev/index.ko.html">
+  <link rel="alternate" hreflang="x-default" href="https://llm-gateway.dev/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="CrossLink · بوابة موحّدة لواجهات النماذج اللغوية الكبيرة">
+  <meta property="og:description" content="بوابة موحّدة لتحويل الطلبات بين واجهتَي OpenAI وAnthropic وتوجيهها، مع تحويل تلقائي إلى مسار بديل وتتبّع التكاليف.">
+  <meta property="og:url" content="https://llm-gateway.dev/index.ar.html">
+  <meta property="og:image" content="https://llm-gateway.dev/gate.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="crosslink.png" type="image/png" sizes="512x512">
+  <link rel="preload" as="image" href="gate.webp">
+  <link rel="stylesheet" href="styles.css">
+  <script src="script.js" defer></script>
+  <script src="scenes.js" defer></script>
+</head>
+<body>
+<header>
+  <a href="#home" class="brand"><img src="crosslink.png" width="50" height="50" alt="">CrossLink</a>
+  <nav id="nav"><a href="#home">الرئيسية</a>
+    <a href="#features">المزايا</a>
+    <a href="#how-it-works">التجربة</a>
+    <a href="#install">التثبيت</a>
+    <a href="#quick-start">البدء السريع</a>
+    <a href="#faq">الأسئلة الشائعة</a></nav>
+  <div class="tools">
+    <a class="github" href="https://github.com/HotRiceNoodles/CrossLink" target="_blank" rel="noopener noreferrer" aria-label="استكشف CrossLink على GitHub" title="استكشف CrossLink على GitHub">
+      <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .3a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.24c-3.34.73-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.74.08-.73.08-.73 1.21.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5.99.1-.78.42-1.3.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.29-1.23 3.29-1.23.66 1.66.24 2.88.12 3.18.78.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.38.82 1.11.82 2.24v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .3Z"/></svg>
+      <span>GitHub</span>
+    </a>
+    <details class="languages">
+      <summary class="lang" aria-label="اختر اللغة"><svg class="icon globe" aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20"/></svg>AR</summary>
+      <div class="options">
+        <a href="index.html" lang="zh" hreflang="zh">简体中文</a>
+        <a href="index.en.html" lang="en" hreflang="en">English</a>
+        <a href="index.ar.html" lang="ar" hreflang="ar" aria-current="page">العربية</a>
+        <a href="index.ko.html" lang="ko" hreflang="ko">한국어</a>
+      </div>
+    </details>
+    <button class="contact" data-contact>تواصل معنا <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></button>
+    <button id="menu" aria-label="قائمة التنقل" aria-expanded="false" aria-controls="nav"><svg class="icon menu" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></svg><svg class="icon close" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  </div>
+</header>
+<main>
+  <section id="home" aria-label="نظرة عامة">
+    <div class="mirror"><div class="world">
+      <img class="land active" src="gate.webp" fetchpriority="high" alt="">
+      <img class="land" src="route.webp" fetchpriority="low" alt="">
+      <img class="land" src="relay.webp" fetchpriority="low" alt="">
+      <canvas aria-hidden="true"></canvas>
+    </div></div>
+    <button class="portal" aria-label="انتقل إلى المشهد التالي" tabindex="-1"></button>
+    <div class="intro">
+      <div class="eyebrow">بوابة موحّدة للنماذج اللغوية الكبيرة</div>
+      <h1>CrossLink</h1>
+      <div class="caption" aria-live="polite">
+        <h2>بوابة واحدة لكل نماذجك</h2>
+        <p>اربط تطبيقات OpenAI وAnthropic بعدة مزوّدين، وأدر توجيه الطلبات والتكاليف من مكان واحد.</p>
+      </div>
+      <div class="actions">
+        <a class="pill primary" href="#install">ثبّت الآن<svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+        <a class="pill demo" href="#how-it-works"><svg class="icon play" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4.6Q6 3 7.5 4L20 11q1.5 1 0 2L7.5 20Q6 21 6 19Z"/></svg>جرّب المحاكاة</a>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="circle" id="prev" aria-label="المشهد السابق"><svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <button class="circle" id="next" aria-label="المشهد التالي"><svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <span id="count">01</span><div class="track"></div><span>03</span>
+    </div>
+    <a class="scroll" href="#features"><svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg>مرّر للأسفل</a>
+    <button class="sound" aria-pressed="false">
+      <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <span>الصوت <b>متوقف</b></span>
+    </button>
+  </section>
+  <section class="block split" id="features">
+    <div>
+      <div class="eyebrow">المزايا الأساسية</div>
+      <h2>كيف يعمل CrossLink؟</h2>
+      <div class="sculpture"><canvas aria-hidden="true"></canvas></div>
+    </div>
+    <div class="list">
+      <details name="capabilities" open>
+        <summary><small>01</small>التحويل بين البروتوكولات<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>واصل استخدام حزمة التطوير التي تعتمد عليها. يحوّل CrossLink الرسائل واستدعاءات الأدوات والردود المتدفقة بين صيغتَي OpenAI وAnthropic في الاتجاهين.</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>02</small>توجيه الطلبات والتحويل التلقائي<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>اربط النموذج بعدة مزوّدين ووزّع الطلبات حسب الوزن أو زمن الاستجابة أو التكلفة. إذا تعذّر استخدام المسار المفضّل، تعيد البوابة المحاولة عبر مسار بديل.</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>03</small>التحكم في الوصول وفحص المحتوى<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>حدّد لكل مفتاح النماذج والمسارات المسموح بها ومعدّل الطلبات. افحص الطلبات قبل إرسالها لرصد البيانات الحساسة وبيانات الاعتماد ومحاولات حقن التعليمات.</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>04</small>تتبّع الاستخدام وإدارة الميزانيات<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>تابع استهلاك الرموز والتكلفة وزمن الاستجابة لكل فريق ومفتاح. حدّد الميزانيات وراجع سجلات التدقيق لتتبّع مسار كل طلب.</p>
+      </details>
+    </div>
+  </section>
+  <section class="block" id="how-it-works">
+    <div class="eyebrow">محاكي التوجيه</div>
+    <h2>تتبّع مسار الطلب</h2>
+    <p>أرسل طلبًا تجريبيًا لترى كيف تحوّل البوابة صيغته وتختار مساره. تعمل المحاكاة محليًا في متصفحك.</p>
+    <div class="lab">
+      <div class="diagram">
+        <div class="node">Anthropic<small dir="ltr">/v1/messages</small></div>
+        <div class="wire"></div>
+        <div class="hub"><img src="crosslink.png" width="64" height="64" alt=""> CrossLink</div>
+        <div class="fork">
+          <svg viewBox="0 0 100 160" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0 80C54 80 40 8 100 8"/><path d="M0 80C54 80 40 152 100 152"/>
+          </svg>
+        </div>
+        <div class="upstreams">
+          <div class="node">DeepSeek<small>المسار الأساسي</small></div>
+          <div class="node">Qwen<small>المسار البديل</small></div>
+        </div>
+      </div>
+      <div class="console">
+        <output dir="auto" aria-live="polite">بانتظار الطلب</output>
+        <label><input id="fail" type="checkbox"><span></span>محاكاة عطل المسار الأساسي</label>
+        <button class="pill primary" id="send">إرسال الطلب<svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <section class="block split" id="install">
+    <div>
+      <div class="eyebrow">Docker Compose</div>
+      <h2>تثبيت CrossLink</h2>
+      <p>لتثبيت إصدار المجتمع على Linux، جهّز Git وBash وcurl و<bdi>Docker Engine 23+</bdi> و<bdi>Docker Compose v2</bdi>. تأكّد من نجاح الأمر <code>docker info</code> وأن المنفذ 80 متاح.</p>
+      <p class="install-note">احفظ نسخة احتياطية من ملف <code>.env</code> في مكان آمن، فهو يحتوي على مفتاح التشفير. استخدم HTTP الافتراضي داخل شبكة موثوقة فقط، وفعّل HTTPS قبل إتاحة الخدمة للعامة.</p>
+      <div class="guide-links">
+        <a class="textlink" href="https://github.com/HotRiceNoodles/CrossLink/blob/main/docs/deployment.md" target="_blank" rel="noopener noreferrer">دليل النشر <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a class="textlink" href="#quick-start">بعد التثبيت، اربط تطبيقك <svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a>
+      </div>
+    </div>
+    <ol class="steps">
+      <li>
+        <h3>نزّل الشفرة المصدرية</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>git clone https://github.com/HotRiceNoodles/CrossLink.git &amp;&amp;
+cd CrossLink</code></pre><button class="copy" aria-label="نسخ الأمر · نزّل الشفرة المصدرية"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+      </li>
+      <li>
+        <h3>شغّل معالج التثبيت</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>bash scripts/install.sh</code></pre><button class="copy" aria-label="نسخ الأمر · شغّل معالج التثبيت"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+        <p>اختر Docker، وهو الخيار الافتراضي، وحدّد كلمتَي مرور لقاعدة البيانات وRedis. اترك حقل كلمة مرور المسؤول فارغًا لتوليدها تلقائيًا.</p>
+      </li>
+      <li>
+        <h3>تحقّق من الخدمة وسجّل الدخول</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>curl -fsS http://localhost/health</code></pre><button class="copy" aria-label="نسخ الأمر · تحقّق من الخدمة وسجّل الدخول"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+        <p>عند ظهور <code>{"status":"ok"}</code>، افتح <a href="http://localhost" dir="ltr" target="_blank" rel="noopener noreferrer">http://localhost</a>. سجّل الدخول باسم <code>admin</code> وكلمة المرور <code>ADMIN_PASSWORD</code> من ملف <code>.env</code> في جذر المشروع. غيّرها عندما يُطلب منك ذلك.</p>
+      </li>
+    </ol>
+  </section>
+  <section class="block split" id="quick-start">
+    <div>
+      <div class="eyebrow">البدء السريع</div>
+      <h2>اربط تطبيقك</h2>
+      <p>فعّل مزوّدًا في لوحة الإدارة، وأضف نموذجًا ثم أنشئ مفتاحًا للبوابة. في Bash، اضبط <code>CROSSLINK_API_KEY</code> على مفتاح البوابة و<code>CROSSLINK_MODEL</code> على اسم النموذج. اختر البروتوكول وشغّل المثال.</p>
+      <div class="guide-links">
+        <a class="textlink" href="https://github.com/HotRiceNoodles/CrossLink" target="_blank" rel="noopener noreferrer">جرّب CrossLink عبر GitHub <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a class="textlink" href="#deployment">تعليمات النشر <svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a>
+      </div>
+    </div>
+    <div class="code" dir="ltr">
+      <div class="tabs">
+        <button aria-pressed="true">OpenAI</button>
+        <button aria-pressed="false">Anthropic</button>
+        <button class="copy" aria-label="نسخ المثال"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button>
+      </div>
+      <pre tabindex="0"><code></code></pre>
+    </div>
+  </section>
+  <section class="block split" id="faq">
+    <div>
+      <div class="eyebrow">الأسئلة الشائعة</div>
+      <h2>أسئلة شائعة</h2>
+      <button class="contact" data-contact>تواصل معنا <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></button>
+    </div>
+    <div class="list">
+      <details>
+        <summary>ما التطبيقات التي يمكنني ربطها؟<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>يمكنك استخدام أي عميل لـ OpenAI أو Anthropic يتيح تخصيص عنوان الخدمة الأساسي. أدخل عنوان البوابة ومفتاحها واسم النموذج الذي أعددته.</p>
+      </details>
+      <details>
+        <summary>هل يمكن الجمع بين النماذج السحابية والمحلية؟<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>نعم. يمكنك إعداد مسارات عبر DeepSeek وAnthropic وAzure OpenAI وAWS Bedrock وGoogle Vertex AI، وكذلك عبر نسخة محلية من Ollama.</p>
+      </details>
+      <details>
+        <summary>هل تدعم البوابة البث واستدعاء الأدوات؟<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>يدعم CrossLink بث الردود عبر SSE ويحوّل استدعاءات الأدوات في الاتجاهين. تعتمد الأدوات والمعاملات المتاحة على قدرات النموذج لدى المزوّد.</p>
+      </details>
+      <details id="deployment">
+        <summary>كيف أستضيف البوابة على خوادمي؟<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>اتبع <a href="#install">خطوات التثبيت</a> على Linux. يشغّل Docker Compose خدمتي PostgreSQL وRedis تلقائيًا. للتثبيت اليدوي وإعداد HTTPS، راجع <a href="https://github.com/HotRiceNoodles/CrossLink/blob/main/docs/deployment.md" target="_blank" rel="noopener noreferrer">دليل النشر</a>.</p>
+      </details>
+      <details>
+        <summary>ما الإصدار المناسب لي؟<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>يتيح إصدار المجتمع تحويل البروتوكولات وتوجيه الطلبات وتتبّع الاستخدام. تواصل معنا لمعرفة مزايا إصدارَي Pro وEnterprise وخيارات الترخيص ودعم النشر.</p>
+      </details>
+    </div>
+  </section>
+</main>
+<footer><a href="#home" class="brand"><img src="crosslink.png" width="50" height="50" alt="">CrossLink</a><span dir="ltr">© 2026 CrossLink</span><a href="#home">العودة إلى الأعلى<svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a></footer>
+<dialog aria-labelledby="contact-title">
+  <button class="circle" aria-label="إغلاق"><svg class="icon close" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  <div class="eyebrow">CrossLink</div>
+  <h2 id="contact-title">تواصل معنا</h2>
+  <p>للاستفسار عن النشر والتراخيص ودعم المؤسسات</p>
+  <a class="textlink" href="mailto:contact@llm-gateway.dev">contact@llm-gateway.dev <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+</dialog>
+</body>
+</html>

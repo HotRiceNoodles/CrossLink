@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#020609">
+  <title>CrossLink 搭桥 · 统一大模型 API 网关</title>
+  <meta name="description" content="CrossLink 搭桥兼容 OpenAI 与 Anthropic 双协议，统一管理模型接入、智能路由、故障转移和用量成本。">
+  <link rel="canonical" href="https://llm-gateway.dev/">
+  <link rel="alternate" hreflang="zh" href="https://llm-gateway.dev/">
+  <link rel="alternate" hreflang="en" href="https://llm-gateway.dev/index.en.html">
+  <link rel="alternate" hreflang="ar" href="https://llm-gateway.dev/index.ar.html">
+  <link rel="alternate" hreflang="ko" href="https://llm-gateway.dev/index.ko.html">
+  <link rel="alternate" hreflang="x-default" href="https://llm-gateway.dev/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="CrossLink 搭桥 · 统一大模型 API 网关">
+  <meta property="og:description" content="CrossLink 搭桥兼容 OpenAI 与 Anthropic 双协议，统一管理模型接入、智能路由、故障转移和用量成本。">
+  <meta property="og:url" content="https://llm-gateway.dev/">
+  <meta property="og:image" content="https://llm-gateway.dev/gate.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="crosslink.png" type="image/png" sizes="512x512">
+  <link rel="preload" as="image" href="gate.webp">
+  <link rel="stylesheet" href="styles.css">
+  <script src="script.js" defer></script>
+  <script src="scenes.js" defer></script>
+</head>
+<body>
+<header>
+  <a href="#home" class="brand"><img src="crosslink.png" width="50" height="50" alt="">CrossLink</a>
+  <nav id="nav"><a href="#home">首页</a>
+    <a href="#features">核心能力</a>
+    <a href="#how-it-works">交互演示</a>
+    <a href="#install">安装指南</a>
+    <a href="#quick-start">接入指南</a>
+    <a href="#faq">常见问题</a></nav>
+  <div class="tools">
+    <a class="github" href="https://github.com/HotRiceNoodles/CrossLink" target="_blank" rel="noopener noreferrer" aria-label="在 GitHub 体验 CrossLink 开源版" title="在 GitHub 体验 CrossLink 开源版">
+      <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .3a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.24c-3.34.73-4.04-1.42-4.04-1.42-.55-1.39-1.34-1.76-1.34-1.76-1.09-.74.08-.73.08-.73 1.21.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.5.99.1-.78.42-1.3.76-1.6-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.29-1.23 3.29-1.23.66 1.66.24 2.88.12 3.18.78.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.49 5.92.43.38.82 1.11.82 2.24v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .3Z"/></svg>
+      <span>开源体验</span>
+    </a>
+    <details class="languages">
+      <summary class="lang" aria-label="语言选择"><svg class="icon globe" aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20"/></svg>中文</summary>
+      <div class="options">
+        <a href="index.html" lang="zh" hreflang="zh" aria-current="page">简体中文</a>
+        <a href="index.en.html" lang="en" hreflang="en">English</a>
+        <a href="index.ar.html" lang="ar" hreflang="ar">العربية</a>
+        <a href="index.ko.html" lang="ko" hreflang="ko">한국어</a>
+      </div>
+    </details>
+    <button class="contact" data-contact>联系我们 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></button>
+    <button id="menu" aria-label="导航菜单" aria-expanded="false" aria-controls="nav"><svg class="icon menu" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></svg><svg class="icon close" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  </div>
+</header>
+<main>
+  <section id="home" aria-label="产品概览">
+    <div class="world">
+      <img class="land active" src="gate.webp" fetchpriority="high" alt="">
+      <img class="land" src="route.webp" fetchpriority="low" alt="">
+      <img class="land" src="relay.webp" fetchpriority="low" alt="">
+      <canvas aria-hidden="true"></canvas>
+    </div>
+    <button class="portal" aria-label="穿越到下一场景" tabindex="-1"></button>
+    <div class="intro">
+      <div class="eyebrow">Unified LLM Gateway</div>
+      <h1>CrossLink</h1>
+      <div class="caption" aria-live="polite">
+        <h2>一个网关，连接万千模型</h2>
+        <p>兼容 OpenAI 与 Anthropic 双协议，
+统一管理模型接入、智能路由与用量成本。</p>
+      </div>
+      <div class="actions">
+        <a class="pill primary" href="#install">立即安装<svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+        <a class="pill demo" href="#how-it-works"><svg class="icon play" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4.6Q6 3 7.5 4L20 11q1.5 1 0 2L7.5 20Q6 21 6 19Z"/></svg>体验演示</a>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="circle" id="prev" aria-label="上一幕"><svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <button class="circle" id="next" aria-label="下一幕"><svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      <span id="count">01</span><div class="track"></div><span>03</span>
+    </div>
+    <a class="scroll" href="#features"><svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg>向下探索</a>
+    <button class="sound" aria-pressed="false">
+      <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+      <span>音效 <b>OFF</b></span>
+    </button>
+  </section>
+  <section class="block split" id="features">
+    <div>
+      <div class="eyebrow">Capabilities</div>
+      <h2>网关核心能力</h2>
+      <div class="sculpture"><canvas aria-hidden="true"></canvas></div>
+    </div>
+    <div class="list">
+      <details name="capabilities" open>
+        <summary><small>01</small>双协议转换<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>用 OpenAI 或 Anthropic 格式发送请求。网关双向转换消息、工具调用和流式响应，应用可以沿用已有的 SDK。</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>02</small>智能路由与故障转移<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>为同一模型配置多个上游，按权重、延迟或成本分配流量。当首选线路不可用时，网关可自动尝试备用线路。</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>03</small>访问控制与内容护栏<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>为每个密钥限定模型、路由和请求频率。在请求发往上游前，检测敏感信息、凭据和提示注入风险。</p>
+      </details>
+      <details name="capabilities">
+        <summary><small>04</small>用量分析与预算管理<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>按团队和密钥追踪 Token 用量、费用与延迟，结合预算和审计日志，查清每一次调用的去向。</p>
+      </details>
+    </div>
+  </section>
+  <section class="block" id="how-it-works">
+    <div class="eyebrow">Routing simulator</div>
+    <h2>跟随一次请求</h2>
+    <p>模拟发送请求，观察网关如何转换协议、选择上游。演示仅在本地运行。</p>
+    <div class="lab">
+      <div class="diagram">
+        <div class="node">Anthropic<small>/v1/messages</small></div>
+        <div class="wire"></div>
+        <div class="hub"><img src="crosslink.png" width="64" height="64" alt=""> CrossLink</div>
+        <div class="fork">
+          <svg viewBox="0 0 100 160" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M0 80C54 80 40 8 100 8"/><path d="M0 80C54 80 40 152 100 152"/>
+          </svg>
+        </div>
+        <div class="upstreams">
+          <div class="node">DeepSeek<small>首选线路</small></div>
+          <div class="node">Qwen<small>备用线路</small></div>
+        </div>
+      </div>
+      <div class="console">
+        <output aria-live="polite">等待请求</output>
+        <label><input id="fail" type="checkbox"><span></span>模拟主线路故障</label>
+        <button class="pill primary" id="send">发送请求<svg class="icon arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <section class="block split" id="install">
+    <div>
+      <div class="eyebrow">Docker Compose</div>
+      <h2>安装 CrossLink</h2>
+      <p>在 Linux 上安装社区版。请先准备 Git、Bash、curl、Docker Engine 23+ 和 Docker Compose v2，确认 <code>docker info</code> 能正常运行，且 80 端口空闲。</p>
+      <p class="install-note">安装后请安全备份 <code>.env</code>，其中包含加密主密钥。默认使用 HTTP，仅限可信网络。开放公网访问前请配置 HTTPS。</p>
+      <div class="guide-links">
+        <a class="textlink" href="https://github.com/HotRiceNoodles/CrossLink/blob/main/docs/deployment.md" target="_blank" rel="noopener noreferrer">完整部署文档 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a class="textlink" href="#quick-start">已安装，直接接入 <svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a>
+      </div>
+    </div>
+    <ol class="steps">
+      <li>
+        <h3>获取社区版源码</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>git clone https://github.com/HotRiceNoodles/CrossLink.git &amp;&amp;
+cd CrossLink</code></pre><button class="copy" aria-label="复制命令 · 获取社区版源码"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+      </li>
+      <li>
+        <h3>运行安装向导</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>bash scripts/install.sh</code></pre><button class="copy" aria-label="复制命令 · 运行安装向导"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+        <p>选择默认的 Docker 部署，按提示设置数据库和 Redis 密码。管理员密码留空即可自动生成。</p>
+      </li>
+      <li>
+        <h3>验证服务并登录</h3>
+        <div class="command" dir="ltr"><pre tabindex="0"><code>curl -fsS http://localhost/health</code></pre><button class="copy" aria-label="复制命令 · 验证服务并登录"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button></div>
+        <p>返回 <code>{"status":"ok"}</code> 后，打开 <a href="http://localhost" dir="ltr" target="_blank" rel="noopener noreferrer">http://localhost</a>。使用 <code>admin</code> 和项目根目录 <code>.env</code> 中的 <code>ADMIN_PASSWORD</code> 登录，按提示修改密码。</p>
+      </li>
+    </ol>
+  </section>
+  <section class="block split" id="quick-start">
+    <div>
+      <div class="eyebrow">Quickstart</div>
+      <h2>接入你的应用</h2>
+      <p>在控制台启用模型供应商并添加模型，然后创建网关密钥。在 Bash 中将 <code>CROSSLINK_API_KEY</code> 设为网关密钥，<code>CROSSLINK_MODEL</code> 设为已配置的模型名。选择协议，运行示例。</p>
+      <div class="guide-links">
+        <a class="textlink" href="https://github.com/HotRiceNoodles/CrossLink" target="_blank" rel="noopener noreferrer">GitHub 开源体验 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+        <a class="textlink" href="#deployment">查看部署说明 <svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a>
+      </div>
+    </div>
+    <div class="code">
+      <div class="tabs">
+        <button aria-pressed="true">OpenAI</button>
+        <button aria-pressed="false">Anthropic</button>
+        <button class="copy" aria-label="复制示例"><svg class="icon clipboard" aria-hidden="true" viewBox="0 0 24 24"><path d="M9 8h11v13H9zM15 5V3H4v13h2"/></svg><span aria-live="polite"></span></button>
+      </div>
+      <pre tabindex="0"><code></code></pre>
+    </div>
+  </section>
+  <section class="block split" id="faq">
+    <div>
+      <div class="eyebrow">FAQ</div>
+      <h2>常见问题</h2>
+      <button class="contact" data-contact>联系我们 <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></button>
+    </div>
+    <div class="list">
+      <details>
+        <summary>哪些应用可以接入？<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>支持自定义 API 地址的 OpenAI 和 Anthropic 客户端可以直接接入。将地址指向你的网关，使用网关密钥和已配置的模型名即可。</p>
+      </details>
+      <details>
+        <summary>可以同时使用云端和本地模型吗？<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>可以。通过适配器连接 DeepSeek、Anthropic、Azure OpenAI、AWS Bedrock、Google Vertex AI 或本地 Ollama，再按模型配置路由。</p>
+      </details>
+      <details>
+        <summary>流式输出和工具调用会保留吗？<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>网关支持 SSE 流式响应和双向工具调用转换。具体可用的工具与参数取决于上游模型的能力。</p>
+      </details>
+      <details id="deployment">
+        <summary>如何在自己的环境部署？<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>按照 <a href="#install">安装指南</a> 在 Linux 上安装社区版，Docker Compose 会同时启动 PostgreSQL 和 Redis。手动部署和 HTTPS 配置请参阅 <a href="https://github.com/HotRiceNoodles/CrossLink/blob/main/docs/deployment.md" target="_blank" rel="noopener noreferrer">完整部署文档</a>。</p>
+      </details>
+      <details>
+        <summary>如何选择版本？<svg class="icon plus" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></summary>
+        <p>社区版提供协议转换、路由和用量追踪等基础能力。如果需要专业版或企业版的授权、部署支持与功能清单，可以联系我们。</p>
+      </details>
+    </div>
+  </section>
+</main>
+<footer><a href="#home" class="brand"><img src="crosslink.png" width="50" height="50" alt="">CrossLink</a><span>© 2026 CrossLink 搭桥</span><a href="#home">返回顶部<svg class="icon down" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v18m-6-6 6 6 6-6"/></svg></a></footer>
+<dialog aria-labelledby="contact-title">
+  <button class="circle" aria-label="关闭"><svg class="icon close" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+  <div class="eyebrow">CrossLink</div>
+  <h2 id="contact-title">联系我们</h2>
+  <p>咨询产品部署、商业授权与企业支持</p>
+  <a class="textlink" href="mailto:contact@llm-gateway.dev">contact@llm-gateway.dev <svg class="icon up" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+</dialog>
+</body>
+</html>
