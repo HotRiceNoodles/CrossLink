@@ -176,7 +176,8 @@ func (p *AzureOpenAIProvider) StreamChat(ctx context.Context, req *domain.OpenAI
 	}
 	// Idle watchdog: a connected-but-silent upstream must not pin this
 	// goroutine and its connection forever. stopWatch fires on normal end.
-	var streamBody io.Reader = resp.Body
+	var streamBody io.ReadCloser // io.ReadCloser on purpose: reassigned to the watchdog wrapper below
+	streamBody = resp.Body
 	var stopWatch func()
 	var act *atomic.Int64
 	if idle := getStreamIdleTimeout(); idle > 0 {

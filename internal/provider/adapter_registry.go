@@ -289,6 +289,9 @@ func ValidateCommonExtraConfig(adapterType string, extraConfig []byte) error {
 		if err := ValidateAnthropicAPIVersion(extraConfig); err != nil {
 			return err
 		}
+		if err := ValidateAnthropicDefaultMaxTokens(extraConfig); err != nil {
+			return err
+		}
 	}
 	if err := ValidateHTTPTimeout(extraConfig); err != nil {
 		return err

@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -89,6 +91,7 @@ type AnthropicProvider struct {
 	samplingRules       bool // apiVersion is in anthropicAPIVersionsWithSamplingRules
 	samplingPassThrough bool // sampling_policy=pass: compatible endpoint, official semantics do NOT apply
 	samplingCompatStrip bool // extra_config.sampling_compat_strip
+	defaultMaxTokens    int  // extra_config.default_max_tokens; 0 = the built-in 4096
 	httpClient          *http.Client
 	streamClient        *http.Client
 }
@@ -102,6 +105,52 @@ type anthropicExtraConfig struct {
 	// (DeepSeek /anthropic, cloud shells) that never adopted the removal.
 	SamplingPolicy      string `json:"sampling_policy"`
 	SamplingCompatStrip bool   `json:"sampling_compat_strip"`
+	// DefaultMaxTokens replaces the built-in output limit for requests that
+	// name none (chat and Responses without max_tokens). Absent or 0 (the
+	// default) keeps domain.AnthropicDefaultMaxTokens. A json.Number, not an int:
+	// the admin form seeds untouched defaults into extra_config as quoted
+	// numbers, and one quoted value would fail the whole unmarshal and take
+	// every other setting of this config down with it.
+	DefaultMaxTokens json.Number `json:"default_max_tokens"`
+}
+
+// defaultMaxTokens is the configured default: 0 when none is (the built-in
+// limit then applies). A number or a numeric string is taken; a negative
+// value, a fraction and anything that is not a number are refused.
+func (cfg anthropicExtraConfig) defaultMaxTokens() (int, error) {
+	text := strings.TrimSpace(cfg.DefaultMaxTokens.String())
+	if text == "" || text == "0" {
+		return 0, nil
+	}
+	if n, err := strconv.Atoi(text); err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("anthropic default_max_tokens must not be negative, got %d", n)
+		}
+		return n, nil
+	}
+	if f, err := cfg.DefaultMaxTokens.Float64(); err == nil && f == math.Trunc(f) {
+		return int(f), nil // "512.0", "1e3": written as a number all the same
+	}
+	return 0, fmt.Errorf("anthropic default_max_tokens must be a whole number of tokens, got %q", text)
+}
+
+// ValidateAnthropicDefaultMaxTokens checks the default_max_tokens field of an
+// extra_config JSON: absent is valid, and a present value must be a whole,
+// non-negative number of tokens. It is meant to run BEFORE persisting
+// provider rows (admin CRUD, onboarding, import/seed), alongside
+// ValidateAnthropicAPIVersion: a value the adapter refuses must fail the
+// write, not be stored and then keep the provider from being built at the
+// next start.
+func ValidateAnthropicDefaultMaxTokens(extraConfig []byte) error {
+	if len(extraConfig) == 0 {
+		return nil
+	}
+	var cfg anthropicExtraConfig
+	if err := json.Unmarshal(extraConfig, &cfg); err != nil {
+		return fmt.Errorf("default_max_tokens: invalid extra_config JSON: %w", err)
+	}
+	_, err := cfg.defaultMaxTokens()
+	return err
 }
 
 // ValidateAnthropicAPIVersion checks the api_version field of an extra_config
@@ -151,11 +200,28 @@ func NewAnthropicProvider(name, baseURL, apiKey string, extraConfig []byte, time
 				return nil, fmt.Errorf("unsupported sampling_policy %q (supported: official, pass)", cfg.SamplingPolicy)
 			}
 			p.samplingCompatStrip = cfg.SamplingCompatStrip
+			defaultMaxTokens, err := cfg.defaultMaxTokens()
+			if err != nil {
+				return nil, err
+			}
+			p.defaultMaxTokens = defaultMaxTokens
 		}
 	}
 	p.samplingRules = anthropicAPIVersionsWithSamplingRules[p.apiVersion]
 
 	return p, nil
+}
+
+// applyDefaultMaxTokens is where the operator's default_max_tokens takes
+// effect: on the output limit of a request that named none. The reverse
+// translation fills the built-in limit in (the Anthropic wire requires one);
+// a request that states its own limit — max_tokens or max_completion_tokens
+// on chat, max_output_tokens on Responses — is sent as it asked.
+func (p *AnthropicProvider) applyDefaultMaxTokens(ar *domain.AnthropicRequest, req *domain.OpenAIRequest) {
+	if p.defaultMaxTokens <= 0 || req.MaxTokens != nil || req.MaxCompletionTokens != nil {
+		return
+	}
+	ar.MaxTokens = p.defaultMaxTokens
 }
 
 func (p *AnthropicProvider) Name() string { return p.name }
@@ -212,6 +278,7 @@ func (p *AnthropicProvider) Chat(ctx context.Context, req *domain.OpenAIRequest,
 	if err != nil {
 		return nil, fmt.Errorf("translate request: %w", err)
 	}
+	p.applyDefaultMaxTokens(anthropicReq, req)
 	if err := p.applyVersionSamplingRules(ctx, anthropicReq, req.InboundSamplingMeta); err != nil {
 		return nil, err
 	}
@@ -257,6 +324,7 @@ func (p *AnthropicProvider) StreamChat(ctx context.Context, req *domain.OpenAIRe
 	if err != nil {
 		return nil, fmt.Errorf("translate request: %w", err)
 	}
+	p.applyDefaultMaxTokens(anthropicReq, req)
 	if err := p.applyVersionSamplingRules(ctx, anthropicReq, req.InboundSamplingMeta); err != nil {
 		return nil, err
 	}
@@ -497,6 +565,14 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.Reader
 		if strings.HasPrefix(line, "data:") {
 			data := []byte(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 
+			// A stream framed with data: lines alone — no event: lines —
+			// carries each event's name in its payload. Read as no event at
+			// all, such a stream went by unread to its end: the client got an
+			// empty answer.
+			if eventType == "" {
+				eventType = anthropicPayloadType(data)
+			}
+
 			if eventType == "error" {
 				// Log only the mapped type and payload size — the frame is
 				// untrusted content and must not reach logs verbatim.
@@ -535,6 +611,18 @@ func (p *AnthropicProvider) readAnthropicSSE(ctx context.Context, body io.Reader
 	}
 }
 
+// anthropicPayloadType is the event name a Messages data payload carries in
+// its own "type" field — the only name a stream of bare data: lines has.
+func anthropicPayloadType(data []byte) string {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(data, &probe) != nil {
+		return ""
+	}
+	return probe.Type
+}
+
 func init() {
 	RegisterAdapter("anthropic", func(p *model.Provider, timeout time.Duration) (Provider, error) {
 		return NewAnthropicProvider(p.Name, p.BaseURL, p.APIKey, p.ExtraConfig, timeout)
@@ -561,6 +649,7 @@ func init() {
 					{Label: "pass（兼容端点：透传，不执行官方政策）", Value: "pass"},
 				},
 			},
+			{Name: "default_max_tokens", Type: "number", Label: "默认输出上限（max_tokens；客户端没写时用，留空 = 4096）", Placeholder: "4096"},
 			{Name: "http_timeout_seconds", Type: "number", Label: "HTTP 超时（秒，非流式，5–600）", Placeholder: "300", DefaultValue: "300"},
 			{Name: "record", Label: "录制响应（Mock 回放）", Type: "switch", DefaultValue: "false"},
 		},

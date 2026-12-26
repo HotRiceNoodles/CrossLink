@@ -23,10 +23,14 @@ import (
 // OpenAI-compatible upstreams that close the SSE stream without `data: [DONE]`
 // (observed in the wild from MiniMax): a clean EOF is reclassified as normal
 // completion ONLY when every choice that appeared carried an explicit
-// finish_reason, and no cancellation, read error, malformed chunk, or upstream
-// error frame was seen. Every other ending must NOT produce a synthesized
-// terminal chunk — the stream stays interrupted for the caller's graceful
-// degradation. Standard `data: [DONE]` behavior is unchanged.
+// finish_reason, and no cancellation, read error, or upstream error frame was
+// seen. Every other ending must NOT produce a synthesized terminal chunk — the
+// stream stays interrupted for the caller's graceful degradation. A malformed
+// chunk is skipped and does not decide the question: the stream ends as the
+// upstream ended it. Once every choice reported finish_reason the tail is
+// bounded (StreamTail): an upstream that sends no sentinel and holds the
+// connection is closed out as complete when the window passes. Standard
+// `data: [DONE]` behavior is unchanged.
 
 // newSSEServer serves the given raw SSE payload once per request and closes
 // the response cleanly (proper HTTP termination, no [DONE] unless the payload
@@ -36,7 +40,7 @@ func newSSEServer(t *testing.T, payload string) *httptest.Server {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		flusher := w.(http.Flusher)
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.Write([]byte(payload))
+		_, _ = w.Write([]byte(payload))
 		flusher.Flush()
 	}))
 	t.Cleanup(server.Close)
@@ -173,12 +177,15 @@ func TestReadSSEStream_NoDONE_MultiChoice(t *testing.T) {
 	})
 }
 
-func TestReadSSEStream_MalformedThenDONE_NoTerminal(t *testing.T) {
+func TestReadSSEStream_MalformedThenDONE_Terminal(t *testing.T) {
+	// One unparseable frame is skipped; the upstream went on to end the stream
+	// itself, and that — not the skipped frame — is what the client is told.
 	payload := chunkLine(contentHi) + chunkLine(finishChunk("stop")) +
 		"data: {not-json\n\n" + "data: [DONE]\n\n"
 	chunks := collectChunks(t, streamFrom(t, newSSEServer(t, payload).URL, 1))
-	assert.Equal(t, 0, doneCount(chunks),
-		"a [DONE] sentinel after a malformed chunk must not launder the stream into success")
+	assert.Equal(t, 1, doneCount(chunks),
+		"a malformed chunk before the sentinel does not turn a completed stream into an interruption")
+	assert.Equal(t, "Hi", chunks[0].Chunk.Choices[0].Delta.Content, "the content around the skipped frame is intact")
 }
 
 func TestReadSSEStream_UpstreamErrorThenDONE_NoTerminal(t *testing.T) {
@@ -219,7 +226,7 @@ func TestReadSSEStream_MalformedPayloadBodyNotLogged(t *testing.T) {
 		"data: {\"choices\":" + secret + "\n\n" + // fails to unmarshal as OpenAIChunk
 		chunkLine(finishChunk("stop"))
 	chunks := collectChunks(t, streamFrom(t, newSSEServer(t, payload).URL, 1))
-	assert.Equal(t, 0, doneCount(chunks))
+	assert.Equal(t, 1, doneCount(chunks), "the skipped frame leaves the clean EOF after finish_reason a completion")
 
 	logged := buf.String()
 	assert.Contains(t, logged, "skipped malformed SSE chunk", "the malformed chunk must still be logged")
@@ -382,10 +389,172 @@ func TestReadSSEStream_EmptyStream_NoTerminal(t *testing.T) {
 	assert.Equal(t, 0, doneCount(chunks))
 }
 
-func TestReadSSEStream_MalformedChunk_NoTerminal(t *testing.T) {
+func TestReadSSEStream_MalformedChunk_EOFAfterFinish_Terminal(t *testing.T) {
 	payload := chunkLine(contentHi) + "data: {not-json\n\n" + chunkLine(finishChunk("stop"))
 	chunks := collectChunks(t, streamFrom(t, newSSEServer(t, payload).URL, 1))
-	assert.Equal(t, 0, doneCount(chunks), "any malformed SSE chunk keeps the EOF classified as interrupted")
+	assert.Equal(t, 1, doneCount(chunks), "a malformed chunk keeps the clean EOF after finish_reason a completion")
+}
+
+func TestReadSSEStream_MalformedChunk_NoFinish_NoTerminal(t *testing.T) {
+	// The skipped frame is not what makes this one an interruption: the
+	// upstream ended without a finish_reason.
+	payload := chunkLine(contentHi) + "data: {not-json\n\n"
+	chunks := collectChunks(t, streamFrom(t, newSSEServer(t, payload).URL, 1))
+	assert.Equal(t, 0, doneCount(chunks), "EOF without any finish_reason stays an interruption")
+}
+
+// holdOpenServer serves payload and then keeps the response open — no
+// sentinel, no close — until the test ends.
+func holdOpenServer(t *testing.T, payload string, onRelease func()) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(payload))
+		flusher.Flush()
+		<-release
+		if onRelease != nil {
+			onRelease()
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+	return server
+}
+
+// shortTail makes the tail window short for one test and restores it after.
+func shortTail(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := StreamTailTimeout()
+	SetStreamTailTimeout(d)
+	t.Cleanup(func() { SetStreamTailTimeout(prev) })
+}
+
+func TestReadSSEStream_FinishThenHold_TailEndsStream(t *testing.T) {
+	shortTail(t, 150*time.Millisecond)
+	started := time.Now()
+	server := holdOpenServer(t, chunkLine(contentHi)+chunkLine(finishChunk("stop")), nil)
+
+	chunks := collectChunks(t, streamFrom(t, server.URL, 1))
+
+	assert.Less(t, time.Since(started), 3*time.Second, "a held-open stream must not wait for the idle watchdog")
+	require.NotEmpty(t, chunks)
+	assert.True(t, chunks[len(chunks)-1].Done, "the stream is complete once every choice reported finish_reason")
+	assert.Equal(t, 1, doneCount(chunks), "terminal must be synthesized exactly once")
+}
+
+func TestReadSSEStream_FinishThenLateUsageTailWhileHeld_ForwardedThenTerminal(t *testing.T) {
+	// The usage chunk trails the finish_reason chunk but arrives inside the
+	// window: forwarded, and the stream is closed out as complete after it.
+	shortTail(t, 700*time.Millisecond)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(chunkLine(contentHi) + chunkLine(finishChunk("stop"))))
+		flusher.Flush()
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte(chunkLine(`{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}`)))
+		flusher.Flush()
+		<-release
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+
+	chunks := collectChunks(t, streamFrom(t, server.URL, 1))
+
+	require.GreaterOrEqual(t, len(chunks), 4)
+	assert.Equal(t, 7, chunks[2].Chunk.Usage.CompletionTokens, "a usage chunk inside the window is still forwarded")
+	assert.True(t, chunks[3].Done)
+	assert.Equal(t, 1, doneCount(chunks))
+}
+
+func TestReadSSEStream_UnfinishedChoiceThenHold_NoTail(t *testing.T) {
+	// n=2, choice 1 never reports finish_reason: the stream has not said its
+	// last word, and nothing but the idle watchdog or the client ends it.
+	shortTail(t, 150*time.Millisecond)
+	choice := func(idx int, content, finish string) string {
+		fin := "null"
+		if finish != "" {
+			fin = fmt.Sprintf("%q", finish)
+		}
+		return fmt.Sprintf(`{"id":"c1","model":"m","choices":[{"index":%d,"delta":{"content":%q},"finish_reason":%s}]}`, idx, content, fin)
+	}
+	server := holdOpenServer(t, chunkLine(choice(0, "a", ""))+chunkLine(choice(1, "b", ""))+
+		chunkLine(choice(0, "", "stop")), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := NewOpenAICompatible("mockup", server.URL, 10*time.Second)
+	n := 2
+	ch, err := p.StreamChat(ctx, &domain.OpenAIRequest{Model: "m", Stream: true, N: &n}, "key")
+	require.NoError(t, err)
+
+	select {
+	case c := <-ch:
+		if c.Done {
+			t.Fatal("a choice without finish_reason means the tail must not end the stream")
+		}
+	case <-time.After(900 * time.Millisecond):
+		t.Fatal("the content chunks must arrive")
+	}
+	deadline := time.After(900 * time.Millisecond)
+	for {
+		select {
+		case c, ok := <-ch:
+			if !ok {
+				t.Fatal("the stream ended on its own: the tail cut a stream that was not finished")
+			}
+			assert.False(t, c.Done, "no terminal for a stream with an unfinished choice")
+		case <-deadline:
+			cancel() // the client leaves; that, not the tail, is what ends it
+			for range ch {
+			}
+			return
+		}
+	}
+}
+
+func TestReadSSEStream_NoFinishThenHold_NoTail(t *testing.T) {
+	// Content but no finish_reason at all: same as an unfinished choice.
+	shortTail(t, 150*time.Millisecond)
+	server := holdOpenServer(t, chunkLine(roleChunk)+chunkLine(contentHi), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := NewOpenAICompatible("mockup", server.URL, 10*time.Second)
+	ch, err := p.StreamChat(ctx, &domain.OpenAIRequest{Model: "m", Stream: true}, "key")
+	require.NoError(t, err)
+
+	deadline := time.After(900 * time.Millisecond)
+	for {
+		select {
+		case c, ok := <-ch:
+			if !ok {
+				t.Fatal("the stream ended on its own: the tail must not arm before finish_reason")
+			}
+			assert.False(t, c.Done, "no terminal for a stream that reported no finish_reason")
+		case <-deadline:
+			cancel()
+			for range ch {
+			}
+			return
+		}
+	}
+}
+
+func TestReadSSEStream_MalformedThenFinishThenHold_TailEndsStream(t *testing.T) {
+	// The skipped frame changes nothing here either: the choices finished, so
+	// the held-open stream is the complete one it is.
+	shortTail(t, 150*time.Millisecond)
+	server := holdOpenServer(t, chunkLine(contentHi)+"data: {not-json\n\n"+chunkLine(finishChunk("stop")), nil)
+
+	started := time.Now()
+	chunks := collectChunks(t, streamFrom(t, server.URL, 1))
+
+	assert.Less(t, time.Since(started), 3*time.Second, "a held-open stream must not wait for the idle watchdog")
+	assert.Equal(t, 1, doneCount(chunks))
 }
 
 func TestReadSSEStream_ToolCallFragmentsIntact_NoDONE(t *testing.T) {

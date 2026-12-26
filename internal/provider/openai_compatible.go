@@ -86,6 +86,8 @@ func marshalChatBodyWithExtensions(ctx context.Context, providerName string, req
 	// top_k rides the internal request only; the wire has no form for it
 	// unless the route forwards it (auditUntranslatableKnown knows).
 	auditUntranslatableKnown(ctx, req, providerName, false, true)
+	// The wire takes four stop sequences; a Messages request may carry more.
+	req = capStopSequences(ctx, req, providerName)
 	body, _ := json.Marshal(req)
 	ext := req.Extensions
 	if ext == nil {
@@ -296,7 +298,8 @@ func (p *OpenAICompatibleProvider) StreamChat(ctx context.Context, req *domain.O
 	}
 	// Idle watchdog: a connected-but-silent upstream must not pin this
 	// goroutine and its connection forever. stopWatch fires on normal end.
-	var streamBody io.Reader = resp.Body
+	var streamBody io.ReadCloser // io.ReadCloser on purpose: reassigned to the watchdog wrapper below
+	streamBody = resp.Body
 	var stopWatch func()
 	var act *atomic.Int64
 	if idle := getStreamIdleTimeout(); idle > 0 {
@@ -416,8 +419,10 @@ func classifyUpstreamErrorType(raw string) string {
 
 // readSSEStream relays upstream SSE lines as chunks. activity (optional,
 // from the idle watchdog) is refreshed while sends block on a full channel so
-// consumer backpressure is not misread as upstream silence.
-func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChunk, expectedChoices int, activity *atomic.Int64) {
+// consumer backpressure is not misread as upstream silence. body is the
+// upstream's response body: the tail closes it once the stream's last word
+// arrived and the upstream holds it past the window.
+func readSSEStream(ctx context.Context, body io.ReadCloser, ch chan<- domain.SSEChunk, expectedChoices int, activity *atomic.Int64) {
 	buf := pool.GetScannerBuffer()
 	defer pool.PutScannerBuffer(buf)
 
@@ -428,22 +433,45 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 	// after the final finish_reason chunk without the `data: [DONE]` sentinel.
 	// A clean EOF is only reclassified as normal completion when EVERY choice
 	// the request expected (n, default 1) reported an explicit finish_reason,
-	// and no cancellation, read error, malformed chunk, or upstream error
-	// frame was seen; anything else stays a mid-stream interruption for the
-	// caller's graceful degradation. Malformed/error frames poison the stream
-	// even when a later [DONE] arrives — a sentinel must not launder a suspect
-	// stream into success. Usage-tail chunks after finish_reason are still
-	// forwarded: the synthesized terminal is emitted only after the stream has
-	// ended.
+	// and no cancellation, read error, or upstream error frame was seen;
+	// anything else stays a mid-stream interruption for the caller's graceful
+	// degradation. An upstream error frame poisons the stream even when a
+	// later [DONE] arrives — a sentinel must not launder a stream the upstream
+	// itself reported as failed into success. A malformed chunk does not: it
+	// is skipped and the stream ends as the upstream ended it — one unparseable
+	// frame used to turn a stream that went on to [DONE] into an interruption,
+	// and a complete answer into an error for the client.
+	//
+	// Once every expected choice reported finish_reason the stream has said
+	// its last word; what may still follow is a usage chunk and the sentinel.
+	// The tail window (StreamTail) bounds that wait for an upstream that sends
+	// neither and holds the connection open. Usage-tail chunks are still
+	// forwarded: the synthesized terminal is emitted only once the stream
+	// ended — by the upstream, or by the tail.
 	choiceSeen := make(map[int]bool)
 	choiceFinished := make(map[int]bool)
-	sawParseError := false
 	sawUpstreamError := false
 	// sent: something has reached the consumer already. Until then the stream
 	// is still waiting to show what it is, and an error frame is the stream's
 	// failure — handed on as SSEChunk.Err for the fallback engine to act on,
 	// not as a chunk with nothing in it.
 	sent := false
+	// allFinished: every choice the request expected reported an explicit
+	// finish_reason. An upstream that only served choice 0 of an n=2 request
+	// did NOT complete the stream.
+	allFinished := func() bool {
+		if len(choiceFinished) != len(choiceSeen) {
+			return false
+		}
+		for i := 0; i < expectedChoices; i++ {
+			if !choiceFinished[i] {
+				return false
+			}
+		}
+		return true
+	}
+	tail := NewStreamTail(body)
+	defer tail.Stop()
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -459,12 +487,11 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 
 			if data == "[DONE]" {
-				if sawParseError || sawUpstreamError {
+				if sawUpstreamError {
 					// A sentinel must not launder a stream that already showed
-					// malformed chunks or an upstream error frame into a
-					// clean completion — stay interrupted.
-					slog.Warn("terminal [DONE] ignored after malformed/error frames in stream",
-						"saw_parse_error", sawParseError, "saw_upstream_error", sawUpstreamError)
+					// an upstream error frame into a clean completion — stay
+					// interrupted.
+					slog.Warn("terminal [DONE] ignored after an upstream error frame in stream")
 					return
 				}
 				sendSSEChunkActivity(ctx, ch, domain.SSEChunk{Done: true}, activity)
@@ -476,7 +503,6 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 				// Log the failure and the payload SIZE only — the raw payload
 				// is untrusted content and must never reach logs.
 				slog.Debug("skipped malformed SSE chunk", "error", err, "payload_bytes", len(data))
-				sawParseError = true
 				continue
 			}
 			// Some upstreams attach the error alongside choices; such a frame
@@ -506,29 +532,22 @@ func readSSEStream(ctx context.Context, body io.Reader, ch chan<- domain.SSEChun
 				return
 			}
 			sent = true
+			if allFinished() {
+				tail.Arm()
+			}
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
+	// A read error is the stream's, unless the tail closed the body itself.
+	if err := scanner.Err(); err != nil && !tail.Lapsed() {
 		slog.Warn("SSE stream read error", "error", err)
 		return
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	if sawParseError || sawUpstreamError || expectedChoices < 1 {
+	if sawUpstreamError || expectedChoices < 1 || !allFinished() {
 		return
-	}
-	if len(choiceFinished) != len(choiceSeen) {
-		return
-	}
-	// Every choice the request expected must have reported an explicit
-	// finish_reason: an upstream that only served choice 0 of an n=2 request
-	// did NOT complete the stream.
-	for i := 0; i < expectedChoices; i++ {
-		if !choiceFinished[i] {
-			return
-		}
 	}
 	slog.Info("upstream stream ended without [DONE] after all choices reported finish_reason; synthesizing terminal")
 	sendSSEChunkActivity(ctx, ch, domain.SSEChunk{Done: true}, activity)
