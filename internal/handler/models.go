@@ -24,6 +24,9 @@ func NewModelsHandler(db *gorm.DB) *ModelsHandler {
 }
 
 func (h *ModelsHandler) ListModels(c *gin.Context) {
+	// Listing models asks no model anything: like every other request that
+	// reaches no upstream, it does not consume the key's call limit.
+	c.Set("skip_call_count", true)
 	var rows []struct {
 		ModelName string
 		Modality  string
