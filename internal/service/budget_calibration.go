@@ -1270,24 +1270,32 @@ func (s *BudgetCalibrationService) migrateOrCheckInvariant(ctx context.Context, 
 	return nil
 }
 
+// periodBoundaries is the period PeriodKey names, as the half-open range of
+// instants it covers — cut in the same zone, so the sum the calibration
+// takes of it belongs on the counter that carries the key.
 func periodBoundaries(period string) (start, end time.Time) {
-	now := time.Now().UTC()
+	return periodBoundariesIn(period, time.Now(), statsLocation())
+}
+
+// periodBoundariesIn is periodBoundaries for a given instant in a given zone.
+func periodBoundariesIn(period string, now time.Time, loc *time.Location) (start, end time.Time) {
+	now = now.In(loc)
 	switch period {
 	case "daily":
-		start = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		start = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 		end = start.AddDate(0, 0, 1)
 	case "weekly":
 		weekday := int(now.Weekday())
 		if weekday == 0 {
 			weekday = 7
 		}
-		start = time.Date(now.Year(), now.Month(), now.Day()-weekday+1, 0, 0, 0, 0, time.UTC)
+		start = time.Date(now.Year(), now.Month(), now.Day()-weekday+1, 0, 0, 0, 0, loc)
 		end = start.AddDate(0, 0, 7)
 	case "monthly":
-		start = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		start = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 		end = start.AddDate(0, 1, 0)
 	default:
-		start = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		start = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
 		end = start.AddDate(0, 1, 0)
 	}
 	return

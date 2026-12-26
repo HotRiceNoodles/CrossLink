@@ -1049,8 +1049,15 @@ func (s *BudgetService) ReapExpiredReservations(ctx context.Context, now time.Ti
 	}
 }
 
+// PeriodKey is the period a budget limit is counted in, cut in the
+// statistics timezone (stats_location.go).
 func PeriodKey(period string) string {
-	now := time.Now().UTC()
+	return periodKeyIn(period, time.Now(), statsLocation())
+}
+
+// periodKeyIn is PeriodKey for a given instant in a given zone.
+func periodKeyIn(period string, now time.Time, loc *time.Location) string {
+	now = now.In(loc)
 	switch period {
 	case "daily":
 		return now.Format("2006-01-02")
