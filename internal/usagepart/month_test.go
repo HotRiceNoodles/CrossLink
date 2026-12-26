@@ -9,24 +9,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A UTC calendar month, named and bounded the way the partitions are.
+// A calendar month, named the way its partition is. Where it starts is the
+// calendar's say (TestCalendar, against PostgreSQL).
 func TestMonth(t *testing.T) {
 	t.Parallel()
-	m := MonthOf(time.Date(2026, time.December, 23, 12, 0, 0, 0, time.UTC))
+	m := Month{Year: 2026, Month: time.December}
 	assert.Equal(t, "usage_logs_2026_12", m.Partition())
-	assert.Equal(t, "2026-12-01 00:00:00 +0000 UTC", m.String())
-	assert.Equal(t, "2027-01-01 00:00:00 +0000 UTC", m.End().String())
 	assert.Equal(t, "usage_logs_2027_02", m.Add(2).Partition())
 	assert.Equal(t, "usage_logs_2025_11", m.Add(-13).Partition())
-
-	// Cut in UTC whatever zone the instant came in: half past midnight on the
-	// first in Shanghai is still the month before in UTC.
-	shanghai := time.FixedZone("CST", 8*3600)
-	assert.Equal(t, "usage_logs_2026_12", MonthOf(time.Date(2027, time.January, 1, 0, 30, 0, 0, shanghai)).Partition())
+	assert.Equal(t, m, m.Add(12).Add(-12), "a year either way")
+	assert.True(t, m.Before(m.Add(1)))
+	assert.True(t, m.After(m.Add(-1)))
+	assert.False(t, m.Before(m))
 
 	back, ok := monthPartitionOf("usage_logs_2027_03")
 	require.True(t, ok)
-	assert.Equal(t, "2027-03-01 00:00:00 +0000 UTC", back.String())
+	assert.Equal(t, Month{Year: 2027, Month: time.March}, back)
 	for _, name := range []string{
 		"", "usage_logs_default", "usage_logs_2027_3", "usage_logs_27_03",
 		"usage_logs_2027_13", "usage_logs_2027_00", "mcp_tool_call_logs_2027_03", "usage_logs_2027_03_copy",
@@ -39,28 +37,22 @@ func TestMonth(t *testing.T) {
 // The oldest month a conversion makes ready, and the newest.
 func TestMonthsFor(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, time.December, 23, 12, 0, 0, 0, time.UTC)
+	now := Month{Year: 2026, Month: time.December}
 
 	// No rows: what the renewal keeps.
-	first, last := monthsFor(extent{}, now)
+	first, last := monthsFor(Month{}, Month{}, now)
 	assert.Equal(t, "usage_logs_2026_11", first.Partition())
 	assert.Equal(t, "usage_logs_2027_06", last.Partition())
 
 	// Old rows reach back to their own month; future rows get three months
 	// past theirs.
-	first, last = monthsFor(extent{
-		from:  time.Date(2025, time.February, 7, 0, 0, 0, 0, time.UTC),
-		until: time.Date(2027, time.May, 9, 0, 0, 0, 0, time.UTC),
-	}, now)
+	first, last = monthsFor(Month{Year: 2025, Month: time.February}, Month{Year: 2027, Month: time.May}, now)
 	assert.Equal(t, "usage_logs_2025_02", first.Partition())
 	assert.Equal(t, "usage_logs_2027_08", last.Partition())
 
 	// A row stamped decades away by a broken clock does not become thousands
 	// of empty partitions: twenty years back and ahead is the limit.
-	first, last = monthsFor(extent{
-		from:  time.Date(1900, time.January, 1, 0, 0, 0, 0, time.UTC),
-		until: time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC),
-	}, now)
+	first, last = monthsFor(Month{Year: 1900, Month: time.January}, Month{Year: 9999, Month: time.December}, now)
 	assert.Equal(t, "usage_logs_2006_12", first.Partition())
 	assert.Equal(t, "usage_logs_2046_12", last.Partition())
 	assert.Len(t, monthsBetween(first, last), 2*monthsLimit+1)

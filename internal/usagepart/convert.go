@@ -35,12 +35,13 @@ type ConvertReport struct {
 	Layout      Layout    // as found
 	AlreadyDone bool      // usage_logs was partitioned and nothing was left to copy
 	Swapped     bool      // this run replaced the plain table with the partitioned one
-	Rows        int64     // rows the plain table held; an estimate for a large table on a dry run
+	Rows        int64     // rows the table the copy reads held: the plain usage_logs, or usage_logs_legacy on a resumed conversion (an estimate for a large table on a dry run)
 	From        time.Time // created_at of its oldest row; zero when there are none
 	Until       time.Time // created_at of its newest row
 	Copied      int64     // rows this run moved
 	LegacyKept  bool      // usage_logs_legacy is still there
 	Months      []Month   // month partitions that exist afterwards
+	Zone        string    // the time zone its months are cut in: the session's for a plain table
 }
 
 const (
@@ -82,7 +83,11 @@ var (
 // Nothing about the table's columns is spelled out here: the old table's
 // indexes and foreign keys are read from the catalog and rebuilt on the new
 // one under their own names, so a later migration may change them freely.
-// The layout is the one migration 150 builds; a test compares the two.
+// The layout is the one migration 150 builds; a test compares the two. The
+// months are cut in the session's time zone — the statistics zone, for the
+// gateway's configuration — and the zone is written down with them; the
+// migration, which runs before that zone is chosen, cuts them in UTC until
+// the first renewal re-cuts them.
 //
 // Usage logs may keep being written while the conversion runs. A binary from
 // before the table was partitioned cannot write to it afterwards: it names
@@ -111,22 +116,44 @@ func Convert(ctx context.Context, db *gorm.DB, opt ConvertOptions) (ConvertRepor
 	}
 
 	now := time.Now()
+	// A plain table gets its months in the session's time zone; a partitioned
+	// one keeps the zone its months were cut in.
+	zone, err := SessionZone(ctx, db)
+	if err != nil {
+		return rep, err
+	}
+	if layout.Partitioned {
+		if recorded, ok, err := PartitionZone(ctx, db); err != nil {
+			return rep, err
+		} else if ok {
+			zone = recorded
+		}
+	}
+	rep.Zone = zone
+	cal := calendarOf(db, zone)
+
 	var ext extent
 	if !layout.Partitioned {
 		if ext, err = extentOf(ctx, db, Table); err != nil {
 			return rep, err
 		}
 		rep.Rows, rep.From, rep.Until = ext.rows, ext.from, ext.until
+		months, err := monthsAround(ctx, cal, ext, now)
+		if err != nil {
+			return rep, err
+		}
 		if opt.DryRun {
-			first, last := monthsFor(ext, now)
-			rep.Months = monthsBetween(first, last)
+			rep.Months = monthsBetween(months[0], months[1])
 			return rep, nil
 		}
-		if err := swap(ctx, db, ext, now); err != nil {
+		if err := swap(ctx, db, cal, months[0], months[1]); err != nil {
 			return rep, err
 		}
 		rep.Swapped = true
-	} else if opt.DryRun {
+	} else {
+		// Partitioned, with the old table still there: a conversion stopped
+		// halfway, or finished and the operator kept it. What the old table
+		// holds is reported the same way whether this run only looks or copies.
 		if ext, err = extentOf(ctx, db, LegacyTable); err != nil {
 			return rep, err
 		}
@@ -134,7 +161,9 @@ func Convert(ctx context.Context, db *gorm.DB, opt ConvertOptions) (ConvertRepor
 		if rep.Months, err = Months(ctx, db); err != nil {
 			return rep, err
 		}
-		return rep, nil
+		if opt.DryRun {
+			return rep, nil
+		}
 	}
 
 	rep.Copied, err = copyLegacy(ctx, db, opt)
@@ -198,34 +227,50 @@ func extentOf(ctx context.Context, db *gorm.DB, table string) (extent, error) {
 // go to the default partition.
 const monthsLimit = 240
 
-// monthsFor is the range of months a conversion makes ready: the months the
-// rows span, three beyond the newest of them, and what the renewal keeps.
-func monthsFor(ext extent, now time.Time) (first, last Month) {
-	first, last = MonthOf(now).Add(-1), MonthOf(now).Add(monthsAhead)
-	if ext.from.IsZero() {
-		return first, last
+// monthsAround is the range of months a conversion of a table with the extent
+// ext makes ready around now: first and last. It asks cal what months the
+// rows and now fall in.
+func monthsAround(ctx context.Context, cal *Calendar, ext extent, now time.Time) ([2]Month, error) {
+	var rangeOf [2]Month
+	current, err := cal.Of(ctx, now)
+	if err != nil {
+		return rangeOf, err
 	}
-	if oldest := MonthOf(ext.from); oldest.Before(first.Time) {
+	var oldest, newest Month
+	if !ext.from.IsZero() {
+		if oldest, err = cal.Of(ctx, ext.from); err != nil {
+			return rangeOf, err
+		}
+	}
+	if !ext.until.IsZero() {
+		if newest, err = cal.Of(ctx, ext.until); err != nil {
+			return rangeOf, err
+		}
+	}
+	rangeOf[0], rangeOf[1] = monthsFor(oldest, newest, current)
+	return rangeOf, nil
+}
+
+// monthsFor is the range of months a conversion makes ready: the months the
+// rows span — oldest and newest are zero when there are none — three beyond
+// the newest of them, and what the renewal keeps.
+func monthsFor(oldest, newest, now Month) (first, last Month) {
+	first, last = now.Add(-1), now.Add(monthsAhead)
+	if oldest != (Month{}) && oldest.Before(first) {
 		first = oldest
 	}
-	if newest := MonthOf(ext.until).Add(3); newest.After(last.Time) {
-		last = newest
+	if newest != (Month{}) {
+		if beyond := newest.Add(3); beyond.After(last) {
+			last = beyond
+		}
 	}
-	if bound := MonthOf(now).Add(-monthsLimit); first.Before(bound.Time) {
+	if bound := now.Add(-monthsLimit); first.Before(bound) {
 		first = bound
 	}
-	if bound := MonthOf(now).Add(monthsLimit); last.After(bound.Time) {
+	if bound := now.Add(monthsLimit); last.After(bound) {
 		last = bound
 	}
 	return first, last
-}
-
-func monthsBetween(first, last Month) []Month {
-	months := []Month{}
-	for m := first; !m.After(last.Time); m = m.Add(1) {
-		months = append(months, m)
-	}
-	return months
 }
 
 // object is a named index or foreign key of a table, with the statement that
@@ -306,7 +351,7 @@ func legacyName(name string) string {
 // stays as usage_logs_legacy for the copy, with its indexes and constraints
 // under legacy names. The transaction holds an exclusive lock on usage_logs,
 // so it is kept to statements on an empty table — all of them instant.
-func swap(ctx context.Context, db *gorm.DB, ext extent, now time.Time) error {
+func swap(ctx context.Context, db *gorm.DB, cal *Calendar, first, last Month) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec(fmt.Sprintf("SET LOCAL lock_timeout = '%ds'", int(lockTimeout/time.Second))).Error; err != nil {
 			return err
@@ -360,8 +405,11 @@ func swap(ctx context.Context, db *gorm.DB, ext extent, now time.Time) error {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}
 		}
-		first, last := monthsFor(ext, now)
-		return EnsureMonths(ctx, tx, first, last)
+		// The months, and the zone they are cut in, land with the table.
+		if err := calendarOf(tx, cal.zone).Ensure(ctx, first, last); err != nil {
+			return err
+		}
+		return recordZone(tx, cal.zone)
 	})
 }
 

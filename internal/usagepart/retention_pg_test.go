@@ -22,9 +22,10 @@ import (
 )
 
 var (
-	june2025      = MonthOf(time.Date(2025, time.June, 1, 0, 0, 0, 0, time.UTC))
-	july2025      = MonthOf(time.Date(2025, time.July, 1, 0, 0, 0, 0, time.UTC))
-	august2026    = MonthOf(time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC))
+	june2025      = Month{Year: 2025, Month: time.June}
+	july2025      = Month{Year: 2025, Month: time.July}
+	august2026    = Month{Year: 2026, Month: time.August}
+	december2026  = Month{Year: 2026, Month: time.December}
 	retentionNow  = time.Date(2026, time.December, 23, 12, 0, 0, 0, time.UTC)
 	retentionDays = 120 // puts the cutoff on 2026-08-25 12:00
 )
@@ -38,8 +39,8 @@ func withOldMonths(t *testing.T) *gorm.DB {
 	db := dialecttest.PG(t).DB
 	// The month of retentionNow too: the migration's months follow the real
 	// clock, which will have moved on.
-	for _, m := range []Month{june2025, july2025, august2026, MonthOf(retentionNow)} {
-		require.NoError(t, EnsureMonths(t.Context(), db, m, m))
+	for _, m := range []Month{june2025, july2025, august2026, december2026} {
+		require.NoError(t, inUTC(t, db).Ensure(t.Context(), m, m))
 	}
 	for _, at := range []time.Time{
 		time.Date(2025, time.June, 15, 10, 0, 0, 0, time.UTC),
@@ -92,7 +93,7 @@ func TestEnforceRetention_ExportsThenDrops(t *testing.T) {
 	assert.Contains(t, names, DefaultPartition)
 	var where []string
 	require.NoError(t, db.Raw("SELECT tableoid::regclass::text FROM usage_logs ORDER BY created_at").Scan(&where).Error)
-	assert.Equal(t, []string{august2026.Partition(), MonthOf(retentionNow).Partition()}, where)
+	assert.Equal(t, []string{august2026.Partition(), december2026.Partition()}, where)
 
 	// Again: nothing is left to drop, and the copies are left alone.
 	rep, err = EnforceRetention(t.Context(), db, retentionNow, retentionDays, exportDir)
@@ -106,7 +107,7 @@ func TestEnforceRetention_ExportsThenDrops(t *testing.T) {
 // An empty month goes too — its copy holds the header alone.
 func TestEnforceRetention_DropsAnEmptyMonth(t *testing.T) {
 	db := dialecttest.PG(t).DB
-	require.NoError(t, EnsureMonths(t.Context(), db, june2025, june2025))
+	require.NoError(t, inUTC(t, db).Ensure(t.Context(), june2025, june2025))
 
 	rep, err := EnforceRetention(t.Context(), db, retentionNow, retentionDays, t.TempDir())
 	require.NoError(t, err)
@@ -208,7 +209,7 @@ func TestEnforceRetention_Guards(t *testing.T) {
 // retention, and goes.
 func TestEnforceRetention_AMonthEndingOnTheCutoffIsOld(t *testing.T) {
 	db := dialecttest.PG(t).DB
-	require.NoError(t, EnsureMonths(t.Context(), db, august2026, august2026))
+	require.NoError(t, inUTC(t, db).Ensure(t.Context(), august2026, august2026))
 	insertUsageAt(t, db, "2026-08-31T23:59:59Z")
 	// Midnight on December 23 minus 113 days is September 1: August's end.
 	midnight := time.Date(2026, time.December, 23, 0, 0, 0, 0, time.UTC)
@@ -219,11 +220,39 @@ func TestEnforceRetention_AMonthEndingOnTheCutoffIsOld(t *testing.T) {
 
 	// A day more keeps it: the cutoff is then August 31, inside the month.
 	db = dialecttest.PG(t).DB
-	require.NoError(t, EnsureMonths(t.Context(), db, august2026, august2026))
+	require.NoError(t, inUTC(t, db).Ensure(t.Context(), august2026, august2026))
 	insertUsageAt(t, db, "2026-08-31T23:59:59Z")
 	rep, err = EnforceRetention(t.Context(), db, midnight, 114, t.TempDir())
 	require.NoError(t, err)
 	assert.Empty(t, rep.Dropped)
+}
+
+// What makes a month old is where its bounds say it ends — the end of the
+// month in the zone it was cut in — not where the month of its name ends in
+// UTC. March in Shanghai is over at 16:00 UTC on March 31, a month of UTC
+// only at midnight; a cutoff between the two drops the one and would keep
+// the other.
+func TestEnforceRetention_GoesByTheBoundsNotTheName(t *testing.T) {
+	db := dialecttest.PG(t).DB
+	// The month is cut, and its row written, by a session in Shanghai; the
+	// export reads the partition over a connection of its own, so this is
+	// committed first.
+	shanghai := inZone(t, db, "Asia/Shanghai")
+	cal := calendarOf(shanghai, "Asia/Shanghai")
+	march := Month{Year: 2026, Month: time.March}
+	require.NoError(t, cal.Ensure(t.Context(), march, march))
+	end, err := cal.End(t.Context(), march)
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, time.March, 31, 16, 0, 0, 0, time.UTC), end)
+	insertUsageAt(t, shanghai, end.Add(-time.Second).Format(time.RFC3339Nano))
+	require.NoError(t, shanghai.Commit().Error)
+
+	// The cutoff: four hours after the month ended in Shanghai, four before
+	// it would have in UTC.
+	cutoff := end.Add(4 * time.Hour)
+	rep, err := EnforceRetention(t.Context(), inZone(t, db, "Asia/Shanghai"), cutoff.AddDate(0, 0, 90), 90, t.TempDir())
+	require.NoError(t, err)
+	assert.Equal(t, []string{march.Partition()}, droppedNames(rep))
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -265,7 +294,7 @@ func TestEnforceRetention_AnExportLoadsBack(t *testing.T) {
 
 	// The months need their partitions again: the rows go where they went
 	// before, not into the default partition.
-	require.NoError(t, EnsureMonths(t.Context(), db, june2025, july2025))
+	require.NoError(t, inUTC(t, db).Ensure(t.Context(), june2025, july2025))
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	conn, err := sqlDB.Conn(t.Context())

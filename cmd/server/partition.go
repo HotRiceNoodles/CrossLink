@@ -33,6 +33,8 @@ import (
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/dialect"
 	"github.com/crosslink/internal/usagepart"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 const partitionUsageFlag = "-partition-usage-logs"
@@ -65,7 +67,9 @@ func runPartitionUsageLogs(opt usagepart.ConvertOptions, out io.Writer) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 	// A conversion counts and copies the whole table: every statement here
-	// may run long, so it opens its pool without the statement cap.
+	// may run long, so it opens its pool without the statement cap. It runs
+	// in the statistics time zone like the server's own connections: the
+	// months it cuts are that zone's months.
 	dia, err := dialect.NewUncapped(dialect.DBConfig{
 		Driver:          cfg.Database.Driver,
 		Host:            cfg.Database.Host,
@@ -74,6 +78,7 @@ func runPartitionUsageLogs(opt usagepart.ConvertOptions, out io.Writer) error {
 		Password:        cfg.Database.Password,
 		DBName:          cfg.Database.DBName,
 		SSLMode:         cfg.Database.SSLMode,
+		Timezone:        effectiveStatsTimezone(cfg),
 		MaxOpenConns:    1,
 		MaxIdleConns:    1,
 		ConnMaxLifetime: cfg.Database.ConnMaxLifetime,
@@ -87,6 +92,7 @@ func runPartitionUsageLogs(opt usagepart.ConvertOptions, out io.Writer) error {
 		return fmt.Errorf("init database: %w", err)
 	}
 	defer func() { _ = dia.Shutdown(db) }()
+	quietSQLLogging(db)
 
 	if !opt.DryRun {
 		opt.Progress = func(copied int64) { _, _ = fmt.Fprintf(out, "  copied %s rows so far\n", thousands(copied)) }
@@ -96,6 +102,16 @@ func runPartitionUsageLogs(opt usagepart.ConvertOptions, out io.Writer) error {
 	// worth knowing then.
 	writePartitionReport(out, rep, opt, err)
 	return err
+}
+
+// quietSQLLogging keeps the database layer's own logging out of the command.
+// The server's connections report every statement slower than 200ms with the
+// whole statement in colour, which is right for a server and wrong here: a
+// conversion's statements are long by design — each batch is one INSERT of
+// thousands of rows — so every batch printed itself, burying the report. The
+// command reports its own outcome, errors included.
+func quietSQLLogging(db *gorm.DB) {
+	db.Logger = gormlogger.Discard
 }
 
 // writePartitionReport says what the conversion found, and what it did or
@@ -116,17 +132,26 @@ func writePartitionReport(out io.Writer, rep usagepart.ConvertReport, opt usagep
 		return
 	}
 
-	// What was found.
+	// What was found. On a resumed conversion the rows are those of the old
+	// table, the ones copied by an earlier run included.
 	if l.Partitioned {
 		_, _ = fmt.Fprintf(out, "%s: found partitioned by month, with %s still there\n", live, legacy)
+		_, _ = fmt.Fprintf(out, "  %s rows in %s", thousands(rep.Rows), legacy)
 	} else {
 		_, _ = fmt.Fprintf(out, "%s: found a plain table\n", live)
+		_, _ = fmt.Fprintf(out, "  %s rows", thousands(rep.Rows))
 	}
-	_, _ = fmt.Fprintf(out, "  %s rows", thousands(rep.Rows))
 	if !rep.From.IsZero() {
 		_, _ = fmt.Fprintf(out, ", created_at from %s to %s", rep.From.UTC().Format(time.DateTime), rep.Until.UTC().Format(time.DateTime))
 	}
 	_, _ = fmt.Fprintf(out, "\n  month partitions: %s\n", describeMonths(rep.Months))
+	// Where a month starts is the statistics time zone's say: it is chosen once,
+	// at first-time setup.
+	zoneVerb := "cut"
+	if opt.DryRun && !l.Partitioned {
+		zoneVerb = "would be cut"
+	}
+	_, _ = fmt.Fprintf(out, "  months %s in the time zone %s\n", zoneVerb, rep.Zone)
 
 	switch {
 	case opt.DryRun:

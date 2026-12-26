@@ -58,6 +58,11 @@ type RetentionReport struct {
 // Only the month partitions are candidates. usage_logs_default is never
 // dropped: it is where new rows go until their month exists.
 //
+// What makes a month old is where the database says it ends — the bounds the
+// partition was created with — not what its name says: where a month ends is
+// the time zone's say (see Renew). A partition not bounded by two instants
+// is kept.
+//
 // A month that could not be dropped does not stop the others; the error
 // returned names each of them.
 func EnforceRetention(ctx context.Context, db *gorm.DB, now time.Time, days int, exportDir string) (RetentionReport, error) {
@@ -83,38 +88,42 @@ func EnforceRetention(ctx context.Context, db *gorm.DB, now time.Time, days int,
 	}
 
 	cutoff := now.AddDate(0, 0, -days)
-	months, err := Months(ctx, db)
+	bounds, err := monthBounds(ctx, db)
 	if err != nil {
 		return rep, err
 	}
 	var errs []error
-	for _, m := range months {
-		partition := m.Partition()
-		if m.End().After(cutoff) {
+	for _, b := range bounds {
+		if b.lo.IsZero() || b.hi.IsZero() {
+			// Not bounded by two instants: how old it is cannot be told from here.
+			slog.Warn("usage_logs: a month partition not bounded by two instants is kept", "partition", b.name)
+			continue
+		}
+		if b.hi.After(cutoff) {
 			continue // the month reaches past the cutoff: not all of it is old
 		}
-		// The name says the month; the bounds could say otherwise.
+		// The bounds say the month; its rows are looked at all the same.
 		var reaches bool
-		err := db.WithContext(ctx).Raw("SELECT EXISTS (SELECT 1 FROM "+quote(partition)+" WHERE created_at >= ?)", cutoff).Scan(&reaches).Error
+		err := db.WithContext(ctx).Raw("SELECT EXISTS (SELECT 1 FROM "+quote(b.name)+" WHERE created_at >= ?)", cutoff).Scan(&reaches).Error
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s kept: %w", partition, err))
+			errs = append(errs, fmt.Errorf("%s kept: %w", b.name, err))
 			continue
 		}
 		if reaches {
-			slog.Warn("usage_logs: a month partition holds rows newer than its month; kept", "partition", partition)
+			slog.Warn("usage_logs: a month partition holds rows newer than its bounds; kept", "partition", b.name)
 			continue
 		}
-		file, rows, err := exportPartition(ctx, db, partition, exportDir)
+		file, rows, err := exportPartition(ctx, db, b.name, exportDir)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s kept: %w", partition, err))
+			errs = append(errs, fmt.Errorf("%s kept: %w", b.name, err))
 			continue
 		}
-		if err := db.WithContext(ctx).Exec("DROP TABLE " + quote(partition)).Error; err != nil {
-			errs = append(errs, fmt.Errorf("%s: rows exported to %s, but the partition was not dropped: %w", partition, file, err))
+		if err := db.WithContext(ctx).Exec("DROP TABLE " + quote(b.name)).Error; err != nil {
+			errs = append(errs, fmt.Errorf("%s: rows exported to %s, but the partition was not dropped: %w", b.name, file, err))
 			continue
 		}
-		slog.Info("usage_logs: month dropped", "partition", partition, "rows", rows, "exported_to", file)
-		rep.Dropped = append(rep.Dropped, Dropped{Month: m, Rows: rows, File: file})
+		slog.Info("usage_logs: month dropped", "partition", b.name, "rows", rows, "exported_to", file)
+		rep.Dropped = append(rep.Dropped, Dropped{Month: b.month, Rows: rows, File: file})
 	}
 	return rep, errors.Join(errs...)
 }
@@ -146,7 +155,7 @@ func exportPartition(ctx context.Context, db *gorm.DB, partition, exportDir stri
 	if err != nil {
 		return "", 0, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() { _ = conn.Close() }() // returned to the pool; nothing rides on the close
 
 	var pgxConn *pgx.Conn
 	err = conn.Raw(func(driverConn any) error {
@@ -201,9 +210,10 @@ func exportPartition(ctx context.Context, db *gorm.DB, partition, exportDir stri
 		_ = partial.Close()
 		return "", 0, err
 	}
-	// A failed close means buffered bytes never reached the disk (full disk,
-	// a network volume): the copy is incomplete, so it must NOT be committed
-	// and renamed — that would present a truncated archive as a kept one.
+	// A failed close means buffered bytes never reached the disk (full disk, a
+	// network volume): the copy is incomplete, so it must NOT be committed and
+	// renamed — that would present a truncated archive as a kept one, and the
+	// month would then be dropped as "exported".
 	if err := partial.Close(); err != nil {
 		return "", 0, fmt.Errorf("close partial archive %s: %w", partial.Name(), err)
 	}
@@ -243,7 +253,7 @@ func partitionColumns(ctx context.Context, tx pgx.Tx, partition string) ([]strin
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer rows.Close() // pgx Rows.Close returns nothing; rows.Err() carries the read error
 	var columns []string
 	for rows.Next() {
 		var column string
