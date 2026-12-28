@@ -7,10 +7,11 @@ import (
 	"time"
 )
 
-// The API docs switch defaults to on (the deployments that already serve the
-// spec keep doing so), CL_APIDOCS_ENABLED is honored env-only, a set-but-empty
-// variable leaves the default alone, and a value that is not a boolean fails
-// Load instead of being guessed at.
+// The API docs switch defaults to off (the endpoints answer anyone; since
+// 2026-12-28 an instance publishes its API contract only when asked to),
+// CL_APIDOCS_ENABLED is honored env-only, a set-but-empty variable leaves the
+// default alone, and a value that is not a boolean fails Load instead of
+// being guessed at.
 func TestLoad_APIDocsSwitch(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(""), 0644); err != nil {
@@ -21,8 +22,8 @@ func TestLoad_APIDocsSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if !cfg.APIDocs.Enabled {
-		t.Error("apidocs.enabled default = false, want true")
+	if cfg.APIDocs.Enabled {
+		t.Error("apidocs.enabled default = true, want false")
 	}
 
 	for _, tc := range []struct {
@@ -33,7 +34,7 @@ func TestLoad_APIDocsSwitch(t *testing.T) {
 		{"1", true},
 		{"false", false},
 		{"0", false},
-		{"", true},
+		{"", false},
 	} {
 		t.Run("CL_APIDOCS_ENABLED="+tc.value, func(t *testing.T) {
 			t.Setenv("CL_APIDOCS_ENABLED", tc.value)

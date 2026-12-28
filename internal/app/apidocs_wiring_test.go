@@ -9,8 +9,8 @@ import (
 )
 
 // /openapi.json is unauthenticated, so it follows apidocs.enabled: on, it
-// serves the spec; off, the path is not routed at all — the delivery packages
-// must not publish their API contract.
+// serves the spec; off — the default since 2026-12-28 — the path is not routed
+// at all. An instance publishes its API contract only when it is asked to.
 func TestRegisterAPIDocs_FollowsTheSwitch(t *testing.T) {
 	t.Parallel()
 	gin.SetMode(gin.TestMode)

@@ -56,9 +56,13 @@ type BillingConfig struct {
 
 // APIDocsConfig switches the unauthenticated API documentation endpoints: the
 // OpenAPI spec at /openapi.json and, in commercial builds, the Swagger UI.
-// Enabled by default for the deployments that already serve them; a value
-// that is not a boolean makes Load fail rather than being guessed at, and a
-// set-but-empty variable leaves the default in place.
+// Off by default since 2026-12-28 (until then on, for the deployments that
+// already served them): the spec is the whole admin API contract and the
+// endpoint answers anyone. Turn it on where the contract is wanted — a
+// developer's own instance, an Enterprise console that needs the Swagger UI;
+// an instance facing the outside keeps it off. A value that is not a boolean
+// makes Load fail rather than being guessed at, and a set-but-empty variable
+// leaves the default in place.
 type APIDocsConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 }
@@ -1013,9 +1017,9 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
-	// Registered so CL_APIDOCS_ENABLED is honored env-only; on for the deployments
-	// that already publish the spec, off in every delivery package template.
-	v.SetDefault("apidocs.enabled", true)
+	// Registered so CL_APIDOCS_ENABLED is honored env-only. Off by default: the
+	// endpoints have no authentication (APIDocsConfig).
+	v.SetDefault("apidocs.enabled", false)
 
 	v.SetDefault("cache.enabled", true)
 	v.SetDefault("cache.default_ttl", "5m")

@@ -322,6 +322,7 @@ mcp:
 #   currency: CNY
 
 # API 文档端点(无鉴权):/openapi.json(社区与商业构建)及 Swagger 界面(商业构建,企业版)。
-# 默认开启以兼容已有部署;离线交付包一律关闭——不要向没人要求文档的安装实例公开接口契约。
+# 默认关闭——它是不用登录就能读到的完整接口契约。本机开发、或企业版控制台需要 Swagger 界面时显式打开;
+# 对外提供服务的实例保持关闭。环境变量 CL_APIDOCS_ENABLED 同效。
 # apidocs:
-#   enabled: true
+#   enabled: false

@@ -601,9 +601,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		c.JSON(http.StatusOK, gin.H{"status": "live"})
 	})
 
-	// Public OpenAPI spec — for Postman/codegen import. No auth, so it is
-	// switched by apidocs.enabled: on for the deployments that publish their
-	// contract, off in the delivery packages.
+	// Public OpenAPI spec — for Postman/codegen import. No auth, so it follows
+	// apidocs.enabled and is off by default: an instance publishes its API
+	// contract only when it is asked to.
 	registerAPIDocs(r, cfg.APIDocs.Enabled)
 
 	// Prometheus metrics endpoint (requires gateway auth key). With no key it
