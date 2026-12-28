@@ -211,9 +211,12 @@ func ResolveHTTPTimeout(extraConfig []byte, fallback time.Duration) time.Duratio
 }
 
 // Bounds for the three poll knobs (图片方案 P1, design §3.5 评审 F4): the
-// adapter-internal async bridge (PollUntil) tuning keys. Ranges mirror
-// PollConfigFromExtra's runtime acceptance so a row that passes write-time
-// validation behaves exactly as configured.
+// adapter-internal async bridge (PollUntil) tuning keys. The bridge itself —
+// PollUntil, PollConfig and PollConfigFromExtra — serves the image adapters and
+// lives in the commercial overlay, compiled into this package there; the bounds
+// and the write-time check stay here because every provider write path runs
+// them. Ranges mirror PollConfigFromExtra's runtime acceptance so a row that
+// passes write-time validation behaves exactly as configured.
 const (
 	minPollTimeoutSeconds = 10
 	maxPollTimeoutSeconds = 600
@@ -303,55 +306,6 @@ func ValidateCommonExtraConfig(adapterType string, extraConfig []byte) error {
 		return err
 	}
 	return ValidatePollConfig(extraConfig)
-}
-
-// PollConfigFromExtra reads the three poll knobs (图片方案 P1) from a
-// provider's extra_config. Defaults: 120s / 3s / 5s. Out-of-range values
-// fall back to the default with a warning (defense-in-depth: write-time
-// validation already rejects them, but a stale row written before validation
-// existed must not produce a mis-behaving loop — and must not fail silently).
-//
-// Values arrive as json.Number (NOT int): the admin form seeds untouched
-// defaults into extra_config as JSON strings ("120" not 120), the same wire
-// quirk ResolveHTTPTimeout already tolerates — an int-typed struct would
-// fail the whole unmarshal on the first quoted value and silently discard
-// every knob.
-func PollConfigFromExtra(extraConfig []byte) PollConfig {
-	cfg := PollConfig{
-		Timeout:     120 * time.Second,
-		Interval:    3 * time.Second,
-		MaxInterval: 5 * time.Second,
-	}
-	if len(extraConfig) == 0 {
-		return cfg
-	}
-	var v struct {
-		TimeoutSec    json.Number `json:"poll_timeout_seconds"`
-		IntervalMs    json.Number `json:"poll_interval_ms"`
-		MaxIntervalMs json.Number `json:"poll_max_interval_ms"`
-	}
-	if json.Unmarshal(extraConfig, &v) != nil {
-		return cfg
-	}
-	if sec, ok := numIn(v.TimeoutSec, minPollTimeoutSeconds, maxPollTimeoutSeconds); ok {
-		cfg.Timeout = time.Duration(sec) * time.Second
-	} else if v.TimeoutSec != "" {
-		slog.Warn("ignoring invalid poll_timeout_seconds, using default", "value", v.TimeoutSec.String())
-	}
-	if ms, ok := numIn(v.IntervalMs, minPollIntervalMs, maxPollIntervalMs); ok {
-		cfg.Interval = time.Duration(ms) * time.Millisecond
-	} else if v.IntervalMs != "" {
-		slog.Warn("ignoring invalid poll_interval_ms, using default", "value", v.IntervalMs.String())
-	}
-	if v.MaxIntervalMs != "" {
-		if ms, ok := numIn(v.MaxIntervalMs, minPollMaxIntervalMs, maxPollMaxIntervalMs); ok && ms >= float64(cfg.Interval.Milliseconds()) {
-			cfg.MaxInterval = time.Duration(ms) * time.Millisecond
-		} else {
-			slog.Warn("ignoring invalid poll_max_interval_ms, capping at interval (no backoff)", "value", v.MaxIntervalMs.String())
-			cfg.MaxInterval = cfg.Interval // degenerate: cap at interval (no backoff)
-		}
-	} // absent (not set): keep default
-	return cfg
 }
 
 // numIn parses an extra_config json.Number (tolerating the quoted-string form
