@@ -25,8 +25,9 @@ import (
 )
 
 // PlaygroundResponsesRequest models the admin playground Responses request.
-// Input is polymorphic (string or []item); 3A forwards the body verbatim,
-// 3B translates to internal OpenAI.
+// Input is polymorphic (string or []item); 3A forwards the body as the console
+// wrote it — but for its model, which becomes the upstream model of the route
+// that serves it — and 3B translates to internal OpenAI.
 type PlaygroundResponsesRequest struct {
 	Model              string          `json:"model"`
 	Input              json.RawMessage `json:"input"`
@@ -76,6 +77,7 @@ func (h *PlaygroundHandler) Responses(c *gin.Context) {
 	}
 
 	start := time.Now()
+	c.Set(playgroundStartKey, start)
 	orgID := c.GetInt64("org_id")
 	routes, err := h.resolver.Resolve(c.Request.Context(), req.Model, orgID)
 	if err != nil || len(routes) == 0 {
@@ -127,7 +129,8 @@ func (h *PlaygroundHandler) responsesNonStream(c *gin.Context, rawBody []byte, r
 			attemptCtx = upstream.WithProviderBaseURL(attemptCtx, route.ProviderRow.BaseURL)
 			if pgRouteSupportsResponses(route) {
 				rp := route.Provider.(provider.ResponsesProvider)
-				rc, status, err := rp.Responses(attemptCtx, rawBody, route.ProviderRow.APIKey)
+				// 3A: the console's bytes as they came, with the model this route serves.
+				rc, status, err := rp.Responses(attemptCtx, translator.ResponsesBodyForUpstream(rawBody, req.Model, route.ProviderModel), route.ProviderRow.APIKey)
 				if err != nil {
 					return err
 				}
@@ -184,7 +187,9 @@ func (h *PlaygroundHandler) responsesNonStream(c *gin.Context, rawBody []byte, r
 			return
 		}
 		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, r.raw, usage)
-		c.Data(r.status, "application/json", r.raw)
+		// As the gateway's passthrough answers its clients: the answer names
+		// the model the console asked for, not the one the upstream served.
+		c.Data(r.status, "application/json", translator.ResponsesAnswerForClient(r.raw, req.Model))
 	case *domain.ResponsesResponse:
 		buf, err := json.Marshal(r)
 		if err != nil {
@@ -222,7 +227,9 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		// The relay below drives this stream itself, so it carries the
 		// gateway's whole-stream cap here (audit #19).
 		ctx, cancel := pgStreamContext(ctx)
-		rc, status, err := rp.Responses(ctx, rawBody, route.ProviderRow.APIKey)
+		// The console's bytes as they came, with the model this route serves.
+		body := translator.ResponsesBodyForUpstream(rawBody, req.Model, route.ProviderModel)
+		rc, status, err := rp.Responses(ctx, body, route.ProviderRow.APIKey)
 		if err != nil || status >= 400 {
 			cancel()
 			if rc != nil {
@@ -250,7 +257,17 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		completed, _ := c.Get(responsesCompletedKey)
 		payload, _ := completed.([]byte)
 		usage, _ := pgResponsesUsageFromPayload(payload)
-		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, usage)
+		latencyMs := time.Since(start).Milliseconds()
+		// The console is told what the turn took as the chat stream tells it:
+		// for a stream that ran to its terminal event, and for one that broke
+		// off — after the event that says so. Not when the guardrail ended the
+		// stream, and not when nobody is listening any more. A blank line goes
+		// first, so that the event stands on its own even when the upstream's
+		// last line was cut before its own blank line.
+		if !end.refused && !end.clientGone {
+			h.writeUsageEvent(c, "\n\n"+responsesUsageBlock(c, latencyMs, route.Provider.Name(), usage))
+		}
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latencyMs, 0, 0, nil, usage)
 		return
 	}
 
@@ -374,6 +391,11 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 				lastChunkUsage = domain.MergeChunkUsage(lastChunkUsage, chunk.Chunk.Usage)
 				usageSeen = true
 			}
+			// The first token is timed as the delta reaches the gateway, before
+			// the gate holds it back or the client is written to.
+			if len(chunk.Chunk.Choices) > 0 && translator.StreamDeltaWrote(chunk.Chunk.Choices[0].Delta) {
+				notePlaygroundFirstToken(c)
+			}
 			emit(builder.Next(chunk.Chunk))
 		}
 		if clientGone || overflow {
@@ -395,11 +417,17 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	// one; the client is told the stream was interrupted instead (audit #19).
 	if !completed {
 		pgStreamError(c, "upstream stream interrupted")
-		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
+		// The console still gets what the turn took, as the chat stream tells
+		// it for a stream that broke off — after the event that says so.
+		latencyMs := time.Since(start).Milliseconds()
+		h.writeUsageEvent(c, responsesUsageBlock(c, latencyMs, route.Provider.Name(), streamUsage()))
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latencyMs, 0, 0, nil, streamUsage())
 		return
 	}
 	emit(builder.Finish(lastChunkUsage.ToUsage(), finishReason, req.Model))
-	doneBlock := "data: [DONE]\n\n"
+	// The usage event goes before [DONE]. Under a strict guardrail it is held
+	// with everything else, and withheld with it when the guardrail refuses.
+	doneBlock := responsesUsageBlock(c, time.Since(start).Milliseconds(), route.Provider.Name(), streamUsage()) + "data: [DONE]\n\n"
 	if strict {
 		held = append(held, doneBlock)
 	} else {
@@ -480,6 +508,38 @@ func pgWriteEvents(c *gin.Context, events []domain.ResponsesEvent) {
 	}
 	if flusher != nil {
 		flusher.Flush()
+	}
+}
+
+// responsesUsageBlock is the usage event a playground Responses stream ends
+// with — the chat stream's {"type":"usage"} event, on a data: line of its own:
+// the tokens the upstream reported, how long the turn took, how long its first
+// token was, and the provider that served it. The console reads a relayed
+// stream unread, so this is the one place it learns what only the gateway
+// measures. latencyMs is taken when the stream ends; first_token_ms is null
+// when nothing the model wrote arrived.
+func responsesUsageBlock(c *gin.Context, latencyMs int64, providerName string, usage pgResponsesUsage) string {
+	data, _ := json.Marshal(map[string]any{
+		"type": "usage",
+		"data": map[string]any{
+			"input":          usage.inputTokens,
+			"output":         usage.outputTokens,
+			"latency_ms":     latencyMs,
+			"first_token_ms": nullableMs(playgroundFirstTokenMs(c)),
+			"provider":       providerName,
+		},
+	})
+	return "data: " + string(data) + "\n\n"
+}
+
+// writeUsageEvent sends a usage block to the console and flushes it. A write
+// that fails means nobody is listening; nothing else is done about it.
+func (h *PlaygroundHandler) writeUsageEvent(c *gin.Context, block string) {
+	if _, err := c.Writer.WriteString(block); err != nil {
+		return
+	}
+	if f, _ := c.Writer.(http.Flusher); f != nil {
+		f.Flush()
 	}
 }
 
@@ -564,10 +624,16 @@ func (r *pgActivityReader) Read(p []byte) (int, error) {
 // that falls silent for the gateway's stream idle timeout is closed and
 // reported with a stream_error event.
 //
+// model is the model the console asked for. The guardrail checks are made in
+// its name, and an event that names the upstream's model — the one the mapping
+// serves the request under — is relayed naming this one instead, as the
+// gateway's passthrough answers its clients (pgAnswerLineForClient).
+//
 // It returns how the relay left the client's stream: whether the upstream
-// reached its terminal event, and whether the stream already ended with an
-// event of the relay's own (or nobody is listening). A stream that fell short
-// of its terminal event is for the caller to close — it knows the cause.
+// reached its terminal event; whether the stream already ended with an event
+// of the relay's own — the guardrail's verdict, or a line over the cap; and
+// whether nobody is listening. A stream that fell short of its terminal event
+// is for the caller to close — it knows the cause.
 func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.GuardrailService, model string) pgRelayEnd {
 	strict := svc != nil && svc.IsEnabled() && svc.StreamModeFor(c.Request.Context()) == "strict"
 	flusher, _ := c.Writer.(http.Flusher)
@@ -614,12 +680,14 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 			line = string(append(pending, slice...))
 			pending = nil
 		}
+		line = pgAnswerLineForClient(line, model)
 		if line != "" {
 			if strict {
 				held = append(held, line)
 				heldBytes += len(line)
 				if data, ok := pgSSEData(line); ok {
 					heldEvents++
+					pgNoteFirstToken(c, data)
 					text.WriteString(pgExtractResponsesText(data))
 					terminal = terminal || pgNoteTerminal(c, data)
 				}
@@ -627,6 +695,10 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 					overflow = true
 				}
 			} else {
+				// The first token is timed as its event reaches the gateway,
+				// before the client is written to.
+				data, hasData := pgSSEData(line)
+				pgNoteFirstToken(c, data)
 				if _, werr := c.Writer.WriteString(line); werr != nil {
 					// Client disconnected — stop pulling the upstream (it would
 					// keep burning provider quota until EOF).
@@ -636,7 +708,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 				if flusher != nil {
 					flusher.Flush()
 				}
-				if data, ok := pgSSEData(line); ok {
+				if hasData {
 					text.WriteString(pgExtractResponsesText(data))
 					terminal = terminal || pgNoteTerminal(c, data)
 				}
@@ -662,7 +734,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 		// still unverified, and the cancelled request context routes the final
 		// guardrail check into the fail-closed branch (guardrail_error event).
 		slog.Debug("playground: client disconnected during responses stream relay")
-		return pgRelayEnd{settled: true}
+		return pgRelayEnd{settled: true, clientGone: true}
 	}
 	if overflow {
 		c.Set("guardrail_triggered", true)
@@ -671,7 +743,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return pgRelayEnd{settled: true}
+		return pgRelayEnd{settled: true, refused: true}
 	}
 	if svc == nil || !svc.IsEnabled() || svc.StreamModeFor(c.Request.Context()) == "incremental" {
 		if interrupted {
@@ -695,7 +767,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 			if flusher != nil {
 				flusher.Flush()
 			}
-			return pgRelayEnd{settled: true}
+			return pgRelayEnd{settled: true, refused: true}
 		}
 	}
 	if grResult != nil && grResult.Truncated {
@@ -710,14 +782,14 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 			if flusher != nil {
 				flusher.Flush()
 			}
-			return pgRelayEnd{settled: true}
+			return pgRelayEnd{settled: true, refused: true}
 		}
 		// Window mode: content already emitted; terminate with the error.
 		fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"guardrail_blocked","message":"blocked by guardrail"}`)
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return pgRelayEnd{settled: true}
+		return pgRelayEnd{settled: true, refused: true}
 	}
 	if grErr == nil && grResult != nil && grResult.Action == "log" {
 		c.Set("guardrail_triggered", true)
@@ -734,13 +806,22 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 	if interrupted {
 		pgStreamError(c, "upstream stream stalled")
 	}
-	return pgRelayEnd{terminal: terminal, settled: interrupted}
+	// Strict mode does not return early on a client that left (see above): the
+	// checked buffer is released all the same, and the caller is told nobody is
+	// listening.
+	return pgRelayEnd{terminal: terminal, settled: interrupted, clientGone: clientGone}
 }
 
 // pgRelayEnd says how pgCopySSEGuarded left the client's stream.
 type pgRelayEnd struct {
 	terminal bool // the upstream sent response.completed / incomplete / failed
 	settled  bool // the stream already ended with an event of the relay's own, or nobody is listening
+	// refused says the guardrail ended the stream: a block, a check that
+	// failed closed, or the strict buffer overflowing. The console is not
+	// told what such a turn took — as the chat stream is not.
+	refused bool
+	// clientGone says nobody is listening any more.
+	clientGone bool
 }
 
 // pgSSETerminal reports whether a data: payload is the event that ends a
@@ -781,6 +862,22 @@ func pgNoteTerminal(c *gin.Context, data []byte) bool {
 	return true
 }
 
+// pgNoteFirstToken notes the model's first writing of a passthrough stream
+// (see notePlaygroundFirstToken): what the event streams or completes as text,
+// or the name the model gave a call item being added. The stream's bookkeeping
+// — created, in_progress, empty items and parts — is not a token.
+func pgNoteFirstToken(c *gin.Context, data []byte) {
+	if _, arrived := c.Get(playgroundFirstTokenKey); arrived {
+		return
+	}
+	var ev struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(data, &ev) == nil && translator.ResponsesEventWrote(ev.Type, data) {
+		notePlaygroundFirstToken(c)
+	}
+}
+
 // pgSSEData returns the JSON payload of a "data:" SSE line.
 func pgSSEData(line string) ([]byte, bool) {
 	if !strings.HasPrefix(line, "data:") {
@@ -791,6 +888,33 @@ func pgSSEData(line string) ([]byte, bool) {
 		return nil, false
 	}
 	return []byte(payload), true
+}
+
+// pgAnswerLineForClient gives one relayed line as the console is to receive
+// it. An event that names a model in its response object — created,
+// in_progress, completed, the other endings — is relayed naming the model the
+// console asked for instead of the upstream's, the way the gateway's
+// passthrough answers its clients (translator.ResponsesEventForClient); the
+// line's framing stays the upstream's. A line that is not such an event, or
+// already names clientModel, is returned as it is.
+func pgAnswerLineForClient(line, clientModel string) string {
+	data, ok := pgSSEData(line)
+	if !ok {
+		return line
+	}
+	var ev struct {
+		Response struct {
+			Model string `json:"model"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(data, &ev) != nil || ev.Response.Model == "" || ev.Response.Model == clientModel {
+		return line
+	}
+	at := strings.Index(line, string(data))
+	if at < 0 {
+		return line
+	}
+	return line[:at] + string(translator.ResponsesEventForClient(data, clientModel)) + line[at+len(data):]
 }
 
 // pgResponsesGuardBlocked runs the response-direction check for a non-stream
@@ -971,5 +1095,5 @@ func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, rawBody []byte, re
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	cost, extra := priceResponsesUsage(c, rawBody, route, usage)
 	h.logUsage("", orgID, teamID, middleware.UsageAttribution(c), oaiReq, usage.inputTokens, usage.outputTokens, usage.cacheRead, usage.cacheCreation, cost, extra,
-		route, providerName, latencyMs, fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary)
+		route, providerName, latencyMs, playgroundFirstTokenMs(c), fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary)
 }

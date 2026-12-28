@@ -23,6 +23,7 @@ import (
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
+	"github.com/crosslink/internal/translator"
 	"github.com/crosslink/pkg/token"
 	"github.com/gin-gonic/gin"
 )
@@ -303,7 +304,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 					// Upstream tokens were already consumed — record usage before returning.
 					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq,
 						resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
-						result.Route, pn, latencyMs, result.FallbackCount, totalRetries,
+						result.Route, pn, latencyMs, 0, result.FallbackCount, totalRetries,
 						true, grResult.RuleName, grResult.Truncated, "")
 					reason := "blocked by guardrail"
 					if grResult.Reason != "" {
@@ -346,7 +347,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
-		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText)
+		result.Route, pn, latencyMs, 0, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText)
 
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
@@ -398,6 +399,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	}
 
 	start := time.Now()
+	c.Set(playgroundStartKey, start)
 	var totalRetries int
 	result := engine.ExecuteStream(c.Request.Context(), routes,
 		func(ctx context.Context, route *router.RouteResult) (<-chan domain.SSEChunk, error) {
@@ -501,6 +503,15 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			outputTally.Add(tc.Function.Arguments)
 		}
 	}
+	// The clock of the time to first token starts with the first thing the model
+	// wrote (the gateway's own rule for it), and is taken when the delta reaches
+	// the gateway — before the client is written to, so a slow reader does not
+	// lengthen it.
+	noteFirstToken := func(chunk *domain.OpenAIChunk) {
+		if len(chunk.Choices) > 0 && translator.StreamDeltaWrote(chunk.Choices[0].Delta) {
+			notePlaygroundFirstToken(c)
+		}
+	}
 
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() {
 		wrapper := guardrail.NewStreamGuardrailWrapper(result.StreamCh, h.guardrailSvc, req.Model, 0, c.GetInt64("team_id"), orgID, c.Request.Context())
@@ -553,7 +564,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				_, _, grTrunc := guardrailContext(c)
 				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
 					&playgroundUsageExtra{ReasoningTokens: reasoningTokens, EngineCacheCreatedTokens: engineCacheCreated},
-					result.Route, pn, time.Since(start).Milliseconds(), result.FallbackCount, totalRetries,
+					result.Route, pn, time.Since(start).Milliseconds(), playgroundFirstTokenMs(c), result.FallbackCount, totalRetries,
 					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String())
 				return
 			}
@@ -564,6 +575,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				}
 				continue
 			}
+			noteFirstToken(chunk.Chunk)
 			data, err := json.Marshal(chunk.Chunk)
 			if err != nil {
 				slog.Warn("playground: marshal stream chunk failed", "error", err)
@@ -595,6 +607,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			if chunk.Chunk == nil {
 				continue
 			}
+			noteFirstToken(chunk.Chunk)
 			data, err := json.Marshal(chunk.Chunk)
 			if err != nil {
 				slog.Warn("playground: marshal stream chunk failed", "error", err)
@@ -627,6 +640,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 		outputTokens = outputTally.Estimate()
 	}
 	latencyMs := time.Since(start).Milliseconds()
+	firstTokenMs := playgroundFirstTokenMs(c)
 	// Price before the usage event so the console shows the same number the
 	// usage row / org budget is settled on (cache discounts included).
 	cc := playgroundCacheCostWithTTL(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h)
@@ -641,8 +655,11 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			"input":      inputTokens,
 			"output":     outputTokens,
 			"latency_ms": latencyMs,
-			"provider":   pn,
-			"fallback":   playgroundFallback(result),
+			// The time to the model's first output, as the usage row records it;
+			// null when nothing the model wrote arrived.
+			"first_token_ms": nullableMs(firstTokenMs),
+			"provider":       pn,
+			"fallback":       playgroundFallback(result),
 			// prompt-cache and reasoning counters the usage row is settled on (subsets of input / output)
 			"cache_read_tokens":     cacheRead,
 			"cache_creation_tokens": cacheCreation,
@@ -666,7 +683,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc,
 		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h, EngineCacheCreatedTokens: engineCacheCreated},
-		result.Route, pn, latencyMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
+		result.Route, pn, latencyMs, firstTokenMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
 }
 
 // reasoningTokensOf reads the reasoning subset of an upstream completion
@@ -715,7 +732,10 @@ func (h *PlaygroundHandler) logUsage(
 	// nil for the chat paths.
 	extra *playgroundUsageExtra,
 	route *router.RouteResult, providerName string,
-	latencyMs int64, fallbackCount, retryCount int,
+	// latencyMs is how long the whole request took; firstTokenMs the time until
+	// the model's first output of a stream — 0 when there was none, which the
+	// usage row carries as no first token (a non-stream request has none).
+	latencyMs, firstTokenMs int64, fallbackCount, retryCount int,
 	guardrailTriggered bool, guardrailRule string,
 	guardrailTruncated bool,
 	modelResponse string,
@@ -735,6 +755,7 @@ func (h *PlaygroundHandler) logUsage(
 		OutputPrice:    route.OutputPrice,
 		StatusCode:     http.StatusOK,
 		LatencyMs:      latencyMs,
+		FirstTokenMs:   firstTokenMs,
 		FallbackCount:  fallbackCount,
 		RetryCount:     retryCount,
 	})
@@ -819,6 +840,70 @@ func guardrailContext(c *gin.Context) (triggered bool, rule string, truncated bo
 		}
 	}
 	return
+}
+
+// --- time to first token ---
+//
+// A playground stream records the time until the model's first output reached
+// the gateway — the usage row's first_token_ms, as the gateway's streams record
+// theirs. It used to record none: the playground's handlers are a mirror of the
+// gateway's, and were left behind when /v1/responses got its own.
+
+// playgroundStartKey holds when the request began; a stream's time to first
+// token is measured from it, as its latency is.
+const playgroundStartKey = "playground_start"
+
+// playgroundFirstTokenKey holds the moment the model's first output of a
+// stream reached the gateway.
+const playgroundFirstTokenKey = "playground_first_token_at"
+
+// playgroundFirstTokenMsKey holds that moment as a count of milliseconds,
+// from the first time a request that has one asks for it (see
+// playgroundFirstTokenMs).
+const playgroundFirstTokenMsKey = "playground_first_token_ms"
+
+// notePlaygroundFirstToken records, once, that the model's first output of a
+// stream has arrived. The time is taken when the output reaches the gateway,
+// not the client: a client that reads slowly, or a strict guardrail that holds
+// the whole stream back until its end, must not lengthen it.
+func notePlaygroundFirstToken(c *gin.Context) {
+	if _, ok := c.Get(playgroundFirstTokenKey); !ok {
+		c.Set(playgroundFirstTokenKey, time.Now())
+	}
+}
+
+// playgroundFirstTokenMs is the time from the request's start to the model's
+// first output of a stream; 0 when none arrived, which the usage row carries as
+// no first token. A stream's console event and its usage row are written
+// moments apart, and two readings could fall on either side of a millisecond
+// and disagree by one — so the count is fixed the first time it is read once
+// the first output has arrived (the moment itself never moves after that).
+func playgroundFirstTokenMs(c *gin.Context) int64 {
+	if v, ok := c.Get(playgroundFirstTokenMsKey); ok {
+		return v.(int64)
+	}
+	v, ok := c.Get(playgroundFirstTokenKey)
+	if !ok {
+		return 0
+	}
+	s, ok := c.Get(playgroundStartKey)
+	if !ok {
+		return 0
+	}
+	at, _ := v.(time.Time)
+	start, _ := s.(time.Time)
+	ms := at.Sub(start).Milliseconds()
+	c.Set(playgroundFirstTokenMsKey, ms)
+	return ms
+}
+
+// nullableMs is a millisecond count as the console's usage event carries it:
+// the number, or null when there is none — the row's NULL for the same value.
+func nullableMs(ms int64) any {
+	if ms > 0 {
+		return ms
+	}
+	return nil
 }
 
 // --- Multimodal handlers ---

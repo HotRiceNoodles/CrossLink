@@ -314,17 +314,17 @@ func (h *ResponsesHandler) HandleResponses(c *gin.Context) {
 		routes = onlyA
 	}
 
-	// The passthrough route forwards these bytes as they are, while the
-	// gateway read them with Go's decoder — which matches field names without
-	// regard to case and lets a repeated field overwrite the earlier one. A
-	// field given twice, or two spelled alike but for case, is one value to
-	// the gateway (which authorizes and routes on the model, and reads the
-	// stream flag and the previous response id) and possibly another to the
-	// upstream: such a body is refused before anything is sent. The same goes
-	// for a field the gateway reads under another spelling than the API's
-	// ("Store", "TOOLS"): the upstream does not see the field the gateway
-	// did. A translation rebuilds the body from what the gateway read and
-	// needs no such check.
+	// The passthrough route forwards these bytes as they are (the model aside,
+	// which it replaces with the route's), while the gateway read them with
+	// Go's decoder — which matches field names without regard to case and
+	// lets a repeated field overwrite the earlier one. A field given twice,
+	// or two spelled alike but for case, is one value to the gateway (which
+	// authorizes and routes on the model, and reads the stream flag and the
+	// previous response id) and possibly another to the upstream: such a body
+	// is refused before anything is sent. The same goes for a field the
+	// gateway reads under another spelling than the API's ("Store", "TOOLS"):
+	// the upstream does not see the field the gateway did. A translation
+	// rebuilds the body from what the gateway read and needs no such check.
 	if routeListHasResponses(routes) {
 		if issue, ambiguous := responsesFieldIssueOf(rawBody); ambiguous {
 			why := "is given more than once (field names are not case-sensitive)"
@@ -408,7 +408,10 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 			noteResponsesOutcomes(attemptCtx, carry, route)
 			if routeSupportsResponses(route) {
 				rp := route.Provider.(provider.ResponsesProvider)
-				body := rawBody // 3A: forward original bytes verbatim
+				// 3A: the client's bytes as they came — with the model this
+				// route serves in place of the one the client asked for, which
+				// may be another name for it.
+				body := translator.ResponsesBodyForUpstream(rawBody, req.Model, route.ProviderModel)
 				rc, status, header, err := responsesUpstream(attemptCtx, rp, body, route.ProviderRow.APIKey)
 				if err != nil {
 					return err
@@ -529,6 +532,11 @@ func (h *ResponsesHandler) handleNonStream(c *gin.Context, rawBody []byte, req *
 			return
 		}
 		responsesContentOf(c).noteReply(r.raw)
+		// The answer names the model the client asked for, not the one the
+		// upstream served it under (see responsesEventForClient). It is told so
+		// before anything keeps a copy of it: the idempotency cache replays
+		// what the client was given.
+		r.raw = translator.ResponsesAnswerForClient(r.raw, req.Model)
 		c.Data(r.status, "application/json", r.raw)
 		if req.PreviousResponseID == "" {
 			h.cacheForIdempotency(c, r.status, r.raw, rawBody)
@@ -685,6 +693,9 @@ func (h *ResponsesHandler) cacheForIdempotency(c *gin.Context, status int, body,
 
 func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *domain.ResponsesRequest, routes []*router.RouteResult, start time.Time) {
 	carry := requestEnvelope(c)
+	// The passthrough's answer is to name this model, the client's (see
+	// responsesEventForClient); the translated lane builds its events with it.
+	c.Set(responsesClientModelKey, req.Model)
 	// 方案 L1 stream: the declared tool types are stashed up front; executed
 	// types arrive via the completed-event capture in streamRawWithPeek / the
 	// 3B chunk translator path. The service tier is recorded only once a
@@ -743,7 +754,10 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 		release.add(cancelStream)
 		ctx := upstream.WithProviderName(streamCtx, pn)
 		noteResponsesOutcomes(ctx, carry, route)
-		rc, status, header, err := responsesUpstream(ctx, rp, rawBody, route.ProviderRow.APIKey)
+		// The client's bytes as they came, with the model this route serves in
+		// place of the one the client asked for.
+		body := translator.ResponsesBodyForUpstream(rawBody, req.Model, route.ProviderModel)
+		rc, status, header, err := responsesUpstream(ctx, rp, body, route.ProviderRow.APIKey)
 		if err != nil {
 			release.run()
 			if h.guardRDB != nil {
@@ -1014,7 +1028,7 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 			responsesContentOf(c).noteText(chunk.Chunk.Choices[0].Delta.Content)
 			responsesContentOf(c).noteText(chunk.Chunk.Choices[0].Delta.Refusal)
 			responsesNoteStreamOutput(c, chunk.Chunk.Choices[0].Delta)
-			if responsesChunkWrote(chunk.Chunk.Choices[0].Delta) {
+			if translator.StreamDeltaWrote(chunk.Chunk.Choices[0].Delta) {
 				noteResponsesFirstToken(c)
 			}
 			invokedTools = append(invokedTools, streamToolCallNames(chunk.Chunk.Choices[0].Delta)...)
@@ -1179,10 +1193,11 @@ func peekResponseID(raw []byte) string {
 // (方案〇号, docs/design/responses-billing-observability.md): without this,
 // 3A streaming rows logged ESTIMATED input and ZERO output tokens — the
 // estimate fallback in the handler's defer only fires when nothing better
-// was captured. Read-only: every line is forwarded byte-for-byte regardless
-// of what the peek parses. Lines are capped (responsesSSEReader), and a
-// client that stops reading ends the relay instead of being written to
-// until the upstream runs dry.
+// was captured. Read-only: every line is forwarded as the upstream wrote it,
+// whatever the peek parses — but for the model name of an event that carries
+// the response, which is the client's (relayResponsesDataLine). Lines are
+// capped (responsesSSEReader), and a client that stops reading ends the relay
+// instead of being written to until the upstream runs dry.
 func streamRawWithPeek(c *gin.Context, rc io.Reader, session *router.SessionAffinity, providerName string) error {
 	src := newResponsesSSEReader(rc)
 	peek := &responsesStreamPeek{}
@@ -1204,10 +1219,7 @@ func streamRawWithPeek(c *gin.Context, rc io.Reader, session *router.SessionAffi
 			}
 			if len(line) > 0 && err == io.EOF {
 				// the last line, which the upstream ended without a newline
-				if payload, ok := responsesSSEPayloadBytes(line); ok {
-					noteResponsesDataEvent(c, payload, session, providerName, peek)
-				}
-				_ = relayResponsesLine(c, line)
+				_ = relayResponsesDataLine(c, line, session, providerName, peek)
 				return responsesRelayEndOfStream(c, peek, providerName)
 			}
 			if err == io.EOF {
@@ -1218,10 +1230,7 @@ func streamRawWithPeek(c *gin.Context, rc io.Reader, session *router.SessionAffi
 			// one, and the stream was closed out as if it had ended cleanly.
 			return responsesRelayStopped(err)
 		}
-		if payload, ok := responsesSSEPayloadBytes(line); ok {
-			noteResponsesDataEvent(c, payload, session, providerName, peek)
-		}
-		if werr := relayResponsesLine(c, line); werr != nil {
+		if werr := relayResponsesDataLine(c, line, session, providerName, peek); werr != nil {
 			return werr
 		}
 	}
@@ -1305,13 +1314,16 @@ func responsesRelayEndOfStream(c *gin.Context, peek *responsesStreamPeek, provid
 	return &responsesRelayError{cause: errResponsesNoTerminal, told: true}
 }
 
-// noteResponsesDataEvent reads one Responses SSE data payload for the two facts
-// the relay must extract while copying bytes through unread: the response id
-// to bind the session (response.created), and the authoritative usage plus the
-// executed builtin tools of the terminal event. It is the single extraction
-// point shared by the plain relay and the guardrail relay, so a stream is
-// settled on the same numbers whichever path served it.
-func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.SessionAffinity, providerName string, peek *responsesStreamPeek) {
+// noteResponsesDataEvent reads one Responses SSE data payload for the facts the
+// relay must extract while copying bytes through unread — the response id to
+// bind the session (response.created), the authoritative usage and the executed
+// builtin tools of the terminal event, the model the response names — and
+// returns the payload as the client is to receive it: the upstream's, with the
+// model replaced by the client's own where the event names another (see
+// responsesEventForClient). It is the single extraction point shared by the
+// plain relay and the guardrail relay, so a stream is settled on the same
+// numbers and tells the same model whichever path served it.
+func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.SessionAffinity, providerName string, peek *responsesStreamPeek) []byte {
 	var ev struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -1321,6 +1333,7 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 		} `json:"item"`
 		Response struct {
 			ID    string `json:"id"`
+			Model string `json:"model"`
 			Usage *struct {
 				InputTokens  int `json:"input_tokens"`
 				OutputTokens int `json:"output_tokens"`
@@ -1335,7 +1348,7 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 		} `json:"response"`
 	}
 	if json.Unmarshal(payload, &ev) != nil {
-		return
+		return payload
 	}
 	if responsesTerminalEvents[ev.Type] || ev.Type == "error" {
 		peek.terminal = true
@@ -1357,7 +1370,7 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 	}
 	// The clock of the time to first token starts with the first thing the
 	// model wrote; checked only until then.
-	if _, arrived := c.Get(responsesFirstTokenKey); !arrived && responsesFirstTokenEvent(ev.Type, payload) {
+	if _, arrived := c.Get(responsesFirstTokenKey); !arrived && translator.ResponsesEventWrote(ev.Type, payload) {
 		noteResponsesFirstToken(c)
 	}
 	if !peek.bound && ev.Type == "response.created" && ev.Response.ID != "" {
@@ -1374,7 +1387,7 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 		session.BindResponse(context.Background(), ev.Item.ID, providerName, apiKeyIDOf(c))
 	}
 	if peek.usageSet || !responsesTerminalEvents[ev.Type] {
-		return
+		return responsesEventForClient(c, payload, ev.Response.Model)
 	}
 	// The terminal event carries the authoritative usage; a failed terminal may
 	// omit it (usageSet stays false and the handler's estimate fallback governs).
@@ -1394,6 +1407,7 @@ func noteResponsesDataEvent(c *gin.Context, payload []byte, session *router.Sess
 	// 方案 L1 stream: executed tool types from the terminal object's output
 	// items (read-only, types only).
 	setResponsesBillingOutput(c, payload)
+	return responsesEventForClient(c, payload, ev.Response.Model)
 }
 
 func setResponsesUsage(c *gin.Context, raw []byte) {
