@@ -26,7 +26,6 @@ type AdminHandlers struct {
 	Debug         *DebugHandler
 	License       *LicenseHandler
 	Preferences   *PreferencesHandler
-	ErrorRule     *ErrorRuleHandler
 	Routing       *RoutingHandler
 	Onboarding    *OnboardingHandler
 	Templates     *TemplateHandler
@@ -116,7 +115,6 @@ func ProvideAdminHandlers(deps *AdminDeps) *AdminHandlers {
 		),
 		License:     NewLicenseHandler(deps.DB, deps.Config),
 		Preferences: NewPreferencesHandler(deps.Repos.UserRepo, deps.AuditSvc),
-		ErrorRule:   NewErrorRuleHandler(deps.Repos.ErrorRuleRepo, deps.AuditSvc),
 		Routing:     NewRoutingHandler(deps.DB, deps.Repos.ProviderModelRepo),
 		Onboarding: func() *OnboardingHandler {
 			h := NewOnboardingHandler(

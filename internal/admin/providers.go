@@ -560,28 +560,6 @@ func (h *ProviderHandler) syncRegistry(p *model.Provider) error {
 	return nil
 }
 
-// ApplyDiscovered puts a provider row the platform keeps in step with something
-// outside itself — a compute source's discovered endpoint — on this instance's
-// registry, the same load every admin write path does, and tells the other
-// instances. A disabled row is taken off instead of put on.
-func (h *ProviderHandler) ApplyDiscovered(p *model.Provider) error {
-	if err := h.syncRegistry(p); err != nil {
-		return err
-	}
-	h.cache.Invalidate()
-	if h.cacheSvc != nil {
-		h.cacheSvc.FlushAll(context.Background())
-	}
-	if h.OnRegistryChange != nil {
-		if p.Status == 1 {
-			h.OnRegistryChange("reload", p.Name)
-		} else {
-			h.OnRegistryChange("remove", p.Name)
-		}
-	}
-	return nil
-}
-
 func (h *ProviderHandler) Test(c *gin.Context) {
 	orgID := GetOrgID(c)
 	id := parseID(c.Param("id"))

@@ -859,10 +859,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.PUT("/model-catalog/:name", middleware.RequireAction(permCache, "model:update"), handlers.ModelCatalog.Update)
 		adminGroup.DELETE("/model-catalog/:name", middleware.RequireAction(permCache, "model:update"), handlers.ModelCatalog.Delete)
 
-		adminGroup.GET("/error-rules", middleware.RequireAction(permCache, "error_rule:list"), handlers.ErrorRule.List)
-		adminGroup.POST("/error-rules", middleware.RequireAction(permCache, "error_rule:create"), handlers.ErrorRule.Create)
-		adminGroup.PUT("/error-rules/:id", middleware.RequireAction(permCache, "error_rule:update"), handlers.ErrorRule.Update)
-		adminGroup.DELETE("/error-rules/:id", middleware.RequireAction(permCache, "error_rule:delete"), handlers.ErrorRule.Delete)
+		// Error classification rules (Pro): the management routes are registered by the
+		// commercial overlay (cmd/server/routes.go). The table and the hot-path reader
+		// (service.ErrorClassifier) stay here.
 
 		// Keys
 		adminGroup.POST("/keys", middleware.RequireAction(permCache, "key:create"), handlers.Key.Create)
