@@ -265,7 +265,10 @@ func (h *KeyHandler) Create(c *gin.Context) {
 	}
 
 	if h.auditSvc != nil {
-		h.auditSvc.LogFromContext(c, "key:create", "key", "", input.Name, service.AuditDetail(map[string]any{"after": map[string]any{"name": input.Name, "key_prefix": result.KeyPrefix, "max_calls": input.MaxCalls, "call_period": input.CallPeriod, "concurrency_limit": input.ConcurrencyLimit, "project_id": result.ProjectID, "application_id": result.ApplicationID}}))
+		// The row names the key it created, by id as well as by name: names are
+		// not unique, and every later row about the key (update, regenerate,
+		// delete) carries the id.
+		h.auditSvc.LogFromContext(c, "key:create", "key", fmt.Sprintf("%d", result.ID), input.Name, service.AuditDetail(map[string]any{"after": map[string]any{"name": input.Name, "key_prefix": result.KeyPrefix, "max_calls": input.MaxCalls, "call_period": input.CallPeriod, "concurrency_limit": input.ConcurrencyLimit, "project_id": result.ProjectID, "application_id": result.ApplicationID}}))
 	}
 
 	emailSent := false
