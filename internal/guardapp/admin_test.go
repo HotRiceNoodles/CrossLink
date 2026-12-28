@@ -165,9 +165,10 @@ func TestAdminLoginAndForcePasswordChange(t *testing.T) {
 
 	tok := loginAs(t, r, "admin", bootstrapPassword)
 	// 未改密：管理面 403（放行码 force_password_change），改密端点本身可达
-	w := doJSON(t, r, http.MethodGet, "/admin/api/guardrails", tok, "")
+	// 护栏规则的管理接口已随护栏管理面搬到商业 overlay；这里只需要一个受保护的路由。
+	w := doJSON(t, r, http.MethodGet, "/admin/api/guard/tokens", tok, "")
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "force_password_change") {
-		t.Fatalf("pre-change guardrails: %d %s", w.Code, w.Body.String())
+		t.Fatalf("pre-change tokens: %d %s", w.Code, w.Body.String())
 	}
 	w = doJSON(t, r, http.MethodGet, "/admin/api/auth/permissions", tok, "")
 	if w.Code != http.StatusOK {
@@ -181,9 +182,9 @@ func TestAdminLoginAndForcePasswordChange(t *testing.T) {
 	}
 
 	unlocked := adminSession(t, r)
-	w = doJSON(t, r, http.MethodGet, "/admin/api/guardrails", unlocked, "")
+	w = doJSON(t, r, http.MethodGet, "/admin/api/guard/tokens", unlocked, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("post-change guardrails: %d %s", w.Code, w.Body.String())
+		t.Fatalf("post-change tokens: %d %s", w.Code, w.Body.String())
 	}
 	// 改密前签发的 token 随即失效（审计 #15 / #24）：guard 的版本号此前既不签进
 	// token，改密时也不前进，旧 token 能一直用到过期。
@@ -200,7 +201,7 @@ func TestAdminLoginAndForcePasswordChange(t *testing.T) {
 	}
 	// 新登录签发的 token 带当前版本号，照常可用。
 	fresh := jsonStr(t, w.Body.Bytes(), "token")
-	if w := doJSON(t, r, http.MethodGet, "/admin/api/guardrails", fresh, ""); w.Code != http.StatusOK {
+	if w := doJSON(t, r, http.MethodGet, "/admin/api/guard/tokens", fresh, ""); w.Code != http.StatusOK {
 		t.Fatalf("token from a fresh login after the change: %d %s", w.Code, w.Body.String())
 	}
 }
@@ -222,7 +223,7 @@ func TestAdminChangePasswordGuards(t *testing.T) {
 		}
 	}
 	// 账号未动：首登闸门仍在
-	if w := doJSON(t, r, http.MethodGet, "/admin/api/guardrails", tok, ""); w.Code != http.StatusForbidden {
+	if w := doJSON(t, r, http.MethodGet, "/admin/api/guard/tokens", tok, ""); w.Code != http.StatusForbidden {
 		t.Fatalf("a refused change must leave the first-login gate on: %d %s", w.Code, w.Body.String())
 	}
 
@@ -269,8 +270,9 @@ func TestAdminLoginFailures(t *testing.T) {
 func TestAdminRBAC(t *testing.T) {
 	r, a, db := newTestAdminAPI(t)
 	// 给 member 角色授 guard:event_view（在缓存装载前写入——缓存反映装载时点）。
-	// member 在 postgres 链上自带 guardrail:list/guardrail:test（000021）；本用例
-	// 验证的是"没有动作位 → 403"，先收回链给的 guard 类动作位。
+	// member 在 postgres 链上自带 guard 类动作位（000021）；本用例验证的是
+	// "没有动作位 → 403"，先收回链给的 guard 类动作位。护栏规则的管理接口
+	// （guardrail:* 动作位）在商业 overlay 里注册，不在这张表上。
 	memberRoleID, err := roleIDByName(db, model.RoleMember)
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +290,6 @@ func TestAdminRBAC(t *testing.T) {
 
 	tok := loginAs(t, r, "member1", "member-pass-123")
 	for _, tc := range []struct{ path string }{
-		{"/admin/api/guardrails"},
 		{"/admin/api/guard/tokens"},
 	} {
 		if w := doJSON(t, r, http.MethodGet, tc.path, tok, ""); w.Code != http.StatusForbidden {
@@ -305,94 +306,6 @@ func TestAdminRBAC(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "guard:event_view") {
 		t.Fatalf("member permissions: %d %s", w.Code, w.Body.String())
 	}
-}
-
-// 路径 4：规则 CRUD（复用网关 handler）+ 管理面建的规则真实进入检测管线
-func TestAdminGuardrailCRUDAndDetection(t *testing.T) {
-	r, a, db := newTestAdminAPIWithIngest(t)
-	tok := adminSession(t, r)
-
-	// 端到端准备：ingest 凭证（default org = 种子 org id 1）
-	ingestTok, err := a.Tokens.Create(context.Background(), 1, "admin-crud-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	body := `{"name":"admin-rule","type":"keyword_filter","direction":"both","config":{"blocklist":["admin-secret-42"]}}`
-	w := doJSON(t, r, http.MethodPost, "/admin/api/guardrails", tok, body)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("create rule: %d %s", w.Code, w.Body.String())
-	}
-	var created struct {
-		Data struct {
-			ID    int64  `json:"id"`
-			OrgID *int64 `json:"org_id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.Data.ID == 0 {
-		t.Fatalf("create body: %s", w.Body.String())
-	}
-	if created.Data.OrgID == nil || *created.Data.OrgID != 1 {
-		t.Fatalf("rule must be org-scoped to admin org 1, got %v", created.Data.OrgID)
-	}
-	id := created.Data.ID
-
-	// 管理面建的规则即刻生效：同 org 检测命中 block
-	w = doJSON(t, r, http.MethodPost, "/api/v1/detect", ingestTok.Token,
-		`{"trace_id":"admin-crud-1","protocol":"generic","content":"leak admin-secret-42 here"}`)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"verdict":"block"`) {
-		t.Fatalf("detect with admin-created rule: %d %s", w.Code, w.Body.String())
-	}
-
-	// test 端点（规则引擎单测）
-	w = doJSON(t, r, http.MethodPost, "/admin/api/guardrails/"+itoa(id)+"/test", tok, `{"text":"x admin-secret-42"}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("rule test: %d %s", w.Code, w.Body.String())
-	}
-	// 更新 → 禁用后不再命中
-	if w := doJSON(t, r, http.MethodPut, "/admin/api/guardrails/"+itoa(id), tok, `{"enabled":false}`); w.Code != http.StatusOK {
-		t.Fatalf("update rule: %d %s", w.Code, w.Body.String())
-	}
-	w = doJSON(t, r, http.MethodPost, "/api/v1/detect", ingestTok.Token,
-		`{"trace_id":"admin-crud-2","protocol":"generic","content":"leak admin-secret-42 again"}`)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"verdict":"allow"`) {
-		t.Fatalf("disabled rule must not hit: %d %s", w.Code, w.Body.String())
-	}
-	// 删除
-	if w := doJSON(t, r, http.MethodDelete, "/admin/api/guardrails/"+itoa(id), tok, ""); w.Code != http.StatusOK {
-		t.Fatalf("delete rule: %d %s", w.Code, w.Body.String())
-	}
-	var n int64
-	db.Model(&guardrail.GuardrailRule{}).Where("id = ?", id).Count(&n)
-	if n != 0 {
-		t.Fatalf("rule row must be gone")
-	}
-}
-
-func itoa(v int64) string {
-	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(string(rune(0))+fmtItoa(v), string(rune(0)), ""), " ", ""))
-}
-
-func fmtItoa(v int64) string {
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var b [24]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
 }
 
 // 路径 5：ingest 凭证 CRUD——明文只出现一次、列表不回显哈希、吊销/重置
@@ -515,4 +428,26 @@ func TestAdminEventsOrgFilterAndStats(t *testing.T) {
 	if !strings.Contains(s, `"open":1`) {
 		t.Fatalf("stats open: %s", s)
 	}
+}
+
+func fmtItoa(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	var b [24]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
 }

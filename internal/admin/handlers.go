@@ -23,7 +23,6 @@ type AdminHandlers struct {
 	Key           *KeyHandler
 	Usage         *UsageHandler
 	System        *SystemHandler
-	Debug         *DebugHandler
 	License       *LicenseHandler
 	Preferences   *PreferencesHandler
 	Routing       *RoutingHandler
@@ -105,13 +104,6 @@ func ProvideAdminHandlers(deps *AdminDeps) *AdminHandlers {
 			deps.Health,
 			deps.RetryBudget,
 			deps.AuditSvc,
-		),
-		Debug: NewDebugHandler(
-			deps.DebugStore,
-			deps.AuditSvc,
-			deps.Svcs.KeySvc,
-			deps.Config.Server.Port,
-			deps.DB,
 		),
 		License:     NewLicenseHandler(deps.DB, deps.Config),
 		Preferences: NewPreferencesHandler(deps.Repos.UserRepo, deps.AuditSvc),

@@ -16,11 +16,11 @@ import (
 	"gorm.io/gorm"
 )
 
-// 最小 Admin API（M1 Step 8）：JWT 登录、护栏规则 CRUD（复用网关
-// GuardrailHandler，审计传 nil——其对 nil 全容忍）、ingest 凭证 CRUD、
-// 事件查询（org 过滤强制）与基础统计。RBAC 复用 RequireAction + 动作位：
-// 规则走 guardrail:*（Community 档既有位），guard 独有位 guard:token_manage /
-// guard:event_view。
+// 最小 Admin API（M1 Step 8）：JWT 登录、ingest 凭证 CRUD、事件查询（org 过滤
+// 强制）与基础统计。RBAC 复用 RequireAction + 动作位：guard 独有位
+// guard:token_manage / guard:event_view。护栏规则的 CRUD 与提示词安全（Pro）
+// 不在这里注册：商业构建经 Hooks.RegisterRoutes 挂入（overlay/guardapp），
+// Community 构建的授权门对 guardrail:* 动作位本来就答 403。
 //
 // 复用边界（sqlite 约束，见 bootstrap.go）：JWTAuthMiddleware 的请求内
 // 查询全部 Select 指定列，可直接复用；网关 LoginHandler/ChangeForcedPassword
@@ -33,17 +33,6 @@ func (a *App) registerAdminRoutes(r *gin.Engine) {
 	// 未改密的种子管理员只能触达自服务端点。
 	authed.POST("/auth/change-forced-password", a.handleChangeForcedPassword)
 	authed.GET("/auth/permissions", a.handlePermissions)
-
-	gr := admin.NewGuardrailHandler(a.DB, a.Guardrail, nil)
-	gr.RegisterPromptSecurity(authed, middleware.RequireAction(a.PermCache, "guardrail:list"), middleware.RequireAction(a.PermCache, "guardrail:update"), middleware.RequireAction(a.PermCache, "key:update"))
-	authed.GET("/guardrails", middleware.RequireAction(a.PermCache, "guardrail:list"), gr.List)
-	authed.POST("/guardrails", middleware.RequireAction(a.PermCache, "guardrail:create"), gr.Create)
-	authed.PUT("/guardrails/:id", middleware.RequireAction(a.PermCache, "guardrail:update"), gr.Update)
-	authed.DELETE("/guardrails/:id", middleware.RequireAction(a.PermCache, "guardrail:delete"), gr.Delete)
-	authed.POST("/guardrails/:id/copy", middleware.RequireAction(a.PermCache, "guardrail:create"), gr.CopyRule)
-	authed.GET("/guardrails/versions", middleware.RequireAction(a.PermCache, "guardrail:list"), gr.Versions)
-	authed.POST("/guardrails/:id/rollback", middleware.RequireAction(a.PermCache, "guardrail:update"), gr.Rollback)
-	authed.POST("/guardrails/:id/test", middleware.RequireAction(a.PermCache, "guardrail:test"), gr.Test)
 
 	tok := middleware.RequireAction(a.PermCache, "guard:token_manage")
 	authed.GET("/guard/tokens", tok, a.handleTokenList)

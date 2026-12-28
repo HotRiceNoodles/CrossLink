@@ -1,4 +1,4 @@
-.PHONY: build run test test-ci test-e2e test-g0-eval test-usage-soak test-integration lint fmt fmt-check clean release release-snapshot changelog
+.PHONY: build run test test-ci test-e2e test-usage-soak test-integration lint fmt fmt-check clean release release-snapshot changelog
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
@@ -16,8 +16,9 @@ run:
 	go run ./cmd/server
 
 # 测试分层（2026-11-20 提速）：默认 `make test` 只跑单元层——重型验收件由
-# env 门控自动跳过（BEHAVIOR_G0_EVAL / BEHAVIOR_PERF_TEST / KB_POISON_*）。
-# CI（.github/workflows/test.yml）= test-ci + test-e2e，master 另跑 test-g0-eval。
+# env 门控自动跳过（USAGE_SOAK_TEST）。行为基线的 G0 验收评测
+# （原 test-g0-eval）已随功能迁到商业仓,在它的合并树里跑。
+# CI（.gitlab-ci.yml 与 .github/workflows/test.yml）= test-ci + test-e2e + test-usage-soak。
 test:
 	go test ./...
 
@@ -32,10 +33,6 @@ test-e2e:
 # Windows 本机 ~168s；默认全量测试跳过，CI soak 作业每次 push 必跑）。
 test-usage-soak:
 	USAGE_SOAK_TEST=1 go test -count=1 -timeout 12m ./internal/handler/
-
-# G0 验收评测（门槛 2/3/4 证据件，默认全量测试跳过）。
-test-g0-eval:
-	BEHAVIOR_G0_EVAL=1 go test -count=1 -run 'TestG0' -v -timeout 20m ./internal/behavior/
 
 # The integration-tagged tests in internal/dialect, against the throwaway
 # PostgreSQL that deployments/docker-compose.test.yaml starts.

@@ -22,7 +22,6 @@ import (
 
 	"github.com/crosslink/internal/admin"
 	"github.com/crosslink/internal/apidoc"
-	"github.com/crosslink/internal/behavior"
 	"github.com/crosslink/internal/billingintegrity"
 	"github.com/crosslink/internal/config"
 	"github.com/crosslink/internal/crypto"
@@ -293,11 +292,11 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 	// Wire guardrail engine callbacks
 	guardrailSvc.SetIsDebugEnabled(debugStore.IsEnabled)
 	guardrailSvc.SetRedisClient(rdb)
-	// Cross-instance rules/settings reload: subscribe for the process
-	// lifetime. Convergence on other instances is TTL-bounded best-effort,
-	// not atomic; staleness is observable via
-	// cl_guardrail_rules_last_loaded_success_timestamp_seconds.
-	guardrailSvc.StartReloadSubscription(context.Background())
+	// The cross-instance rules/settings reload subscription (StartReloadSubscription)
+	// is started by the commercial wiring (cmd/server/routes.go): only an
+	// edition that can change rules through the console has anyone to hear
+	// from. Community has no caller of NotifyRulesChanged left and relies on
+	// the engine's bounded TTL reload.
 	if ext.Gate != nil {
 		guardrailSvc.SetCheckLicenseTier(ext.Gate.CurrentTier)
 	}
@@ -899,38 +898,13 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.GET("/usage/:id", middleware.RequireAction(permCache, "usage:detail"), handlers.Usage.Get)
 		adminGroup.GET("/routing/stats", middleware.RequireAction(permCache, "routing:stats"), handlers.Routing.Stats)
 
-		// Guardrails (Community baseline)
-		guardrailHandler := admin.NewGuardrailHandler(db, guardrailSvc, ext.Deps.AuditSvc)
-		guardrailHandler.RegisterPromptSecurity(adminGroup, middleware.RequireAction(permCache, "guardrail:list"), middleware.RequireAction(permCache, "guardrail:update"), middleware.RequireAction(permCache, "key:update"))
-		adminGroup.GET("/guardrails", middleware.RequireAction(permCache, "guardrail:list"), guardrailHandler.List)
-		adminGroup.POST("/guardrails", middleware.RequireAction(permCache, "guardrail:create"), guardrailHandler.Create)
-		adminGroup.PUT("/guardrails/:id", middleware.RequireAction(permCache, "guardrail:update"), guardrailHandler.Update)
-		adminGroup.DELETE("/guardrails/:id", middleware.RequireAction(permCache, "guardrail:delete"), guardrailHandler.Delete)
-		// M3-A versioning: history (sanitized) + rollback-as-new-version, same
-		// RBAC actions as rule list/update.
-		adminGroup.GET("/guardrails/versions", middleware.RequireAction(permCache, "guardrail:list"), guardrailHandler.Versions)
-		adminGroup.POST("/guardrails/:id/rollback", middleware.RequireAction(permCache, "guardrail:update"), guardrailHandler.Rollback)
-		adminGroup.POST("/guardrails/:id/copy", middleware.RequireAction(permCache, "guardrail:create"), guardrailHandler.CopyRule)
-		adminGroup.POST("/guardrails/:id/test", middleware.RequireAction(permCache, "guardrail:test"), guardrailHandler.Test)
-		adminGroup.GET("/guardrails/stats", middleware.RequireAction(permCache, "guardrail:list"), guardrailHandler.Stats)
-		adminGroup.GET("/guardrails/config", middleware.RequireAction(permCache, "guardrail:list"), guardrailHandler.GetConfig)
-		adminGroup.PUT("/guardrails/config", middleware.RequireAction(permCache, "guardrail:update"), guardrailHandler.UpdateConfig)
+		// Guardrail rules and prompt security (Pro): the routes are registered by
+		// the commercial overlay (cmd/server/routes.go). The engine, the tables
+		// and the hot-path checks stay here.
 
-		// Behavior baseline anomalies (M2, frozen v4.0 D4 — ledger CRUD is
-		// Community mechanism; action bits are Pro-tier so Community builds 403).
-		// observe-only: confirm/dismiss are terminal verdicts + tolerance feedback
-		// (D10/D14), never enforcement.
-		behaviorHandler := admin.NewBehaviorHandler(db, ext.Deps.AuditSvc, func() bool { return settingsProvider.Behavior().Enabled })
-		adminGroup.GET("/behavior/anomalies", middleware.RequireAction(permCache, "behavior:view"), behaviorHandler.ListAnomalies)
-		adminGroup.GET("/behavior/anomalies/:id", middleware.RequireAction(permCache, "behavior:view"), behaviorHandler.GetAnomaly)
-		adminGroup.GET("/behavior/coverage", middleware.RequireAction(permCache, "behavior:view"), behaviorHandler.Coverage)
-		adminGroup.GET("/behavior/status", middleware.RequireAction(permCache, "behavior:view"), behaviorHandler.Status)
-		adminGroup.POST("/behavior/anomalies/:id/confirm", middleware.RequireAction(permCache, "behavior:manage"), behaviorHandler.Confirm)
-		adminGroup.POST("/behavior/anomalies/:id/dismiss", middleware.RequireAction(permCache, "behavior:manage"), behaviorHandler.Dismiss)
-		// M3 反馈闭环：行为指纹候选复核（人在环；approve 不自动生效，D2）。
-		adminGroup.GET("/behavior/fingerprints", middleware.RequireAction(permCache, "behavior:view"), behaviorHandler.ListFingerprints)
-		adminGroup.POST("/behavior/fingerprints/:id/approve", middleware.RequireAction(permCache, "behavior:manage"), behaviorHandler.ApproveFingerprint)
-		adminGroup.POST("/behavior/fingerprints/:id/retire", middleware.RequireAction(permCache, "behavior:manage"), behaviorHandler.RetireFingerprint)
+		// Behavior baseline ledger (Pro): the anomaly and fingerprint routes are
+		// registered by the commercial overlay (cmd/server/routes.go). The tables
+		// (internal/model) and the migrations that create them stay here.
 
 		// Playground (community-core) — interactive testing for all modes
 		// (chat/stream/image/tts/stt/video/responses). Multimodal modes
@@ -1010,13 +984,10 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		adminGroup.GET("/user/profile", profileHandler.Get)
 		adminGroup.PUT("/user/profile", profileHandler.Update)
 
-		// Debug
-		adminGroup.GET("/debug/entries", middleware.RequireAction(permCache, "debug:list"), handlers.Debug.List)
-		adminGroup.GET("/debug/config", middleware.RequireAction(permCache, "debug:list"), handlers.Debug.GetDebugConfig)
-		adminGroup.PUT("/debug/config", middleware.RequireAction(permCache, "debug:clear"), handlers.Debug.UpdateDebugConfig)
-		adminGroup.GET("/debug/entries/:seq", middleware.RequireAction(permCache, "debug:list"), handlers.Debug.Get)
-		adminGroup.POST("/debug/entries/:seq/replay", middleware.RequireAction(permCache, "debug:list"), handlers.Debug.Replay)
-		adminGroup.DELETE("/debug/entries", middleware.RequireAction(permCache, "debug:clear"), handlers.Debug.Clear)
+		// The debug console (Pro) — the entries, their replay and the capture
+		// policy — is registered by the commercial overlay (cmd/server/routes.go).
+		// What stays here is the seam: the store (internal/debug) and the
+		// middleware that records into it, off unless the policy turns it on.
 
 		// PAT management (self-service scoped tokens)
 		patSvc := service.NewPatService(repos.PatTokenRepo)
@@ -1337,13 +1308,9 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 			go svcs.DataLensAggSvc.Run(appCtx)
 		}
 	}
-	// Behavior baseline aggregation M1 (docs/plans/2026-11-19-behavior-baseline-defense.md,
-	// frozen v4.0). Background-only per D6: rollups/baselines are computed off the
-	// request path entirely; unlike DataLens this aggregation is portable SQL
-	// (WHERE range + Go-side bucketing, D9), so it runs on every dialect.
-	// 学习开关=运行时设置（settings.behavior_enabled,页面热切换,yaml 值为基线默认）
-	// ——循环常驻,每 tick 读快照,关=本轮静默跳过。
-	go behavior.Run(appCtx, db, func() bool { return settingsProvider.Behavior().Enabled })
+	// Behavior baseline aggregation (Pro) has no loop in the Community build:
+	// the engine is the commercial overlay's, which starts it (see
+	// registerCommercialRoutes in cmd/server/routes.go).
 	// Update cache size gauge periodically via approximate counter
 	go func() {
 		ticker := time.NewTicker(5 * time.Minute)
