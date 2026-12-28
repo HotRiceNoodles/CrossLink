@@ -64,6 +64,14 @@ func (w *incrementalResponseWriter) Write(p []byte) (int, error) {
 }
 func (w *incrementalResponseWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
 func (w *incrementalResponseWriter) Flush()                            { w.ResponseWriter.Flush() }
+
+// WriteGatewayEvent writes a frame the gateway itself produces — not upstream
+// content — straight to the client. The console's usage block is one: it is
+// written after the upstream's stream is over, and the relay refuses anything
+// that follows the terminal event.
+func (w *incrementalResponseWriter) WriteGatewayEvent(s string) (int, error) {
+	return w.ResponseWriter.WriteString(s)
+}
 func (w *incrementalResponseWriter) observe() {
 	if result := w.gate.Result; result != nil {
 		w.c.Set("guardrail_triggered", true)

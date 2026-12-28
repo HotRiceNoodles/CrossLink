@@ -265,7 +265,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		// first, so that the event stands on its own even when the upstream's
 		// last line was cut before its own blank line.
 		if !end.refused && !end.clientGone {
-			h.writeUsageEvent(c, "\n\n"+responsesUsageBlock(c, latencyMs, route.Provider.Name(), usage))
+			h.writeGatewayEvent(c, "\n\n"+responsesUsageBlock(c, latencyMs, route.Provider.Name(), usage))
 		}
 		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latencyMs, 0, 0, nil, usage)
 		return
@@ -420,21 +420,20 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		// The console still gets what the turn took, as the chat stream tells
 		// it for a stream that broke off — after the event that says so.
 		latencyMs := time.Since(start).Milliseconds()
-		h.writeUsageEvent(c, responsesUsageBlock(c, latencyMs, route.Provider.Name(), streamUsage()))
+		h.writeGatewayEvent(c, responsesUsageBlock(c, latencyMs, route.Provider.Name(), streamUsage()))
 		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latencyMs, 0, 0, nil, streamUsage())
 		return
 	}
 	emit(builder.Finish(lastChunkUsage.ToUsage(), finishReason, req.Model))
 	// The usage event goes before [DONE]. Under a strict guardrail it is held
 	// with everything else, and withheld with it when the guardrail refuses.
+	// Under incremental inspection it follows the terminal event, so it takes
+	// the gateway's way round the relay (writeGatewayEvent).
 	doneBlock := responsesUsageBlock(c, time.Since(start).Milliseconds(), route.Provider.Name(), streamUsage()) + "data: [DONE]\n\n"
 	if strict {
 		held = append(held, doneBlock)
 	} else {
-		c.Writer.WriteString(doneBlock)
-		if f, _ := c.Writer.(http.Flusher); f != nil {
-			f.Flush()
-		}
+		h.writeGatewayEvent(c, doneBlock)
 	}
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() && h.guardrailSvc.StreamModeFor(c.Request.Context()) != "incremental" {
 		grCtx, grCancel := guardResponseCtx(c, h.guardrailSvc)
@@ -532,10 +531,30 @@ func responsesUsageBlock(c *gin.Context, latencyMs int64, providerName string, u
 	return "data: " + string(data) + "\n\n"
 }
 
-// writeUsageEvent sends a usage block to the console and flushes it. A write
-// that fails means nobody is listening; nothing else is done about it.
-func (h *PlaygroundHandler) writeUsageEvent(c *gin.Context, block string) {
-	if _, err := c.Writer.WriteString(block); err != nil {
+// gatewayEventWriter is implemented by the response writer that incremental
+// stream inspection installs: a frame the gateway itself produces is not
+// upstream content, and goes straight to the client.
+type gatewayEventWriter interface {
+	WriteGatewayEvent(string) (int, error)
+}
+
+// writeGatewayEvent sends a frame the gateway itself produces — the console's
+// usage block, with [DONE] after it on the translated path — and flushes it.
+// A write that fails means nobody is listening; nothing else is done about it.
+//
+// The block is written after the upstream's stream is over. Under incremental
+// stream inspection the relay refuses any data after the terminal event: it
+// took this block for a broken upstream stream and closed every console
+// Responses stream with "stream inspection failed" (2026-12-26, when the block
+// was added, to 2026-12-28). So the block does not go through the relay.
+func (h *PlaygroundHandler) writeGatewayEvent(c *gin.Context, block string) {
+	var err error
+	if g, ok := c.Writer.(gatewayEventWriter); ok {
+		_, err = g.WriteGatewayEvent(block)
+	} else {
+		_, err = c.Writer.WriteString(block)
+	}
+	if err != nil {
 		return
 	}
 	if f, _ := c.Writer.(http.Flusher); f != nil {
