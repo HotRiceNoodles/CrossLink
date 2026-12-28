@@ -24,6 +24,8 @@ import (
 //	init [flags]                   interactive installer, exit
 //	-version                       print what the binary is, exit
 //	-healthcheck                   ask the server in this container for /livez, exit
+//	tls-selfsign [flags]           mint a self-signed server certificate, exit
+//	tls-check [flags]              report whether a certificate and key can be served, exit
 //
 // It returns false when args do not select one of these modes, and the caller
 // proceeds to start the server. When it returns true the process is about to
@@ -50,6 +52,12 @@ func Dispatch(args []string) bool {
 		return true
 	case "-healthcheck", "--healthcheck":
 		os.Exit(HealthcheckCommand())
+		return true
+	case "tls-selfsign":
+		os.Exit(selfSignCertCommand(args[1:], os.Stdout, os.Stderr))
+		return true
+	case "tls-check":
+		os.Exit(tlsCheckCommand(args[1:], os.Stdout, os.Stderr))
 		return true
 	}
 	return false
