@@ -60,6 +60,7 @@ func newAggSQLite(t *testing.T) *gorm.DB {
 // would have let finish.
 func newAggSQLiteNamed(t *testing.T, name string) *gorm.DB {
 	t.Helper()
+	skipIfTheDayIsTurning(t)
 	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", name)), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
@@ -89,18 +90,63 @@ func newAggSQLiteNamed(t *testing.T, name string) *gorm.DB {
 type aggSeedTimes struct {
 	y14   time.Time // yesterday 14:05 — bulk of the data
 	y15   time.Time // yesterday 15:10 — second hourly bucket
-	today time.Time // now-30m — inside the rolling 3h window
+	today time.Time // inside the rolling 3h window, and on today's date
+}
+
+// aggSeedTimesFor is where seedAggData stamps its rows for a test running at
+// now: two hours of yesterday, and one row inside the aggregator's rolling
+// window.
+func aggSeedTimesFor(now time.Time) aggSeedTimes {
+	now = now.UTC()
+	y := now.AddDate(0, 0, -1)
+	// For half an hour after the day turns, "now minus thirty minutes" belongs
+	// to yesterday: the backfill of yesterday takes it, and so does every count
+	// of yesterday's rows in assertAggregatorLifecycle (the test failed each day
+	// from 00:00 to 00:30 UTC). The start of the current hour serves instead —
+	// it is on today's date whatever the clock says, and inside the rolling
+	// window all the same.
+	today := now.Add(-30 * time.Minute)
+	if today.Day() != now.Day() {
+		today = now.Truncate(time.Hour)
+	}
+	return aggSeedTimes{
+		y14:   time.Date(y.Year(), y.Month(), y.Day(), 14, 5, 0, 0, time.UTC),
+		y15:   time.Date(y.Year(), y.Month(), y.Day(), 15, 10, 0, 0, time.UTC),
+		today: today,
+	}
+}
+
+// The rows are stamped against the clock, and the lifecycle counts them by UTC
+// day — so wherever in the day it runs, today's row has to stay on today's
+// side of the day boundary and inside the rolling window, and yesterday's
+// rows on the day before. The half hour after midnight is where it went wrong.
+func TestAggSeedTimes_WhereverTheClockStands(t *testing.T) {
+	t.Parallel()
+	day := func(ts time.Time) string { return ts.UTC().Format("2006-01-02") }
+	for _, now := range []time.Time{
+		time.Date(2026, 12, 28, 0, 0, 0, 500_000_000, time.UTC), // just after the day turns
+		time.Date(2026, 12, 28, 0, 19, 0, 0, time.UTC),
+		time.Date(2026, 12, 28, 0, 29, 59, 999_999_999, time.UTC), // the last instant before now-30m is today's
+		time.Date(2026, 12, 28, 0, 30, 0, 0, time.UTC),
+		time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC),
+		time.Date(2026, 12, 28, 23, 59, 45, 0, time.UTC), // the latest a run starts (skipIfTheDayIsTurning)
+	} {
+		ts := aggSeedTimesFor(now)
+		// The aggregator's hourly window starts here (aggregateHourly, the
+		// default lookback).
+		windowStart := now.Add(-3 * time.Hour).Truncate(time.Hour)
+		assert.Equal(t, day(now), day(ts.today), "%s: today's row is on today's date", now)
+		assert.False(t, ts.today.After(now), "%s: today's row is not in the future", now)
+		assert.False(t, ts.today.Before(windowStart), "%s: today's row is inside the rolling window", now)
+		yesterday := day(now.AddDate(0, 0, -1))
+		assert.Equal(t, yesterday, day(ts.y14), "%s: the 14:05 rows are on yesterday's date", now)
+		assert.Equal(t, yesterday, day(ts.y15), "%s: the 15:10 row is on yesterday's date", now)
+	}
 }
 
 func seedAggData(t *testing.T, db *gorm.DB) aggSeedTimes {
 	t.Helper()
-	now := time.Now().UTC()
-	y := now.AddDate(0, 0, -1)
-	ts := aggSeedTimes{
-		y14:   time.Date(y.Year(), y.Month(), y.Day(), 14, 5, 0, 0, time.UTC),
-		y15:   time.Date(y.Year(), y.Month(), y.Day(), 15, 10, 0, 0, time.UTC),
-		today: now.Add(-30 * time.Minute),
-	}
+	ts := aggSeedTimesFor(time.Now())
 
 	org := int64(1)
 	key := int64(7)
@@ -168,6 +214,47 @@ func seedAggData(t *testing.T, db *gorm.DB) aggSeedTimes {
 		require.NoError(t, db.Create(&events[i]).Error, "event %d", i)
 	}
 	return ts
+}
+
+// skipIfTheDayIsTurning is what newAggSQLiteNamed starts with. The tests on
+// that database lay their rows out by UTC calendar day and let the aggregator
+// read the clock itself, so a run the day turns in the middle of holds one
+// day's rows against another's: the backfill of yesterday takes the wrong day,
+// a second day's rows turn up, or the full fold runs twice. Each takes up to
+// four seconds (backfill sleeps two seconds a day); a run that starts this
+// close to midnight is left to the next one.
+const aggTestDayTurnMargin = 15 * time.Second
+
+func skipIfTheDayIsTurning(t *testing.T) {
+	t.Helper()
+	now := time.Now().UTC()
+	if left, turning := dayTurnsWithin(now, aggTestDayTurnMargin); turning {
+		t.Skipf("the UTC day turns in %s, while this test runs", left.Round(time.Second))
+	}
+}
+
+// dayTurnsWithin says whether the UTC day of now ends within d, and how much
+// of it is left.
+func dayTurnsWithin(now time.Time, d time.Duration) (left time.Duration, turning bool) {
+	left = now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour).Sub(now)
+	return left, left < d
+}
+
+// The guard has to stay this narrow: one that never fires lets a run straddle
+// the day again, one that always fires skips every test on the database for
+// good — a green run in which none of them was executed.
+func TestDayTurnsWithin(t *testing.T) {
+	t.Parallel()
+	at := func(h, m, s int) time.Time { return time.Date(2026, 12, 28, h, m, s, 0, time.UTC) }
+	left, turning := dayTurnsWithin(at(23, 59, 46), aggTestDayTurnMargin)
+	assert.True(t, turning, "14 s before the day turns")
+	assert.Equal(t, 14*time.Second, left)
+	_, turning = dayTurnsWithin(at(23, 59, 45), aggTestDayTurnMargin)
+	assert.False(t, turning, "15 s before it: the lifecycle still fits")
+	_, turning = dayTurnsWithin(at(0, 0, 0), aggTestDayTurnMargin)
+	assert.False(t, turning, "as the day turns, a whole day lies ahead")
+	_, turning = dayTurnsWithin(at(12, 0, 0), aggTestDayTurnMargin)
+	assert.False(t, turning, "at noon")
 }
 
 func TestAggregatorCycleSQLite(t *testing.T) {

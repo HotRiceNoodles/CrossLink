@@ -65,12 +65,15 @@ data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress
 
 // pgResponsesUpstream answers the passthrough (3A) with body — a Responses object or
 // an SSE stream — and chat (3B) like pgCacheChatProvider (its stream also writes 200 cache tokens).
+// got is the request body it was last handed on the passthrough.
 type pgResponsesUpstream struct {
 	pgCacheChatProvider
 	body string
+	got  []byte
 }
 
-func (p *pgResponsesUpstream) Responses(context.Context, []byte, string) (io.ReadCloser, int, error) {
+func (p *pgResponsesUpstream) Responses(_ context.Context, req []byte, _ string) (io.ReadCloser, int, error) {
+	p.got = req
 	return io.NopCloser(strings.NewReader(p.body)), http.StatusOK, nil
 }
 
@@ -80,6 +83,13 @@ const pgRespExtra = `{"supports_responses":true,"cache_read_multiplier":0.5,` +
 
 func newResponsesPlayground(t *testing.T, body, extra string) (*PlaygroundHandler, *gorm.DB) {
 	t.Helper()
+	return newResponsesPlaygroundWith(t, &pgResponsesUpstream{pgCacheChatProvider: pgCacheChatProvider{pgStreamProvider{name: "fake"}}, body: body}, extra)
+}
+
+// newResponsesPlaygroundWith is newResponsesPlayground with the provider of the
+// caller's choice.
+func newResponsesPlaygroundWith(t *testing.T, up provider.Provider, extra string) (*PlaygroundHandler, *gorm.DB) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
@@ -88,7 +98,6 @@ func newResponsesPlayground(t *testing.T, body, extra string) (*PlaygroundHandle
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
 
-	up := &pgResponsesUpstream{pgCacheChatProvider: pgCacheChatProvider{pgStreamProvider{name: "fake"}}, body: body}
 	reg := provider.NewRegistry()
 	reg.Register("fake", up)
 	resolver := router.NewResolver(reg, &pgCacheModelRepo{extra: extra}, nil, map[router.StrategyName]router.RoutingStrategy{

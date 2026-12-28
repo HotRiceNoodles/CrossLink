@@ -190,11 +190,14 @@ func TestPlayground_StreamChat_RecordsCacheTokensAndPricedCost(t *testing.T) {
 // playgroundUsageEvent decodes the gateway's own {"type":"usage"} event from a
 // playground SSE body (what the console reads for latency / provider / tokens).
 type pgClientUsage struct {
-	Input               int `json:"input"`
-	Output              int `json:"output"`
-	CacheReadTokens     int `json:"cache_read_tokens"`
-	CacheCreationTokens int `json:"cache_creation_tokens"`
-	ReasoningTokens     int `json:"reasoning_tokens"`
+	Input               int   `json:"input"`
+	Output              int   `json:"output"`
+	CacheReadTokens     int   `json:"cache_read_tokens"`
+	CacheCreationTokens int   `json:"cache_creation_tokens"`
+	ReasoningTokens     int   `json:"reasoning_tokens"`
+	LatencyMs           int64 `json:"latency_ms"`
+	// FirstTokenMs is the time to the model's first output; null when none arrived.
+	FirstTokenMs *int `json:"first_token_ms"`
 }
 
 func playgroundUsageEvent(t *testing.T, sseBody string) pgClientUsage {
