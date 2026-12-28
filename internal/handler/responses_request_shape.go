@@ -57,21 +57,6 @@ func responsesFirstTokenMs(c *gin.Context, start time.Time) int64 {
 	return firstTokenMsValue(start, at)
 }
 
-// responsesChunkWrote reports whether a translated-stream delta carries
-// anything the model wrote — the chat stream's own rule for its first token:
-// reply text, reasoning, a refusal, a tool call's name or arguments.
-func responsesChunkWrote(delta domain.OpenAIChunkDelta) bool {
-	if delta.Content != "" || delta.ReasoningContent != "" || delta.Reasoning != "" || delta.Refusal != "" {
-		return true
-	}
-	for i := range delta.ToolCalls {
-		if delta.ToolCalls[i].Function.Name != "" || delta.ToolCalls[i].Function.Arguments != "" {
-			return true
-		}
-	}
-	return false
-}
-
 func responsesOutputTallyOf(c *gin.Context) *token.Tally {
 	v, ok := c.Get(responsesOutputTallyKey)
 	if !ok {

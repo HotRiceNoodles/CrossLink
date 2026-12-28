@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,14 +38,21 @@ type responsesAnswer struct {
 // with the next scripted answer (the last one repeats). It offers the
 // response header, like the real OpenAI-compatible adapter. A respond func,
 // when set, replaces the scripted answers — for bodies that stall or break.
+// It keeps a copy of every request body it was handed (received).
 type responsesScriptedProvider struct {
 	name    string
 	answers []responsesAnswer
 	respond func(ctx context.Context) (io.ReadCloser, int, http.Header, error)
 	calls   atomic.Int64
+
+	mu     sync.Mutex
+	bodies [][]byte
 }
 
 func (p *responsesScriptedProvider) ResponsesWithHeader(ctx context.Context, body []byte, key string) (io.ReadCloser, int, http.Header, error) {
+	p.mu.Lock()
+	p.bodies = append(p.bodies, bytes.Clone(body))
+	p.mu.Unlock()
 	n := int(p.calls.Add(1)) - 1
 	if p.respond != nil {
 		return p.respond(ctx)
@@ -71,6 +80,17 @@ func (p *responsesScriptedProvider) StreamChat(context.Context, *domain.OpenAIRe
 
 func (p *responsesScriptedProvider) Name() string { return p.name }
 
+// received lists the request bodies the upstream was handed, in order.
+func (p *responsesScriptedProvider) received() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.bodies))
+	for i, b := range p.bodies {
+		out[i] = string(b)
+	}
+	return out
+}
+
 var (
 	_ provider.Provider                = (*responsesScriptedProvider)(nil)
 	_ provider.ResponsesProvider       = (*responsesScriptedProvider)(nil)
@@ -79,12 +99,14 @@ var (
 
 // responsesRouteSpec is one mapping behind "test-model". Weight decides the
 // order of the chain: a zero-weight route is never picked first, so it is
-// the failover.
+// the failover. model is the mapping's upstream model; empty names it after
+// the provider, "<name>-model".
 type responsesRouteSpec struct {
 	name   string
 	prov   provider.Provider
 	weight int
 	extra  string // mapping extra_config
+	model  string // the mapping's upstream model; empty names it "<name>-model"
 }
 
 func newResponsesRefusalResolver(t *testing.T, specs ...responsesRouteSpec) *routerpkg.Resolver {
@@ -93,8 +115,12 @@ func newResponsesRefusalResolver(t *testing.T, specs ...responsesRouteSpec) *rou
 	rows := make([]model.ProviderModel, 0, len(specs))
 	for i, s := range specs {
 		reg.Register(s.name, s.prov)
+		upstreamModel := s.model
+		if upstreamModel == "" {
+			upstreamModel = s.name + "-model"
+		}
 		rows = append(rows, model.ProviderModel{
-			ID: int64(i + 1), ProviderModel: s.name + "-model", Weight: s.weight, Status: 1,
+			ID: int64(i + 1), ProviderModel: upstreamModel, Weight: s.weight, Status: 1,
 			ExtraConfig: datatypes.JSON(s.extra), Provider: model.Provider{ID: int64(i + 1), Name: s.name, Status: 1},
 		})
 	}

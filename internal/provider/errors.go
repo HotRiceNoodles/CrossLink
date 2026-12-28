@@ -492,16 +492,22 @@ func IsRetryableError(err error) bool {
 }
 
 // AttemptTimeout reports a failure caused by a deadline rather than by an
-// answer: the attempt's own context expired, or a transport timeout fired
-// (the stream transport's header timeout, an adapter's client timeout — on
-// Go 1.23+ those answer context.DeadlineExceeded too). It cannot tell a
-// client that went away from a route that kept the gateway waiting; the
-// caller can, by looking at the request's own context.
+// answer: the attempt's own context expired, a transport timeout fired (the
+// stream transport's header timeout, an adapter's client timeout — on Go
+// 1.23+ those answer context.DeadlineExceeded too), or an adapter ran out of
+// a deadline of its own and said so with a timeout-typed ProviderError — the
+// async image poll bridge, whose budget is not the request's context. It
+// cannot tell a client that went away from a route that kept the gateway
+// waiting; the caller can, by looking at the request's own context.
 func AttemptTimeout(err error) bool {
 	if err == nil {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var pe *ProviderError
+	if errors.As(err, &pe) && pe.ErrorType == ErrorTimeout {
 		return true
 	}
 	var netErr net.Error
