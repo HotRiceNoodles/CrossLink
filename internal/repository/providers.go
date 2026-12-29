@@ -23,8 +23,6 @@ type Repos struct {
 	OrgRepo                  *OrgRepo
 	ErrorRuleRepo            *ErrorRuleRepo
 	PatTokenRepo             *PatTokenRepo
-	DataLensStore            MetricsStore // interface — set in FullSetup where dialect is available
-	DataLensRepo             *DataLensRepository
 	PricingRuleRepo          *PricingRuleRepo
 	RoutingRuleRepo          *RoutingRuleRepo
 	ModelCatalogRepo         *ModelCatalogRepo
@@ -50,7 +48,6 @@ func ProvideRepos(db *gorm.DB) *Repos {
 		OrgRepo:                  NewOrgRepo(db),
 		ErrorRuleRepo:            NewErrorRuleRepo(db),
 		PatTokenRepo:             NewPatTokenRepo(db),
-		DataLensRepo:             NewDataLensRepository(db),
 		PricingRuleRepo:          NewPricingRuleRepo(db),
 		RoutingRuleRepo:          NewRoutingRuleRepo(db),
 		ModelCatalogRepo:         NewModelCatalogRepo(db),

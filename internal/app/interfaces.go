@@ -14,7 +14,6 @@ import (
 	"github.com/crosslink/internal/mcp"
 	"github.com/crosslink/internal/middleware"
 	"github.com/crosslink/internal/provider"
-	"github.com/crosslink/internal/repository"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/secret"
 	"github.com/crosslink/internal/service"
@@ -64,23 +63,23 @@ type AppDeps struct {
 	PricingEngine *service.PricingEngine
 	// RuleEngine evaluates the routing rules (000141); the overlay's admin
 	// handler needs it for the online simulate and the post-write invalidation.
-	RuleEngine     *router.RuleEngine
-	GuardrailSvc   *guardrail.GuardrailService
-	Config         *config.Config
-	Settings       *settings.Provider // runtime DB-backed operational config (P2)
-	PermCache      *middleware.PermissionCache
-	KeySvc         *service.KeyService
-	DebugStore     *debug.Store
-	Crypto         crypto.CryptoProvider
-	OrgCache       *middleware.OrgCache
-	TeamCache      *middleware.TeamCache    // budget / rate-limit / attribution metadata of teams
-	ProjectCache   *middleware.ProjectCache // budget and token quota of projects
-	AuditSvc       *service.AuditService    // set by commercial ExtraPublicRoutes; nil in Community
-	VideoTaskSvc   *service.VideoTaskService
-	DataLensStore  repository.MetricsStore
-	DataLensRepo   *repository.DataLensRepository
-	DataLensAggSvc *service.DataLensAggregatorService // manual aggregate refresh seam (POST /datalens/refresh-aggregates); always constructed, only Run() is dialect-gated
-	AppCtx         context.Context                    // application-lifetime context for background goroutines
+	RuleEngine   *router.RuleEngine
+	GuardrailSvc *guardrail.GuardrailService
+	Config       *config.Config
+	Settings     *settings.Provider // runtime DB-backed operational config (P2)
+	PermCache    *middleware.PermissionCache
+	KeySvc       *service.KeyService
+	DebugStore   *debug.Store
+	Crypto       crypto.CryptoProvider
+	OrgCache     *middleware.OrgCache
+	TeamCache    *middleware.TeamCache    // budget / rate-limit / attribution metadata of teams
+	ProjectCache *middleware.ProjectCache // budget and token quota of projects
+	AuditSvc     *service.AuditService    // set by commercial ExtraPublicRoutes; nil in Community
+	VideoTaskSvc *service.VideoTaskService
+	// The DataLens engine (metrics store, report and schedule repository,
+	// aggregator) is the commercial overlay's: registerCommercialRoutes builds
+	// it from DB, Dialect, RDB, Config and Settings.
+	AppCtx context.Context // application-lifetime context for background goroutines
 	// AdminHandlers are the community admin handlers, set during FullSetup
 	// before ExtraRoutes runs. The overlay's key rotation (000140) rides on
 	// the provider handler's key storage and after-change hooks.

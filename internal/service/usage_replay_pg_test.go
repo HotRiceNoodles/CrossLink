@@ -71,13 +71,14 @@ func TestUsageService_ReplayOnThePartitionedTable(t *testing.T) {
 	assert.EqualValues(t, 5, usageRows(t, db))
 }
 
-// The DataLens cleanup cycle is what applies raw_logs_days. 0 — the default
-// — keeps every row. Too short a retention, a missing export directory and
-// a plain usage_logs are said once and are not errors: nothing was lost,
-// and the next cycle could not do better. Nor does anything go in the first
-// warmup after a start: an upgrade compares usage_logs' row count with one
-// taken just before, and would take a month dropped in between for lost rows.
-func TestDataLensAggregatorAppliesRawLogsRetention(t *testing.T) {
+// The scheduled raw usage-log retention is what applies raw_logs_days. 0 —
+// the default — keeps every row. Too short a retention, a missing export
+// directory and a plain usage_logs are said once and are not errors: nothing
+// was lost, and the next cycle could not do better. Nor does anything go in
+// the first warmup after a start: an upgrade compares usage_logs' row count
+// with one taken just before, and would take a month dropped in between for
+// lost rows.
+func TestRawLogsRetention_AppliesToThePartitionedTable(t *testing.T) {
 	pg := dialecttest.PG(t)
 	db := pg.DB
 	exportDir := t.TempDir()
@@ -95,47 +96,44 @@ func TestDataLensAggregatorAppliesRawLogsRetention(t *testing.T) {
 		require.NoError(t, db.Raw("SELECT to_regclass(?) IS NOT NULL", june2025.Partition()).Scan(&there).Error)
 		return there
 	}
-	// settled is the aggregator of a process that has been up for longer than
-	// the warmup.
-	settled := func(days int, exportTo string) *DataLensAggregatorService {
-		svc := NewDataLensAggregatorService(db, pg.Dia, config.DataLensConfig{
-			Retention: config.DataLensRetention{RawLogsDays: days, ExportDir: exportTo},
-		})
+	// settled is the retention of a process that has been up for longer than
+	// the warmup, on a connection whose dialect partitions by month.
+	settled := func(database *gorm.DB, days int, exportTo string) *RawLogsRetentionService {
+		svc := NewRawLogsRetentionService(database, true, 0, config.DataLensRetention{RawLogsDays: days, ExportDir: exportTo})
 		svc.startedAt = time.Now().Add(-2 * svc.retentionWarmup)
 		return svc
 	}
+	cycle := func(svc *RawLogsRetentionService) error { return svc.runRetentionCycle(t.Context()) }
 
 	oldMonth()
-	fresh := settled(120, exportDir)
+	fresh := settled(db, 120, exportDir)
 	fresh.startedAt = time.Now()
 	assert.GreaterOrEqual(t, fresh.retentionWarmup, time.Hour, "a whole default interval")
-	require.NoError(t, fresh.cleanupRetentionPolicy(t.Context()))
+	require.NoError(t, cycle(fresh))
 	require.True(t, partition(), "not in the warmup after a start")
 	entries, err := os.ReadDir(exportDir)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 
-	require.NoError(t, settled(0, exportDir).cleanupRetentionPolicy(t.Context()))
+	require.NoError(t, cycle(settled(db, 0, exportDir)))
 	require.True(t, partition(), "0 keeps the rows for good")
 
-	require.NoError(t, settled(config.RawLogsMinRetentionDays-1, exportDir).cleanupRetentionPolicy(t.Context()))
+	require.NoError(t, cycle(settled(db, config.RawLogsMinRetentionDays-1, exportDir)))
 	assert.True(t, partition(), "below the minimum nothing is dropped")
 
-	require.NoError(t, settled(120, exportDir).cleanupRetentionPolicy(t.Context()))
+	require.NoError(t, cycle(settled(db, 120, exportDir)))
 	assert.False(t, partition(), "a month entirely past the retention goes")
 	entries, err = os.ReadDir(exportDir)
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "after its rows were written out")
 
 	oldMonth()
-	require.NoError(t, settled(120, "").cleanupRetentionPolicy(t.Context()))
+	require.NoError(t, cycle(settled(db, 120, "")))
 	assert.True(t, partition(), "without a directory to export to the month stays")
 
 	// A usage_logs that is still a plain table.
 	plain := plainUsageLogsWithRows(t)
-	require.NoError(t, NewDataLensAggregatorService(plain, pg.Dia, config.DataLensConfig{
-		Retention: config.DataLensRetention{RawLogsDays: 120, ExportDir: exportDir},
-	}).cleanupRetentionPolicy(t.Context()))
+	require.NoError(t, cycle(settled(plain, 120, exportDir)))
 	assert.EqualValues(t, 1, usageRows(t, plain))
 }
 

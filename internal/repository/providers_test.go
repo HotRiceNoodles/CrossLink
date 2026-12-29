@@ -24,10 +24,6 @@ func TestProvideReposLeavesNoNilRepo(t *testing.T) {
 	var nilFields []string
 	for i := 0; i < repos.NumField(); i++ {
 		field := repos.Field(i)
-		// DataLensStore waits for FullSetup, where the dialect is known.
-		if repos.Type().Field(i).Name == "DataLensStore" {
-			continue
-		}
 		switch field.Kind() {
 		case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func:
 			if field.IsNil() {

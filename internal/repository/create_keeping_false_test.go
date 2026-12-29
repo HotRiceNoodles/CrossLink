@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/crosslink/internal/model"
 	sqlite "github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,33 +97,4 @@ func TestCreateKeepingFalse(t *testing.T) {
 		require.NoError(t, db.Model(&keepFalseRow{}).Count(&n).Error)
 		assert.Zero(t, n)
 	})
-}
-
-// DataLensSchedule is created through the community repository; a schedule saved disabled must
-// not be picked up by the scheduler.
-func TestDataLensRepo_CreateScheduleKeepsDisabled(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
-	// default:now() does not parse on SQLite, so the table is written by hand
-	require.NoError(t, db.Exec(`CREATE TABLE datalens_schedules (
-		id integer primary key, org_id integer not null, user_id integer not null, team_id integer,
-		name text not null, report_id integer not null, cron text not null,
-		timezone text not null default 'Asia/Shanghai', channels text not null,
-		enabled boolean not null default true, last_run_at datetime, next_run_at datetime,
-		created_at datetime not null default current_timestamp, updated_at datetime not null default current_timestamp,
-		deleted_at datetime)`).Error)
-	repo := NewDataLensRepository(db)
-
-	sched := &model.DataLensSchedule{OrgID: 1, UserID: 1, Name: "audit-sim", ReportID: 0, Cron: "0 0 1 1 *", Channels: "[]", Enabled: false}
-	require.NoError(t, repo.CreateSchedule(context.Background(), sched))
-	var stored model.DataLensSchedule
-	require.NoError(t, db.First(&stored, sched.ID).Error)
-	assert.False(t, stored.Enabled, "stored value")
-	assert.False(t, sched.Enabled, "value left in the struct")
-
-	sched = &model.DataLensSchedule{OrgID: 1, UserID: 1, Name: "audit-sim-on", Cron: "0 0 1 1 *", Channels: "[]", Enabled: true}
-	require.NoError(t, repo.CreateSchedule(context.Background(), sched))
-	stored = model.DataLensSchedule{} // a loaded primary key would become a condition of the next query
-	require.NoError(t, db.First(&stored, sched.ID).Error)
-	assert.True(t, stored.Enabled)
 }

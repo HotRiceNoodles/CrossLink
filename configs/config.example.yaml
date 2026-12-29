@@ -266,7 +266,10 @@ mcp:
                          # still permission-checked, guardrail-checked and
                          # audited under its method name. Restart-required.
 
-# DataLens usage analytics: raw log retention, hourly/daily metric aggregation.
+# DataLens usage analytics. The raw log retention (raw_logs_days, export_dir) applies to every
+# edition and runs under the same `enabled` switch and `aggregation.interval`. The aggregation, the
+# aggregates' retention and the report sender are the commercial editions' (Pro/Enterprise); the
+# Community edition reads them and does nothing.
 # Bootstrap default — retention/from fields editable at runtime in Settings;
 # enabled/interval/lookback/backfill need a restart.
 # datalens:

@@ -148,7 +148,7 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 
 	// Services
 	cacheRdb := InitCacheRedis(cfg.Cache.Redis)
-	svcs := service.ProvideServices(repos, rdb, cacheRdb, db, &cfg.Cache, cryptoProvider, cfg.DataLens, dia, cfg.Gateway.BudgetMarkerTTL, cfg.Gateway.BudgetReapInterval)
+	svcs := service.ProvideServices(repos, rdb, cacheRdb, db, &cfg.Cache, cryptoProvider, cfg.Gateway.BudgetMarkerTTL, cfg.Gateway.BudgetReapInterval)
 	guardrailSvc := guardrail.NewGuardrailService(db, rdb)
 	// Adaptive-tuning seam (commercial-only; nil in Community = identity).
 	if ext != nil && ext.GuardrailConfigTransform != nil {
@@ -400,11 +400,6 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 
 	// Handlers
 
-	// A DataLens query no pre-aggregation level covers is aggregated from
-	// usage_logs, with the hourly aggregation's own SELECT.
-	dataLensStore := repository.NewPgMetricsStore(db, dia)
-	dataLensStore.SetOnTheFlySource(svcs.DataLensAggSvc.OnTheFly)
-
 	// Populate extension deps for Commercial
 	ext.Deps = &AppDeps{
 		DB:             db,
@@ -434,9 +429,6 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		OrgCache:       orgCache,
 		TeamCache:      teamCache,
 		ProjectCache:   projectCache,
-		DataLensStore:  dataLensStore,
-		DataLensRepo:   repos.DataLensRepo,
-		DataLensAggSvc: svcs.DataLensAggSvc,
 		AppCtx:         appCtx,
 	}
 	openaiHandler, anthropicHandler := newGatewayProtocolHandlers(infra, svcs, guardrailSvc)
@@ -1273,40 +1265,13 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 			}
 		}
 	}()
-	// DataLens aggregation background goroutine
-	if cfg.DataLens.Enabled {
-		// U-11: the aggregation SQL is Postgres-dialect ($N placeholders,
-		// expression-target ON CONFLICT ... EXCLUDED). SQLite has no
-		// expression conflict targets — refuse to start the loop there
-		// instead of erroring every cycle.
-		if n := dia.Name(); n != "postgres" && n != "kingbase" {
-			slog.Error("DataLens aggregation requires PostgreSQL/Kingbase (aggregation SQL uses $N placeholders and expression ON CONFLICT targets); DataLens disabled on this dialect", "dialect", n)
-		} else {
-			// A usage_logs that is not partitioned is said once by its renewal
-			// (internal/usagepart.Renew), which also runs when DataLens is off;
-			// a retention that cannot act on it is said by the retention itself.
-			// Retention day counts hot-reload via runtime settings (interval /
-			// lookback / enabled stay boot-pinned, labeled restart-required).
-			svcs.DataLensAggSvc.SetSettingsProvider(settingsProvider)
-			// One scheduled cycle per interval across the fleet (docs/design/
-			// stateless-scale-out.md §3.3): the holder keeps the lock for the
-			// interval, so a replica that ticks later in the same interval skips —
-			// replicas are rarely started together, so their ticks rarely coincide.
-			// The TTL stops just short of the interval: expired by the holder's
-			// next tick, free for whichever replica ticks first after that.
-			if rdb != nil {
-				interval, _ := time.ParseDuration(cfg.DataLens.Agg.Interval)
-				if interval <= 0 {
-					interval = time.Hour
-				}
-				hold := interval - 2*time.Second
-				if hold < interval/2 {
-					hold = interval / 2
-				}
-				svcs.DataLensAggSvc.SetScheduledRunLock(service.RedisRunLock(rdb, "datalens:aggregate", hold))
-			}
-			go svcs.DataLensAggSvc.Run(appCtx)
-		}
+	// Raw usage-log retention (datalens.retention.raw_logs_days) is every
+	// edition's loop (internal/app/raw_logs_retention.go). The DataLens
+	// aggregation, which used to end each of its cycles with it, has no loop
+	// in the Community build: the engine is the commercial overlay's, which
+	// starts it (see registerCommercialRoutes in cmd/server/routes.go).
+	if retention := newRawLogsRetention(db, dia, rdb, cfg, settingsProvider); retention != nil {
+		go retention.Run(appCtx)
 	}
 	// Behavior baseline aggregation (Pro) has no loop in the Community build:
 	// the engine is the commercial overlay's, which starts it (see

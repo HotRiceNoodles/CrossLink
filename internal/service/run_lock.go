@@ -27,6 +27,20 @@ const runLockKeyPrefix = "cl:run:"
 // fails, the caller runs as a single-instance deployment does. A cycle that
 // fails gives the lock back, so another replica retries at its own tick; a
 // replica that dies mid-cycle holds the lock until the TTL, and no longer.
+//
+// IntervalRunLock is that lock for a job that ticks once per interval: the
+// TTL stops just short of the interval — expired by the holder's next tick,
+// free for whichever replica ticks first after that, and never so short
+// that a slow cycle outlivives it. Replicas are rarely started together, so
+// their ticks rarely coincide.
+func IntervalRunLock(rdb *redis.Client, name string, interval time.Duration) func(context.Context) (release func(), ok bool) {
+	hold := interval - 2*time.Second
+	if hold < interval/2 {
+		hold = interval / 2
+	}
+	return RedisRunLock(rdb, name, hold)
+}
+
 func RedisRunLock(rdb *redis.Client, name string, ttl time.Duration) func(context.Context) (release func(), ok bool) {
 	key := runLockKeyPrefix + name
 	return func(ctx context.Context) (func(), bool) {
