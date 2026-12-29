@@ -272,6 +272,14 @@ func FullSetup(cfg *config.Config, db *gorm.DB, rdb *redis.Client, ext *Extensio
 		svcs.UsageSvc.SetContentLogEnabled(logContentSetting.Value == "true")
 	}
 
+	// Every usage row is written with its billing lines (model.UsageBillingLine).
+	// Their table comes with migration 000152. Without it every row is still
+	// written, without its lines, and the write path says so once — this
+	// says it at start, where an operator looks first.
+	if !db.Migrator().HasTable(&model.UsageBillingLine{}) {
+		slog.Error("usage billing lines will not be recorded: table usage_billing_lines is missing (has migration 000152 run?)")
+	}
+
 	// Debug store（容量/体积上限为部署参数；采样策略三键持久化于 system_settings，启动读回）
 	debugStore := debug.NewStore(100, 10*1024*1024)
 	var debugModeSetting model.SystemSetting

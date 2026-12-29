@@ -32,6 +32,7 @@ type stubVideoProvider struct {
 	status  string
 	failing bool
 	queries int // GetVideoTaskStatus calls
+	usage   *domain.VideoUsage
 }
 
 func (p *stubVideoProvider) queryCount() int {
@@ -57,7 +58,7 @@ func (p *stubVideoProvider) GetVideoTaskStatus(context.Context, string, string) 
 	if p.failing {
 		return nil, assert.AnError
 	}
-	return &domain.VideoTask{TaskID: "up-1", Status: p.status, Model: "vid", VideoURL: "https://v/1.mp4"}, nil
+	return &domain.VideoTask{TaskID: "up-1", Status: p.status, Model: "vid", VideoURL: "https://v/1.mp4", Usage: p.usage}, nil
 }
 
 func (p *stubVideoProvider) setStatus(status string, failing bool) {

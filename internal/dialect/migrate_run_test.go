@@ -108,12 +108,12 @@ func TestRunMigrations_SaysWhatItApplied(t *testing.T) {
 	applied := lines(first, "database migrations applied")
 	require.Len(t, applied, 1, first)
 	assert.Contains(t, applied[0], "from=none")
-	assert.Contains(t, applied[0], "000151_usage_logs_stream_end_and_estimate_markers", "the chain's last migration")
+	assert.Contains(t, applied[0], "000152_usage_billing_lines", "the chain's last migration")
 	assert.NotContains(t, first, "database schema up to date")
 
 	require.NoError(t, p.RunMigrations(context.Background()))
 	second := logs()
 	assert.Len(t, lines(second, "database migrations applied"), 1, "nothing left to apply on the next start")
 	assert.Contains(t, second, "database schema up to date")
-	assert.Contains(t, second, "version=151")
+	assert.Contains(t, second, "version=152")
 }

@@ -54,7 +54,12 @@ type VideoSubmitParams struct {
 	TeamID          int64
 	PriceMultiplier float64
 	InputPrice      float64
-	Prompt          string
+	// ListInputPrice is the mapping's input price before any pricing rule,
+	// where one priced the route (InputPrice is then the rule's). The task's
+	// row records no pricing record, so its billing line names the list price
+	// from here. 0: InputPrice is the list price.
+	ListInputPrice float64
+	Prompt         string
 	// BudgetScopes: limits collected by BudgetCheck at submission; ensureBilled
 	// reports the final cost to each so budgets update at completion (within the
 	// poll interval) instead of waiting for the hourly calibration.
@@ -76,6 +81,7 @@ type VideoTaskState struct {
 	TeamID          int64
 	PriceMultiplier float64
 	InputPrice      float64
+	ListInputPrice  float64
 	BudgetScopes    []BudgetScope
 	Attribution     Attribution
 	CreatedAt       int64
@@ -160,6 +166,8 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 			"team_id":          strconv.FormatInt(params.TeamID, 10),
 			"price_multiplier": strconv.FormatFloat(params.PriceMultiplier, 'f', -1, 64),
 			"input_price":      strconv.FormatFloat(params.InputPrice, 'f', -1, 64),
+			// Absent in a task from before the list price was kept: read back as 0.
+			"list_input_price": strconv.FormatFloat(params.ListInputPrice, 'f', -1, 64),
 			"model":            params.Model,
 			"created_at":       strconv.FormatInt(createdAt, 10),
 			"request_prompt":   truncateString(params.Prompt, 200),
@@ -190,6 +198,7 @@ func (s *VideoTaskService) SubmitTask(ctx context.Context, params VideoSubmitPar
 				TeamID:          params.TeamID,
 				PriceMultiplier: params.PriceMultiplier,
 				InputPrice:      params.InputPrice,
+				ListInputPrice:  params.ListInputPrice,
 				BudgetScopes:    params.BudgetScopes,
 				Attribution:     params.Attribution,
 				CreatedAt:       createdAt,
@@ -397,6 +406,7 @@ func (s *VideoTaskService) getStoredState(ctx context.Context, gwTaskID string) 
 		teamID, _ := strconv.ParseInt(m["team_id"], 10, 64)
 		priceMultiplier, _ := strconv.ParseFloat(m["price_multiplier"], 64)
 		inputPrice, _ := strconv.ParseFloat(m["input_price"], 64)
+		listInputPrice, _ := strconv.ParseFloat(m["list_input_price"], 64)
 		createdAt, _ := strconv.ParseInt(m["created_at"], 10, 64)
 		var budgetScopes []BudgetScope
 		if bs := m["budget_scopes"]; bs != "" {
@@ -418,6 +428,7 @@ func (s *VideoTaskService) getStoredState(ctx context.Context, gwTaskID string) 
 			TeamID:          teamID,
 			PriceMultiplier: priceMultiplier,
 			InputPrice:      inputPrice,
+			ListInputPrice:  listInputPrice,
 			BudgetScopes:    budgetScopes,
 			Attribution:     attribution,
 			CreatedAt:       createdAt,
@@ -478,10 +489,29 @@ func (s *VideoTaskService) ensureBilled(ctx context.Context, gwTaskID string, st
 		return // already billed
 	}
 
-	// Log usage
+	// Log usage. A video is priced by the piece, at the mapping's input
+	// price; an upstream that reports what it charged is billed that instead.
 	cost := state.InputPrice
+	meter := VideoMeter(cost, map[string]any{"priced_by": "video"})
+	// The mapping's price before the pricing rule, where one priced the
+	// route; else the price is the list price.
+	listPrice := cost
+	if state.ListInputPrice > 0 {
+		listPrice = state.ListInputPrice
+	}
+	meter.ListUnitPrice = &listPrice
 	if task.Usage != nil && task.Usage.Cost > 0 {
 		cost = task.Usage.Cost
+		// The upstream's figure has no list price of its own; what it says
+		// about the video rides along.
+		attrs := map[string]any{"priced_by": "upstream"}
+		if task.Usage.DurationSeconds > 0 {
+			attrs["duration_seconds"] = task.Usage.DurationSeconds
+		}
+		if task.Usage.Resolution != "" {
+			attrs["resolution"] = task.Usage.Resolution
+		}
+		meter = VideoMeter(cost, attrs)
 	}
 
 	s.usageSvc.Submit(state.Attribution.ApplyTo(&UsageEntry{
@@ -493,6 +523,7 @@ func (s *VideoTaskService) ensureBilled(ctx context.Context, gwTaskID string, st
 		PriceMultiplier: state.PriceMultiplier,
 		StatusCode:      200,
 		PrecomputedCost: cost,
+		Meters:          []Meter{meter},
 	}))
 
 	// Report the customer-billable cost (upstream cost × key multiplier) to

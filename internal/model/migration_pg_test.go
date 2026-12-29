@@ -7,8 +7,11 @@ import (
 
 	"github.com/crosslink/internal/dialect/dialecttest"
 	"github.com/golang-migrate/migrate/v4"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // pgAtVersion 在一次性 PostgreSQL 库上用真实迁移链迁到 version，返回可继续按步
@@ -763,4 +766,60 @@ func TestComputeSourcesMigration(t *testing.T) {
 	var extra string
 	require.NoError(t, db.Raw(`SELECT extra_config::text FROM providers WHERE name = 'mig-managed'`).Scan(&extra).Error)
 	require.JSONEq(t, `{"note": "kept"}`, extra, "the channel stays, as an ordinary one")
+}
+
+// 用量计费明细（迁移 000152）：在已经有用量行的库上建出 usage_billing_lines。它是
+// 一张普通表，不碰别的表；主键是重放时认出同一事件靠的那一个，三个索引给按时间、
+// 按密钥、按组织的汇总。模型与迁移建出来的表要对得上：经模型写一行，原样读回。
+// 回退只删这张表，用量行不受影响。不可 t.Parallel。
+func TestUsageBillingLinesMigration(t *testing.T) {
+	pg, m := pgAtVersion(t, 151)
+	db := pg.DB
+	insertUsageLog(t, db, "r1", "", "")
+	require.False(t, db.Migrator().HasTable("usage_billing_lines"))
+
+	require.NoError(t, m.Steps(1), "000152 up must apply cleanly")
+	require.True(t, db.Migrator().HasTable("usage_billing_lines"))
+
+	var indexes []string
+	require.NoError(t, db.Raw(`SELECT indexname FROM pg_indexes WHERE tablename = 'usage_billing_lines' ORDER BY indexname`).Scan(&indexes).Error)
+	require.Equal(t, []string{
+		"idx_usage_billing_lines_api_key_created", "idx_usage_billing_lines_created_at",
+		"idx_usage_billing_lines_org_created", "usage_billing_lines_pkey",
+	}, indexes)
+
+	list := 2.0
+	line := &UsageBillingLine{
+		// The column keeps whole microseconds: written with more, the time
+		// would not read back as the same instant.
+		EventID: "e1", LineNo: 1, CreatedAt: time.Now().Truncate(time.Microsecond), OrgID: 1, APIKeyID: 2, ModelUsed: "m", Currency: "CNY",
+		Meter: BillingMeterCacheRead, Unit: "token", Quantity: 8000,
+		SupplierUnitPrice: 0.2, ListUnitPrice: &list, CustomerUnitPrice: 0.24,
+		SupplierAmount: 1.6, CustomerAmount: 1.92,
+		Attrs: datatypes.JSON(`{"estimated":true}`),
+	}
+	require.NoError(t, db.Create(line).Error)
+	var back UsageBillingLine
+	require.NoError(t, db.Where("event_id = ? AND line_no = ?", "e1", 1).First(&back).Error)
+	// jsonb keeps a spacing of its own ("{"estimated": true}"): attrs are the
+	// same JSON, and every other column reads back as it was written.
+	assert.JSONEq(t, `{"estimated":true}`, string(back.Attrs))
+	line.Attrs, back.Attrs = nil, nil
+	assert.Equal(t, *line, back, "a line reads back as it was written")
+	line.Attrs = datatypes.JSON(`{"estimated":true}`)
+
+	// The same line again — a replay of the event — is a no-op.
+	replay := db.Clauses(clause.OnConflict{DoNothing: true}).Create(line)
+	require.NoError(t, replay.Error)
+	assert.Zero(t, replay.RowsAffected, "the replay conflicts on the primary key and is skipped")
+
+	// A negative quantity is not a metered amount.
+	negative := &UsageBillingLine{EventID: "e1", LineNo: 2, CreatedAt: time.Now().Truncate(time.Microsecond), Currency: "CNY", Meter: BillingMeterInput, Unit: "token", Quantity: -1}
+	require.Error(t, db.Create(negative).Error)
+
+	require.NoError(t, m.Steps(-1), "000152 down must apply cleanly")
+	require.False(t, db.Migrator().HasTable("usage_billing_lines"))
+	var usageRows int64
+	require.NoError(t, db.Raw(`SELECT count(*) FROM usage_logs`).Scan(&usageRows).Error)
+	assert.EqualValues(t, 1, usageRows, "rollback drops the lines table, not usage rows")
 }

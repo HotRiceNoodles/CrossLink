@@ -247,6 +247,16 @@ type UsageEntry struct {
 	// fields existed decodes as "" / false.
 	StreamEnd       string
 	TokensEstimated bool
+	// PricingInputs and Meters say how the cost of this entry was computed,
+	// where that is more than quantity times price: the cache pricing, the
+	// service tier, the builtin tool fees of a Responses request; and the
+	// non-token quantities (images, speech characters, seconds, videos).
+	// They feed the billing lines (BuildBillingLines) and nothing else — the
+	// cost itself is already in the entry. Serialized through the disk spool
+	// like the rest of the entry, so a line written before they existed
+	// decodes them as absent: that row is written without its lines.
+	PricingInputs *PricingInputs `json:",omitempty"`
+	Meters        []Meter        `json:",omitempty"`
 }
 
 func (e *UsageEntry) cost() float64 {
@@ -450,7 +460,7 @@ func (s *UsageService) Submit(entry *UsageEntry) {
 
 func (s *UsageService) Log(ctx context.Context, entry *UsageEntry) {
 	log := buildUsageLog(entry)
-	if err := s.repo.Create(ctx, log); err != nil {
+	if err := s.create(ctx, log, entry); err != nil {
 		slog.Error("failed to write usage log", "error", err)
 		return
 	}
@@ -470,7 +480,7 @@ func (s *UsageService) LogChecked(ctx context.Context, entry *UsageEntry) error 
 		return nil
 	}
 	log := buildUsageLog(kept[0])
-	if err := s.repo.Create(ctx, log); err != nil {
+	if err := s.create(ctx, log, kept[0]); err != nil {
 		slog.Error("failed to write usage log", "error", err)
 		return err
 	}
@@ -500,7 +510,7 @@ func (s *UsageService) LogBatchChecked(ctx context.Context, entries []*UsageEntr
 	for i, e := range entries {
 		logs[i] = buildUsageLog(e)
 	}
-	if err := s.repo.CreateBatch(ctx, logs); err != nil {
+	if err := s.createBatch(ctx, logs, entries); err != nil {
 		slog.Error("failed to write usage log batch", "rows", len(logs), "error", err)
 		return err
 	}

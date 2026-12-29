@@ -2,6 +2,8 @@ package repository
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/crosslink/internal/model"
@@ -11,6 +13,12 @@ import (
 
 type UsageLogRepo struct {
 	db *gorm.DB
+	// linesOnce/linesTable say once per repo whether the billing-lines table
+	// is there (BillingLinesEnabled); linesOff is set when a write found it
+	// gone after all (DisableBillingLines).
+	linesOnce  sync.Once
+	linesTable bool
+	linesOff   atomic.Bool
 }
 
 func NewUsageLogRepo(db *gorm.DB) *UsageLogRepo {
@@ -38,6 +46,12 @@ func (r *UsageLogRepo) SumProjectTokens(ctx context.Context, projectID int64, si
 }
 
 func (r *UsageLogRepo) Create(ctx context.Context, log *model.UsageLog) error {
+	return createUsage(r.db.WithContext(ctx), log)
+}
+
+// createUsage is Create on a handle: the pool's, or a transaction's
+// (CreateWithLines).
+func createUsage(db *gorm.DB, log *model.UsageLog) error {
 	if log.EventID != nil && *log.EventID != "" {
 		// Idempotent billing insert (F34): a replay of an already-committed
 		// event collides on the unique event index. DoNothing makes the
@@ -48,9 +62,9 @@ func (r *UsageLogRepo) Create(ctx context.Context, log *model.UsageLog) error {
 		// suppressing the duplicate suppresses the whole side effect.
 		//
 		// No index is named (see idempotentConflict).
-		return r.db.WithContext(ctx).Clauses(idempotentConflict).Create(log).Error
+		return db.Clauses(idempotentConflict).Create(log).Error
 	}
-	return r.db.WithContext(ctx).Create(log).Error
+	return db.Create(log).Error
 }
 
 // idempotentConflict makes an insert of an event that is already stored a
@@ -90,6 +104,12 @@ func (r *UsageLogRepo) StoredEventIDs(ctx context.Context, ids []string) (map[st
 // (legacy) mint their UUID in buildUsageLog; conflict-noop rows are durably
 // present, so the batch is all-or-nothing for ack purposes.
 func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) error {
+	return r.createBatch(r.db.WithContext(ctx), logs)
+}
+
+// createBatch is CreateBatch on a handle: the pool's, or a transaction's
+// (CreateBatchWithLines).
+func (r *UsageLogRepo) createBatch(db *gorm.DB, logs []*model.UsageLog) error {
 	if len(logs) == 0 {
 		return nil
 	}
@@ -111,7 +131,7 @@ func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) 
 					ids = append(ids, l)
 				}
 			}
-			if err := r.insertBatch(ctx, ids, true); err != nil {
+			if err := insertBatch(db, ids, true); err != nil {
 				return err
 			}
 		}
@@ -121,9 +141,9 @@ func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) 
 				legacy = append(legacy, l)
 			}
 		}
-		return r.insertBatch(ctx, legacy, false)
+		return insertBatch(db, legacy, false)
 	}
-	return r.insertBatch(ctx, logs, true)
+	return insertBatch(db, logs, true)
 }
 
 // insertBatch writes one statement's worth of rows; idempotent rows carry ON CONFLICT DO NOTHING.
@@ -132,10 +152,9 @@ func (r *UsageLogRepo) CreateBatch(ctx context.Context, logs []*model.UsageLog) 
 // a defaulted column, and SQLite rejects that ("near DEFAULT: syntax error") — a replay round that
 // mixed rows with and without upstream_status then stayed in the spill for good. One commit either
 // way, which is what the batching is for.
-func (r *UsageLogRepo) insertBatch(ctx context.Context, logs []*model.UsageLog, idempotent bool) error {
+func insertBatch(db *gorm.DB, logs []*model.UsageLog, idempotent bool) error {
 	onConflict := idempotentConflict
-	db := r.db.WithContext(ctx)
-	if r.db.Dialector.Name() != "sqlite" {
+	if db.Dialector.Name() != "sqlite" {
 		if idempotent {
 			db = db.Clauses(onConflict)
 		}
