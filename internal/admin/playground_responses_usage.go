@@ -42,6 +42,9 @@ type playgroundUsageExtra struct {
 	ToolsUsed             datatypes.JSON
 	// EngineCacheCreatedTokens rides the chat paths too (see logUsage).
 	EngineCacheCreatedTokens int
+	// PricingInputs is how priceResponsesUsage priced the row, for its
+	// billing lines; nil on the chat paths.
+	PricingInputs *service.PricingInputs
 }
 
 type pgResponsesUsageJSON struct {
@@ -150,13 +153,18 @@ func priceResponsesUsage(c *gin.Context, rawBody []byte, route *router.RouteResu
 	if !u.measured {
 		return nil, nil
 	}
+	// A pricing rule's context tier is chosen at routing on an estimate of the
+	// prompt, which a playground request carries none of: re-run it with the
+	// tokens the upstream reported, as the gateway's /v1/responses does.
+	route.Reprice(u.inputTokens)
 	billing := u.billing
 	if pgRouteSupportsResponses(route) {
 		billing.ServiceTier, billing.Requested = service.ResponsesRequestBilling(rawBody)
 	}
-	cost, discount := service.ResponsesSettlementWithTTL(&billing, service.ParseResponsesPricing(route.ExtraConfig),
-		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice,
-		service.CachePricingOf(service.DefaultCachePricing("responses"), route.ExtraConfig))
+	pricingRules := service.ParseResponsesPricing(route.ExtraConfig)
+	cachePricing := service.CachePricingOf(service.DefaultCachePricing("responses"), route.ExtraConfig)
+	cost, discount := service.ResponsesSettlementWithTTL(&billing, pricingRules,
+		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice, cachePricing)
 	// Same shape the gateway row's tools_used column carries.
 	tools, _ := json.Marshal(struct {
 		service.ResponsesBilling
@@ -165,5 +173,8 @@ func priceResponsesUsage(c *gin.Context, rawBody []byte, route *router.RouteResu
 	c.Set("cost", cost.TotalCost)
 	return &service.CacheCost{Full: cost.TokenCost*cost.TierMult + discount, Cost: cost.TotalCost, Discount: discount},
 		&playgroundUsageExtra{ReasoningTokens: u.reasoningTokens, CacheCreation1hTokens: u.cacheCreation1h, ServiceTier: billing.ServiceTier, ToolsUsed: tools,
-			EngineCacheCreatedTokens: u.engineCacheCreated}
+			EngineCacheCreatedTokens: u.engineCacheCreated,
+			// The settlement's own inputs, for the billing lines.
+			PricingInputs: service.TokenPricingInputs(cachePricing, cost.TierMult).
+				WithTools(service.BuiltinToolFees(billing.Executed, pricingRules.ToolPrices))}
 }

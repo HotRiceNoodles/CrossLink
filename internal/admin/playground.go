@@ -263,6 +263,11 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	latencyMs := time.Since(start).Milliseconds()
 	pn := result.Route.ProviderRow.Name
 	cacheRead, cacheCreation := promptCacheTokens(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens, resp.Usage.CacheCreationTokens)
+	// A pricing rule's context tier is chosen at routing on an estimate of the
+	// prompt, which a playground request carries none of: re-run it with the
+	// tokens the upstream reported, as /v1/chat/completions does, so the row,
+	// the org budget and the console all bill the request the same.
+	result.Route.Reprice(resp.Usage.PromptTokens)
 	cc := playgroundCacheCostWithTTL(result.Route, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, resp.Usage.CacheCreation1hTokens())
 	// Reasoning is a subset of output tokens; it is recorded for observability
 	// only and never added on top of the output count.
@@ -560,6 +565,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				if outTok == 0 {
 					outTok = max(outputTally.Estimate(), wrapper.OutputEstimate())
 				}
+				result.Route.Reprice(inputTokens)
 				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
 				_, _, grTrunc := guardrailContext(c)
 				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
@@ -641,12 +647,17 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	}
 	latencyMs := time.Since(start).Milliseconds()
 	firstTokenMs := playgroundFirstTokenMs(c)
-	// Price before the usage event so the console shows the same number the
-	// usage row / org budget is settled on (cache discounts included).
+	// A pricing rule's context tier is re-run with the tokens the upstream
+	// reported (see Chat). Price before the usage event so the console shows
+	// the same number the usage row / org budget is settled on (cache
+	// discounts included).
+	result.Route.Reprice(inputTokens)
 	cc := playgroundCacheCostWithTTL(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h)
 	// The budget middleware charges this number, so the org budget and the
 	// usage row agree (it would otherwise price the tokens at list).
 	c.Set("cost", cc.Cost)
+	c.Set("input_price", result.Route.InputPrice)
+	c.Set("output_price", result.Route.OutputPrice)
 
 	// Send usage metadata before [DONE]
 	usageData, _ := json.Marshal(map[string]any{
@@ -703,6 +714,15 @@ func promptCacheTokens(details *domain.PromptTokensDetails, dialectHit, creation
 	return domain.CacheReadTokensOf(details, dialectHit), creation
 }
 
+// playgroundListInputPrice is the mapping's input price before any pricing
+// rule: where a rule priced the route, InputPrice is the rule's.
+func playgroundListInputPrice(route *router.RouteResult) float64 {
+	if route.Pricing != nil {
+		return route.Pricing.ListIn
+	}
+	return route.InputPrice
+}
+
 // playgroundCacheCost prices one playground request under the mapping's prompt-cache
 // pricing exactly like /v1/chat/completions: cache tokens at the input price by
 // default, the mapping's cache_read_multiplier / cache_write_multiplier when set. A
@@ -713,8 +733,30 @@ func playgroundCacheCost(route *router.RouteResult, in, out, cacheRead, cacheCre
 }
 
 func playgroundCacheCostWithTTL(route *router.RouteResult, in, out, cacheRead, cacheCreation, cacheWrite1h int) service.CacheCost {
-	return service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).
+	return playgroundChatCachePricing(route).
 		CostWithTTL(in, out, cacheRead, cacheCreation, cacheWrite1h, route.InputPrice, route.OutputPrice)
+}
+
+func playgroundChatCachePricing(route *router.RouteResult) service.CachePricing {
+	return service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig)
+}
+
+// playgroundPricingInputs is what the billing lines need to split a
+// playground row's cost (service.BuildBillingLines). A chat row is priced as
+// playgroundCacheCostWithTTL prices it, at no service tier; a Responses row
+// under its tier and tool prices, which priceResponsesUsage leaves on extra.
+// A playground row records no pricing record, so when a pricing rule priced
+// the route the mapping's list prices are said here: its lines still name
+// them, as an API row's lines read them off the row's own record.
+func playgroundPricingInputs(route *router.RouteResult, extra *playgroundUsageExtra) *service.PricingInputs {
+	inputs := service.TokenPricingInputs(playgroundChatCachePricing(route), 1)
+	if extra != nil && extra.PricingInputs != nil {
+		inputs = extra.PricingInputs
+	}
+	if route.Pricing != nil {
+		inputs = inputs.WithListPrices(route.Pricing.ListIn, route.Pricing.ListOut)
+	}
+	return inputs
 }
 
 func (h *PlaygroundHandler) logUsage(
@@ -759,6 +801,10 @@ func (h *PlaygroundHandler) logUsage(
 		FallbackCount:  fallbackCount,
 		RetryCount:     retryCount,
 	})
+	// What the billing lines need, whichever way the row is priced: from the
+	// captured cost, or — none was captured — from the token counts and the
+	// route's prices (service.UsageEntry.cost).
+	entry.PricingInputs = playgroundPricingInputs(route, extra)
 	if cost != nil {
 		entry.CacheReadTokens = cacheRead
 		entry.CacheCreationTokens = cacheCreation
@@ -1107,6 +1153,7 @@ func (h *PlaygroundHandler) ImageGenerate(c *gin.Context) {
 			ImageCount:      imageCount,
 			ImageSize:       req.Size,
 			ImageQuality:    req.Quality,
+			Meters:          []service.Meter{service.ImageMeter(imageCount, unitPrice, req.Size, req.Quality)},
 		})
 		if grTriggered {
 			entry.GuardrailTriggered = true
@@ -1238,9 +1285,10 @@ func (h *PlaygroundHandler) TextToSpeech(c *gin.Context) {
 	if pricing.Price <= 0 {
 		slog.Warn("playground: TTS model has no pricing configured (extra_config.pricing) — recorded as free", "model", req.Model)
 	}
+	chars := utf8.RuneCountInString(req.Input)
 	var cost float64
 	if pricing.Price > 0 {
-		cost = pricing.Price * float64(utf8.RuneCountInString(req.Input))
+		cost = pricing.Price * float64(chars)
 	}
 
 	c.Set("provider", pn)
@@ -1269,6 +1317,7 @@ func (h *PlaygroundHandler) TextToSpeech(c *gin.Context) {
 			StatusCode:      http.StatusOK,
 			LatencyMs:       latencyMs,
 			PrecomputedCost: cost,
+			Meters:          []service.Meter{service.SpeechCharMeter(chars, pricing.Price)},
 		})
 		if grTriggered {
 			entry.GuardrailTriggered = true
@@ -1413,6 +1462,8 @@ func (h *PlaygroundHandler) VideoGenerate(c *gin.Context) {
 		APIKeyID:       0, // Playground: no API key
 		TeamID:         c.GetInt64("team_id"),
 		InputPrice:     route.InputPrice,
+		// The mapping's price before any pricing rule, for the task's billing line.
+		ListInputPrice: playgroundListInputPrice(route),
 		Prompt:         truncateStr(req.Prompt, 200),
 		BudgetScopes:   budgetScopes,
 		Attribution:    middleware.UsageAttribution(c),
@@ -1676,17 +1727,20 @@ func (h *PlaygroundHandler) handleTranscribeOrTranslate(c *gin.Context, isTransl
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		h.usageSvc.Log(bgCtx, attr.ApplyTo(&service.UsageEntry{
-			RouteType:          "playground_audio",
-			ModelRequested:     req.Model,
-			ModelUsed:          route.ProviderModel,
-			ProviderID:         route.ProviderRow.ID,
-			TeamID:             teamID,
-			OrgID:              orgID,
-			StatusCode:         http.StatusOK,
-			LatencyMs:          latencyMs,
-			FallbackCount:      result.FallbackCount,
-			RetryCount:         totalRetries,
-			PrecomputedCost:    cost,
+			RouteType:       "playground_audio",
+			ModelRequested:  req.Model,
+			ModelUsed:       route.ProviderModel,
+			ProviderID:      route.ProviderRow.ID,
+			TeamID:          teamID,
+			OrgID:           orgID,
+			StatusCode:      http.StatusOK,
+			LatencyMs:       latencyMs,
+			FallbackCount:   result.FallbackCount,
+			RetryCount:      totalRetries,
+			PrecomputedCost: cost,
+			// Billed by the second of audio the upstream reports; no duration,
+			// no charge and no line.
+			Meters:             []service.Meter{service.TranscriptionSecondMeter(resp.Duration, pricing.Price)},
 			GuardrailTriggered: grTriggered,
 			GuardrailRule:      grRule,
 			GuardrailTruncated: grTruncated,
