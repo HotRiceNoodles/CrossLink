@@ -91,7 +91,10 @@ func TestProber_ReleasesIdleBlock(t *testing.T) {
 	ResetForTest()
 	Configure(PolicyBlock)
 	probeInterval = 20 * time.Millisecond
-	t.Cleanup(func() { probeInterval = 5 * time.Second })
+	// The loop started below is never stopped, and only goes quiet when no
+	// probe is installed. Left in place, it keeps reporting successes while a
+	// later test holds the block, and under -shuffle that test fails at random.
+	t.Cleanup(func() { probeInterval = 5 * time.Second; SetProber(nil) })
 
 	ReportLoss("WAL unavailable; synchronous db write failed", "evt-1")
 	FastForwardHoldForTest()
@@ -113,7 +116,7 @@ func TestProber_FailureHoldsBlockAndResetsChain(t *testing.T) {
 	ResetForTest()
 	Configure(PolicyBlock)
 	probeInterval = 20 * time.Millisecond
-	t.Cleanup(func() { probeInterval = 5 * time.Second })
+	t.Cleanup(func() { probeInterval = 5 * time.Second; SetProber(nil) })
 
 	ReportLoss("db write failed; event not WAL-backed", "evt-1")
 	FastForwardHoldForTest()
