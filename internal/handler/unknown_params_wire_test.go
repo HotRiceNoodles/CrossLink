@@ -341,11 +341,14 @@ func TestUnknownParamCensus_LandsInRedis(t *testing.T) {
 	require.Equal(t, http.StatusOK, newCensusRig(t, rec, anthropicWire).post(t, "/v1/messages", claudeCode, nil).Code)
 	require.Equal(t, http.StatusOK, newCensusRig(t, rec, openaiWire).post(t, "/v1/messages", claudeCode, nil).Code)
 
+	// The two rows land through asynchronous writes that do not wait for each
+	// other: wait for both before reading the summary, or the forwarded one
+	// may not be there yet.
 	var got *unknownparams.Summary
 	require.Eventually(t, func() bool {
 		s, err := rec.Summary(t.Context(), 7)
 		got = s
-		return err == nil && len(s.Params) == 1 && s.Params[0].Stripped == 1
+		return err == nil && len(s.Params) == 1 && s.Params[0].Stripped == 1 && s.Params[0].Forwarded == 1
 	}, 5*time.Second, 5*time.Millisecond)
 	require.Equal(t, 1, got.Total)
 	lastSeen := got.Params[0].LastSeen

@@ -337,9 +337,14 @@ var auditReasonCatalog = []string{
 // catalog the failure prints can be pasted over auditReasonCatalog without
 // losing them.
 var auditReasonByHand = []string{
-	"cron_invalid",      // datalens_schedule.go (commercial overlay): scheduleTimingError's reason
-	"no_active_account", // provider_accounts.go: resolvePoolCredential's reason
-	"timezone_invalid",  // datalens_schedule.go (commercial overlay): scheduleTimingError's reason
+	"cron_invalid",        // datalens_schedule.go (commercial overlay): scheduleTimingError's reason
+	"cursor_failed",       // usage_billing_lines.go (commercial overlay): the billing-lines export's cursor
+	"no_active_account",   // provider_accounts.go: resolvePoolCredential's reason
+	"query_failed",        // usage_billing_lines.go (commercial overlay): the billing-lines export's query
+	"row_cap_exceeded",    // usage_billing_lines.go (commercial overlay): more lines than one export writes
+	"scan_failed",         // usage_billing_lines.go (commercial overlay): a row the export could not read
+	"timezone_invalid",    // datalens_schedule.go (commercial overlay): scheduleTimingError's reason
+	"window_cap_exceeded", // usage_billing_lines.go (commercial overlay): wider than the export takes
 }
 
 // auditReasonFreeText lists the reasons written as a sentence rather than a
@@ -368,6 +373,9 @@ var auditReasonUnreadable = map[string]int{
 	"keys_filing_batch.go": 1,  // the commercial overlay's refused() closure: the same filing code read off the error, or internal_error
 	"provider_accounts.go": 2,  // resolvePoolCredential's reason
 	"rag_admin.go":         11, // err.Error() and validation messages are written as the reason
+	// The commercial overlay's fail() closure of the billing-lines CSV export: one of the five
+	// codes listed in auditReasonByHand.
+	"usage_billing_lines.go": 1,
 }
 
 var auditReasonCodeShape = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
