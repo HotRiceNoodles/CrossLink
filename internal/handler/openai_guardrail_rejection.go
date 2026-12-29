@@ -23,7 +23,10 @@ type openAINonStreamUsage struct {
 	reasoningTokens                           int
 	cacheRead, cacheCreation, cacheCreation1h int
 	engineCacheCreated                        int
-	cc                                        service.CacheCost
+	// cache is the prompt-cache pricing cc was computed under; the billing
+	// lines need it to split the cost.
+	cache service.CachePricing
+	cc    service.CacheCost
 	// serviceTier is the tier the answer was served at, tierMult the
 	// mapping's price for it: the cost and the cache discount are scaled by
 	// it, as the /v1/responses path scales them (service.ResponsesSettlement).
@@ -41,6 +44,13 @@ func (u *openAINonStreamUsage) discount() float64 { return u.cc.Discount * u.tie
 // estimated: at least one of the token counts is the gateway's estimate (see
 // model.UsageLog.TokensEstimated).
 func (u *openAINonStreamUsage) estimated() bool { return u.inputFromEstimate || u.outputFromEstimate }
+
+// pricingInputs is what the usage entry carries for its billing lines
+// (service.BuildBillingLines): the cache pricing and the service tier the
+// cost was computed under.
+func (u *openAINonStreamUsage) pricingInputs() *service.PricingInputs {
+	return service.TokenPricingInputs(u.cache, u.tierMult)
+}
 
 // servedTier is the service tier a chat answer was served at: the one the
 // upstream reports on the answer, and, when it reports none, the one the
@@ -93,6 +103,8 @@ func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIR
 	c.Set("output_tokens", u.outputTokens)
 	c.Set("input_price", route.InputPrice)
 	c.Set("output_price", route.OutputPrice)
+	// The list prices behind them, for the response cache's snapshot.
+	publishRouteListPrices(c, route)
 	// Stash for the debug recorder (internal/debug reads these keys off the context).
 	c.Set("cache_read_tokens", u.cacheRead)
 	c.Set("cache_creation_tokens", u.cacheCreation)
@@ -100,7 +112,8 @@ func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIR
 	// Prompt-cache pricing (mapping extra_config; no adjustment unless the
 	// mapping opts in). The precomputed "cost" keeps the usage row and
 	// ReportBudgetUsage on the same number, as the /v1/messages path does.
-	u.cc = service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
+	u.cache = service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig)
+	u.cc = u.cache.CostWithTTL(
 		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice)
 	u.serviceTier = servedTier(resp.ServiceTier, req)
 	u.tierMult = service.TierMultiplier(service.ParseResponsesPricing(route.ExtraConfig), u.serviceTier)
@@ -153,6 +166,7 @@ func (h *OpenAIHandler) refuseNonStream(c *gin.Context, req *domain.OpenAIReques
 		ServiceTier:                u.serviceTier,
 		CacheDiscount:              costPtr(u.discount()),
 		PrecomputedCost:            u.cost(),
+		PricingInputs:              u.pricingInputs(),
 		SessionID:                  sessionID,
 		TemplateID:                 readTemplateID(c),
 		PriceMultiplier:            readPriceMultiplier(c),

@@ -74,6 +74,61 @@ func waitForUsageRows(t *testing.T, db *gorm.DB, n int) []model.UsageLog {
 	return nil
 }
 
+// newUsageSvcWithLines is newUsageSvc on a database that also has the
+// billing-lines table: a row written through it takes its lines with it, the
+// way a deployed gateway's does. In the merged enterprise tree the overlay's
+// handler tests use it too.
+func newUsageSvcWithLines(t *testing.T) (*service.UsageService, *gorm.DB) {
+	t.Helper()
+	svc, db := newUsageSvc(t)
+	if err := db.AutoMigrate(&model.UsageBillingLine{}); err != nil {
+		t.Fatalf("migrate billing lines: %v", err)
+	}
+	return svc, db
+}
+
+// linesOfUsageRow waits for the usage row of requestID and returns its lines.
+// It fails when the row has none.
+func linesOfUsageRow(t *testing.T, db *gorm.DB, requestID string) []model.UsageBillingLine {
+	t.Helper()
+	var row model.UsageLog
+	if err := db.Where("request_id = ?", requestID).First(&row).Error; err != nil {
+		t.Fatalf("usage row %s: %v", requestID, err)
+	}
+	if row.EventID == nil {
+		t.Fatalf("usage row %s has no event id", requestID)
+	}
+	var lines []model.UsageBillingLine
+	if err := db.Where("event_id = ?", *row.EventID).Order("line_no").Find(&lines).Error; err != nil {
+		t.Fatalf("billing lines of %s: %v", requestID, err)
+	}
+	if len(lines) == 0 {
+		t.Fatalf("usage row %s (cost %v) has no billing lines", requestID, row.Cost)
+	}
+	return lines
+}
+
+// assertLinesAddUpTo is the rule the lines are held to: their supplier amounts
+// add up to the row's cost and their customer amounts to its billable cost,
+// to the unit, and none of them is the unattributed remainder.
+func assertLinesAddUpTo(t *testing.T, row *model.UsageLog, lines []model.UsageBillingLine) {
+	t.Helper()
+	var supplier, customer float64
+	for _, l := range lines {
+		if l.Meter == model.BillingMeterUnattributed {
+			t.Errorf("line %d is unattributed: the meters do not explain the cost", l.LineNo)
+		}
+		supplier += l.SupplierAmount
+		customer += l.CustomerAmount
+	}
+	if diff := supplier - row.Cost; diff > 1e-8 || diff < -1e-8 {
+		t.Errorf("supplier amounts add up to %.10f, the row's cost is %.10f", supplier, row.Cost)
+	}
+	if diff := customer - row.BillableCost; diff > 1e-8 || diff < -1e-8 {
+		t.Errorf("customer amounts add up to %.10f, the row's billable cost is %.10f", customer, row.BillableCost)
+	}
+}
+
 // newImageTestResolverFor registers ANY provider under a single mapping row
 // (model "test-model" → provider "fake-image"), so a handler's Resolve goes
 // through the normal path with the given ExtraConfig on the mapping.

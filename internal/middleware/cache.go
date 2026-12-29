@@ -53,6 +53,24 @@ type CacheRouteDecider interface {
 	Decide(ctx context.Context, modelName string, orgID int64) router.RoutingDecision
 }
 
+// The mapping's list prices behind the effective input_price / output_price a
+// handler publishes, per 1000 tokens. A handler whose route a pricing rule
+// priced puts them on the request context (PublishListPrices); the entry's
+// snapshot keeps them beside the effective ones, so a HIT's billing lines
+// still name the list price. A route no rule priced has none on the context:
+// its effective prices already are the list prices.
+const (
+	listInputPriceKey  = "list_input_price"
+	listOutputPriceKey = "list_output_price"
+)
+
+// PublishListPrices puts the mapping's list prices of a priced route on the
+// request context for the response cache's snapshot (see Cache).
+func PublishListPrices(c *gin.Context, listIn, listOut float64) {
+	c.Set(listInputPriceKey, listIn)
+	c.Set(listOutputPriceKey, listOut)
+}
+
 // Cache returns a middleware that caches non-streaming responses in Redis via CacheService.
 // It must be mounted INNERMOST (after BudgetCheck/TPM/ReportBudgetUsage, just
 // before the handlers): a cache HIT still passes admission control and is
@@ -276,7 +294,13 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 			outTok, _ := c.Get("output_tokens")
 			it, _ := inTok.(int)
 			ot, _ := outTok.(int)
-			if err := cacheSvc.Set(ctx, key, probe.Model, c.Request.URL.Path, capture.body.Bytes(), ttl, ip, op, it, ot); err != nil {
+			// The mapping's list prices behind them, where a pricing rule
+			// priced the route (PublishListPrices); 0 where none did.
+			listIn, _ := c.Get(listInputPriceKey)
+			listOut, _ := c.Get(listOutputPriceKey)
+			lip, _ := listIn.(float64)
+			lop, _ := listOut.(float64)
+			if err := cacheSvc.Set(ctx, key, probe.Model, c.Request.URL.Path, capture.body.Bytes(), ttl, ip, op, lip, lop, it, ot); err != nil {
 				slog.Warn("cache set failed", "error", err)
 			}
 		}

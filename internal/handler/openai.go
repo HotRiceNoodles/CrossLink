@@ -742,6 +742,7 @@ func (h *OpenAIHandler) handleNonStream(c *gin.Context, routes []*router.RouteRe
 		ServiceTier:              u.serviceTier,
 		CacheDiscount:            costPtr(u.discount()),
 		PrecomputedCost:          u.cost(),
+		PricingInputs:            u.pricingInputs(),
 		SessionID:                sessionID,
 		TemplateID:               templateID,
 		PriceMultiplier:          priceMult,
@@ -1260,7 +1261,8 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	c.Set("cache_creation_1h_tokens", cacheCreation1hTokens)
 
 	// Prompt-cache pricing, same rule as the non-stream path.
-	cc := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig).CostWithTTL(
+	cachePricing := service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig)
+	cc := cachePricing.CostWithTTL(
 		inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, cacheCreation1hTokens, route.InputPrice, route.OutputPrice)
 	served := servedTier(streamServiceTier, req)
 	tierMult := service.TierMultiplier(service.ParseResponsesPricing(route.ExtraConfig), served)
@@ -1304,6 +1306,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		ServiceTier:              served,
 		CacheDiscount:            costPtr(cc.Discount * tierMult),
 		PrecomputedCost:          cc.Cost * tierMult,
+		PricingInputs:            service.TokenPricingInputs(cachePricing, tierMult),
 		SessionID:                sessionID,
 		TemplateID:               templateID,
 		PriceMultiplier:          priceMult,

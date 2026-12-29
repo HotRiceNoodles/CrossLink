@@ -1888,15 +1888,20 @@ func (h *ResponsesHandler) logDispatch(c *gin.Context, route *router.RouteResult
 		ToolsUsed:                toolsJSON,
 		PrecomputedCost:          cost.TotalCost,
 		CacheDiscount:            &cacheDiscount,
-		SessionID:                sessionID,
-		TemplateID:               readTemplateID(c),
-		GuardrailTriggered:       grTriggered,
-		GuardrailRule:            grRule,
-		GuardrailTruncated:       grTruncated,
-		UserMessage:              userMessage,
-		ModelResponse:            modelResponse,
-		StreamEnd:                c.GetString(streamEndKey),
-		TokensEstimated:          tokensEstimated,
+		// What the billing lines need to split the cost: the cache pricing and
+		// the service tier the token part was computed under, and the builtin
+		// tool fees — the same inputs as the settlement two calls above.
+		PricingInputs: service.TokenPricingInputs(service.CachePricingOf(service.DefaultCachePricing("responses"), route.ExtraConfig), cost.TierMult).
+			WithTools(service.BuiltinToolFees(billing.Executed, parseResponsesBillingConfig(route.ExtraConfig).ToolPrices)),
+		SessionID:          sessionID,
+		TemplateID:         readTemplateID(c),
+		GuardrailTriggered: grTriggered,
+		GuardrailRule:      grRule,
+		GuardrailTruncated: grTruncated,
+		UserMessage:        userMessage,
+		ModelResponse:      modelResponse,
+		StreamEnd:          c.GetString(streamEndKey),
+		TokensEstimated:    tokensEstimated,
 	}
 	if refused != nil {
 		refused.markRefused(entry)

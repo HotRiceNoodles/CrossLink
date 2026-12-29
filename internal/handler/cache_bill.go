@@ -1,9 +1,12 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/crosslink/internal/middleware"
+	"github.com/crosslink/internal/pricing"
+	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
 	"gorm.io/datatypes"
@@ -61,6 +64,13 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 			// applies to it as it does to the row that populated the entry.
 			PriceMultiplier: readPriceMultiplier(c),
 		}
+		// A HIT row keeps no pricing record, and the snapshot's prices are the
+		// ones a pricing rule gave the request that filled the entry: the
+		// mapping's list prices behind them — where the entry carries them —
+		// are said here, so the lines still name the list price.
+		if cached.ListInputPrice > 0 || cached.ListOutputPrice > 0 {
+			entry.PricingInputs = (&service.PricingInputs{}).WithListPrices(cached.ListInputPrice, cached.ListOutputPrice)
+		}
 		submitAttributedUsage(log, c, entry, func() {
 			if v, ok := c.Get("guardrail_triggered"); ok {
 				if b, _ := v.(bool); b {
@@ -89,6 +99,30 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 			}
 		})
 	}
+}
+
+// publishRouteListPrices hands the response cache the mapping's list prices
+// behind the effective input_price / output_price a handler publishes, for a
+// route a pricing rule priced: the entry's snapshot keeps them (middleware
+// Cache), and the HIT's billing lines still name the list price
+// (NewCacheHitBiller), as the filling request's own lines read them off its
+// pricing record. A route no rule priced publishes nothing — its effective
+// prices already are the list prices.
+func publishRouteListPrices(c *gin.Context, route *router.RouteResult) {
+	if route.Pricing != nil {
+		middleware.PublishListPrices(c, route.Pricing.ListIn, route.Pricing.ListOut)
+	}
+}
+
+// publishRecordListPrices is publishRouteListPrices for a result that carries
+// only the ledger record of its prices (service.ChatResult.PricingDetail; nil
+// where no rule priced the route).
+func publishRecordListPrices(c *gin.Context, record []byte) {
+	var detail pricing.Detail
+	if len(record) == 0 || json.Unmarshal(record, &detail) != nil {
+		return
+	}
+	middleware.PublishListPrices(c, detail.ListInputPrice, detail.ListOutputPrice)
 }
 
 func cacheBillRouteType(pattern string) string {

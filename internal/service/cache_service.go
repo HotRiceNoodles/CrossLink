@@ -32,6 +32,14 @@ type CacheEntry struct {
 	// exactly one ledger row and one budget settlement.
 	InputPrice  float64 `json:"input_price,omitempty"`
 	OutputPrice float64 `json:"output_price,omitempty"`
+	// ListInputPrice / ListOutputPrice are the mapping's list prices behind
+	// InputPrice / OutputPrice, per 1000 tokens: 0 where no pricing rule
+	// priced the request that filled the entry — and on entries stored before
+	// these existed — when the snapshot's own prices are the list prices. A
+	// HIT's billing lines name them, as the filling request's lines name the
+	// ones in its pricing record.
+	ListInputPrice  float64 `json:"list_input_price,omitempty"`
+	ListOutputPrice float64 `json:"list_output_price,omitempty"`
 	// Priced distinguishes "no price snapshot stored" (legacy entries cached
 	// before this field existed — unbillable, must not be served) from a
 	// genuine zero-price model (priced at 0 — billable, serve normally).
@@ -291,21 +299,24 @@ func (s *CacheService) Get(ctx context.Context, key string) (*CacheEntry, bool) 
 }
 
 // Set stores one answer under key with the billing facts of the request that
-// produced it: the prices the handler published, and — bookedInputTokens /
-// bookedOutputTokens — the token counts it booked the turn for. The entry's
+// produced it: the prices the handler published — the effective ones and the
+// list prices behind them (see CacheEntry) — and, bookedInputTokens /
+// bookedOutputTokens, the token counts it booked the turn for. The entry's
 // own counts are read from the answer's usage; a side the answer leaves empty
 // is taken from what the handler booked. That is the estimate it made for a
 // count the upstream did not report, and the request was billed on it: a HIT
 // has to bill the same counts, not the zero the answer alone would say.
-func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice float64, bookedInputTokens, bookedOutputTokens int) error {
+func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice, listInputPrice, listOutputPrice float64, bookedInputTokens, bookedOutputTokens int) error {
 	entry := CacheEntry{
-		Model:       model,
-		Endpoint:    endpoint,
-		CachedAt:    time.Now().Unix(),
-		Body:        json.RawMessage(body),
-		InputPrice:  inputPrice,
-		OutputPrice: outputPrice,
-		Priced:      true,
+		Model:           model,
+		Endpoint:        endpoint,
+		CachedAt:        time.Now().Unix(),
+		Body:            json.RawMessage(body),
+		InputPrice:      inputPrice,
+		OutputPrice:     outputPrice,
+		ListInputPrice:  listInputPrice,
+		ListOutputPrice: listOutputPrice,
+		Priced:          true,
 	}
 	// Extract token usage from response body for cache hit accounting.
 	// OpenAI prompt_tokens already includes cached tokens; Anthropic

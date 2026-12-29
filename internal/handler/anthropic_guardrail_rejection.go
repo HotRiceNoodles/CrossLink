@@ -21,6 +21,8 @@ func publishNonStreamUsage(c *gin.Context, result *service.ChatResult) service.C
 	c.Set("output_tokens", result.OutputTokens)
 	c.Set("input_price", result.InputPrice)
 	c.Set("output_price", result.OutputPrice)
+	// The list prices behind them, for the response cache's snapshot.
+	publishRecordListPrices(c, result.PricingDetail)
 	// Stash for the debug recorder (internal/debug reads these keys off the context).
 	c.Set("cache_read_tokens", result.CacheReadTokens)
 	c.Set("cache_creation_tokens", result.CacheCreationTokens)
@@ -79,6 +81,7 @@ func (h *AnthropicHandler) refuseNonStream(c *gin.Context, req *domain.Anthropic
 		PriceMultiplier:            readPriceMultiplier(c),
 		PrecomputedCost:            cc.Cost,
 		CacheDiscount:              &cc.Discount,
+		PricingInputs:              service.TokenPricingInputs(result.CachePricing, 1),
 	}
 	rej.markRefused(entry)
 	submitAttributedUsage(h.usageSvc, c, entry, nil)

@@ -613,6 +613,7 @@ func (h *AnthropicHandler) HandleMessages(c *gin.Context) {
 		PriceMultiplier:          priceMult,
 		PrecomputedCost:          cc.Cost,
 		CacheDiscount:            &cc.Discount,
+		PricingInputs:            service.TokenPricingInputs(result.CachePricing, 1),
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
@@ -1153,6 +1154,7 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		PriceMultiplier:          priceMult,
 		PrecomputedCost:          cc.Cost,
 		CacheDiscount:            &cc.Discount,
+		PricingInputs:            service.TokenPricingInputs(result.CachePricing, 1),
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {
 		if v, ok := c.Get("guardrail_triggered"); ok {
