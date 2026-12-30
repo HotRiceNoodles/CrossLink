@@ -130,6 +130,10 @@ func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIR
 func (h *OpenAIHandler) refuseNonStream(c *gin.Context, req *domain.OpenAIRequest, route *router.RouteResult, result *service.FallbackResult,
 	resp *domain.OpenAIResponse, start time.Time, sessionID string, retryCount int, rej guardrailRejection) {
 	u := h.settleNonStreamUsage(c, req, route, resp)
+	// The refusal's row is written below, with what the upstream generated. Said
+	// here, the usage middleware does not add its own "failed request" row for
+	// the same status — it used to, and a refused request counted twice.
+	c.Set("usage_logged", true)
 	c.JSON(rej.status, gin.H{"error": gin.H{"type": rej.kind, "message": rej.message}})
 
 	var apiKeyID, teamID int64
