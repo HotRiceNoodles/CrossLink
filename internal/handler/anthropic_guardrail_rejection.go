@@ -32,6 +32,9 @@ func publishNonStreamUsage(c *gin.Context, result *service.ChatResult) service.C
 	cc := result.CachePricing.CostWithTTL(result.InputTokens, result.OutputTokens,
 		result.CacheReadTokens, result.CacheCreationTokens, result.CacheCreation1hTokens, result.InputPrice, result.OutputPrice)
 	c.Set("cost", cc.Cost)
+	// The pricing behind the cost, for the response cache's snapshot: a HIT of
+	// this answer gives its prompt-cache tokens the same pricing.
+	middleware.PublishCachePricing(c, result.CachePricing)
 	return cc
 }
 

@@ -26,7 +26,7 @@ func TestCacheService_Set_MissingUsageComesFromWhatTheHandlerBooked(t *testing.T
 	ctx := context.Background()
 	store := func(key, body string, bookedIn, bookedOut int) CacheEntry {
 		t.Helper()
-		require.NoError(t, svc.Set(ctx, key, "m", "/v1/chat/completions", []byte(body), time.Minute, 0.01, 0.03, 0, 0, bookedIn, bookedOut))
+		require.NoError(t, svc.Set(ctx, key, "m", "/v1/chat/completions", []byte(body), time.Minute, 0.01, 0.03, 0, 0, bookedIn, bookedOut, nil))
 		entry, ok := svc.Get(ctx, key)
 		require.True(t, ok)
 		return *entry
@@ -75,7 +75,7 @@ func TestCacheService_Set_KeepsTheListPrices(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := "k-priced-" + tc.name
-			require.NoError(t, svc.Set(ctx, key, "m", "/v1/chat/completions", []byte(tc.body), time.Minute, 4, 8, 2, 8, 0, 0))
+			require.NoError(t, svc.Set(ctx, key, "m", "/v1/chat/completions", []byte(tc.body), time.Minute, 4, 8, 2, 8, 0, 0, nil))
 			got, ok := svc.Get(ctx, key)
 			require.True(t, ok)
 			got.CachedAt = 0
@@ -86,7 +86,7 @@ func TestCacheService_Set_KeepsTheListPrices(t *testing.T) {
 	}
 
 	// No rule priced the route: nothing is said about list prices.
-	require.NoError(t, svc.Set(ctx, "k-list", "m", "/v1/chat/completions", []byte(`{"id":"chatcmpl-3",`+usage+`}`), time.Minute, 2, 8, 0, 0, 0, 0))
+	require.NoError(t, svc.Set(ctx, "k-list", "m", "/v1/chat/completions", []byte(`{"id":"chatcmpl-3",`+usage+`}`), time.Minute, 2, 8, 0, 0, 0, 0, nil))
 	stored, err := rdb.Get(ctx, "k-list").Bytes()
 	require.NoError(t, err)
 	assert.NotContains(t, string(stored), "list_input_price")

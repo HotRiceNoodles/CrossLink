@@ -159,15 +159,26 @@ func CacheHitMultiplierOf(extraConfig json.RawMessage) float64 {
 	return *cfg.CacheHitMultiplier
 }
 
-// CacheHitCost prices one response-cache HIT: the cached token counts at the
-// price snapshot the entry carries (the serving prices of the request that
-// populated it), times the mapping's HIT multiplier. A multiplier that is not
-// positive means 1.
-func CacheHitCost(inputTokens, outputTokens int, inputPrice, outputPrice, multiplier float64) CacheCost {
-	full := inputPrice*float64(inputTokens)/1000 + outputPrice*float64(outputTokens)/1000
-	cost := full
+// HitCost prices one response-cache HIT: the entry's token counts at the
+// price snapshot it carries (the serving prices of the request that populated
+// it) — the prompt-cache tokens at the pricing that request gave them — times
+// the mapping's HIT multiplier. A multiplier that is not positive means 1.
+//
+// Full is every cached token at the plain price, as it is on any row; Cost is
+// what the HIT is charged: the filling request's cache-adjusted cost, scaled.
+// An entry from before the snapshot kept the prompt cache (PromptCache nil)
+// bills its whole input at the plain price, as HITs always did.
+func (e *CacheEntry) HitCost(multiplier float64) CacheCost {
+	full := e.InputPrice*float64(e.InputTokens)/1000 + e.OutputPrice*float64(e.OutputTokens)/1000
+	var pricing CachePricing
+	var read, creation, creation1h int
+	if e.PromptCache != nil {
+		pricing, read, creation, creation1h = e.PromptCache.Pricing, e.PromptCache.ReadTokens, e.PromptCache.CreationTokens, e.PromptCache.Creation1hTokens
+	}
+	adjusted := pricing.CostWithTTL(e.InputTokens, e.OutputTokens, read, creation, creation1h, e.InputPrice, e.OutputPrice).Cost
+	cost := adjusted
 	if multiplier > 0 {
-		cost = full * multiplier
+		cost = adjusted * multiplier
 	}
 	return CacheCost{Full: full, Cost: cost, Discount: full - cost}
 }

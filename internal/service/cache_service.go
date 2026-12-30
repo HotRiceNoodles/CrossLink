@@ -55,6 +55,58 @@ type CacheEntry struct {
 	// the entry carried no usage for that side, and the request it answered
 	// was booked on an estimate. A HIT says so on its row, as that request did.
 	TokensEstimated bool `json:"tokens_estimated,omitempty"`
+
+	// PromptCache is what the request that filled the entry was billed for its
+	// prompt-cache tokens — parts of InputTokens — and the pricing it gave
+	// them; nil where it had none. A HIT re-bills them the same way (HitCost):
+	// a hit of an answer that read most of its input from the prompt cache
+	// costs what that answer cost, not every input token at the plain price.
+	// Absent on entries stored before it existed: such a HIT is priced as it
+	// always was, cache tokens folded into the input.
+	PromptCache *PromptCache `json:"prompt_cache,omitempty"`
+}
+
+// PromptCache is the prompt-cache share of one request's input, with the
+// pricing the request was settled under (CachePricing).
+type PromptCache struct {
+	ReadTokens       int          `json:"read_tokens,omitempty"`
+	CreationTokens   int          `json:"creation_tokens,omitempty"`
+	Creation1hTokens int          `json:"creation_1h_tokens,omitempty"`
+	Pricing          CachePricing `json:"pricing"`
+}
+
+// PromptCacheOf is the prompt-cache share of a request that was billed read
+// tokens, creation write tokens (creation1h of them at the 1-hour TTL) under
+// pricing; nil when it was billed no prompt-cache token at all.
+func PromptCacheOf(read, creation, creation1h int, pricing CachePricing) *PromptCache {
+	if read <= 0 && creation <= 0 && creation1h <= 0 {
+		return nil
+	}
+	return &PromptCache{ReadTokens: max(read, 0), CreationTokens: max(creation, 0), Creation1hTokens: max(creation1h, 0), Pricing: pricing}
+}
+
+// CacheRead is how many input tokens the request that filled the entry read
+// from the prompt cache; CacheCreation how many it wrote, CacheCreation1h the
+// share of those written at the 1-hour TTL. Zero where it had none.
+func (e *CacheEntry) CacheRead() int {
+	if e.PromptCache == nil {
+		return 0
+	}
+	return e.PromptCache.ReadTokens
+}
+
+func (e *CacheEntry) CacheCreation() int {
+	if e.PromptCache == nil {
+		return 0
+	}
+	return e.PromptCache.CreationTokens
+}
+
+func (e *CacheEntry) CacheCreation1h() int {
+	if e.PromptCache == nil {
+		return 0
+	}
+	return e.PromptCache.Creation1hTokens
 }
 
 type CacheStats struct {
@@ -306,7 +358,9 @@ func (s *CacheService) Get(ctx context.Context, key string) (*CacheEntry, bool) 
 // is taken from what the handler booked. That is the estimate it made for a
 // count the upstream did not report, and the request was billed on it: a HIT
 // has to bill the same counts, not the zero the answer alone would say.
-func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice, listInputPrice, listOutputPrice float64, bookedInputTokens, bookedOutputTokens int) error {
+// promptCache is what the request was billed for its prompt-cache tokens
+// (PromptCacheOf; nil = none), kept for its HITs.
+func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, body []byte, ttl time.Duration, inputPrice, outputPrice, listInputPrice, listOutputPrice float64, bookedInputTokens, bookedOutputTokens int, promptCache *PromptCache) error {
 	entry := CacheEntry{
 		Model:           model,
 		Endpoint:        endpoint,
@@ -317,6 +371,7 @@ func (s *CacheService) Set(ctx context.Context, key, model, endpoint string, bod
 		ListInputPrice:  listInputPrice,
 		ListOutputPrice: listOutputPrice,
 		Priced:          true,
+		PromptCache:     promptCache,
 	}
 	// Extract token usage from response body for cache hit accounting.
 	// OpenAI prompt_tokens already includes cached tokens; Anthropic

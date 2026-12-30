@@ -190,7 +190,7 @@ func TestCacheHit_BillingLinesFollowTheRow(t *testing.T) {
 			cached := &tc.cached
 			// Priced by the middleware: the entry's price snapshot (0.108) × the
 			// mapping's HIT multiplier 0.5 → 0.054.
-			cost := service.CacheHitCost(12, 6, cached.InputPrice, cached.OutputPrice, 0.5)
+			cost := cached.HitCost(0.5)
 			const requestID = "00000000-0000-0000-0000-000000077777"
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
@@ -232,9 +232,10 @@ func TestCacheHit_BillingLinesFollowTheRow(t *testing.T) {
 // around the real non-stream chat handler. The request that fills the entry
 // is priced by a context-tier rule and says so with the list prices; the
 // entry keeps them, and the HIT's lines are priced at the snapshot and name
-// the mapping's list prices. A route no rule priced fills an entry that says
-// nothing about them, and its HIT's lines name the snapshot, as they always
-// did.
+// the mapping's list prices — each token meter of the answer on a line of its
+// own, cache reads and writes included. A route no rule priced fills an entry
+// that says nothing about them, and its HIT's lines name the snapshot, as
+// they always did.
 func TestCacheHit_LinesFollowTheEntryThroughTheCache(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -290,8 +291,14 @@ func TestCacheHit_LinesFollowTheEntryThroughTheCache(t *testing.T) {
 			require.NoError(t, db.Where("cache_hit = ?", true).First(&hit).Error, "the HIT has its row")
 			require.Equal(t, "req-through-cache-2", hit.RequestID)
 			lines := linesOfUsageRow(t, db, hit.RequestID)
-			require.Len(t, lines, 2, "the HIT bills the cached input and output, cache tokens folded into the input")
-			assertPriced(t, lineByMeterOf(t, lines, model.BillingMeterInput), cachePricingInTok, tc.price, tc.list)
+			require.Len(t, lines, 4, "the HIT bills the cached input, its cache reads and writes, and the output, each at the snapshot's price")
+			// The answer's usage counts 40 cache reads and 10 cache writes among
+			// its 100 input tokens. No cache pricing is configured here, so each
+			// of the three bills at the snapshot's input price, as the filling
+			// request's own lines did.
+			assertPriced(t, lineByMeterOf(t, lines, model.BillingMeterInput), cachePricingInTok-cachePricingRead-cachePricingWrite, tc.price, tc.list)
+			assertPriced(t, lineByMeterOf(t, lines, model.BillingMeterCacheRead), cachePricingRead, tc.price, tc.list)
+			assertPriced(t, lineByMeterOf(t, lines, model.BillingMeterCacheWrite), cachePricingWrite, tc.price, tc.list)
 			assertPriced(t, lineByMeterOf(t, lines, model.BillingMeterOutput), cachePricingOutTok, cachePricingOutPrice, cachePricingOutPrice)
 			assertLinesAddUpTo(t, &hit, lines)
 		})

@@ -34,7 +34,7 @@ func TestCacheHitBiller_OneDurableRowPerHit(t *testing.T) {
 	}
 	// Priced by the middleware: the entry's price snapshot (0.108) × the
 	// mapping's HIT multiplier 0.5 → 0.054, discount 0.054.
-	cost := service.CacheHitCost(12, 6, 3, 12, 0.5)
+	cost := cached.HitCost(0.5)
 
 	// One key with no markup, one with 30%: a HIT is billed like any served
 	// request, so the key's markup applies to the discounted cost.

@@ -132,21 +132,61 @@ func TestCacheHitMultiplierOf(t *testing.T) {
 	}
 }
 
-func TestCacheHitCost(t *testing.T) {
+func TestCacheEntry_HitCost(t *testing.T) {
 	t.Parallel()
-	// 12 in @ 3 and 6 out @ 12 per 1K = 0.108 at list price.
 	near := func(a, b float64) bool { d := a - b; return d < 1e-12 && d > -1e-12 }
-	if got := CacheHitCost(12, 6, 3, 12, 0.5); !near(got.Full, 0.108) || !near(got.Cost, 0.054) || !near(got.Discount, 0.054) {
+	// 12 in @ 3 and 6 out @ 12 per 1K = 0.108 at list price.
+	hit := func(in, out int, pIn, pOut, multiplier float64) CacheCost {
+		return (&CacheEntry{InputTokens: in, OutputTokens: out, InputPrice: pIn, OutputPrice: pOut}).HitCost(multiplier)
+	}
+	if got := hit(12, 6, 3, 12, 0.5); !near(got.Full, 0.108) || !near(got.Cost, 0.054) || !near(got.Discount, 0.054) {
 		t.Fatalf("half-price HIT: %+v", got)
 	}
 	// Multiplier 1 and a non-positive one both bill list price, discount 0.
 	for _, m := range []float64{1, 0, -1} {
-		if got := CacheHitCost(12, 6, 3, 12, m); !near(got.Full, 0.108) || !near(got.Cost, 0.108) || got.Discount != 0 {
+		if got := hit(12, 6, 3, 12, m); !near(got.Full, 0.108) || !near(got.Cost, 0.108) || got.Discount != 0 {
 			t.Fatalf("multiplier %v: %+v", m, got)
 		}
 	}
 	// A price-less entry (legacy or zero-price model) stays free.
-	if got := CacheHitCost(7, 3, 0, 0, 0.5); got != (CacheCost{}) {
+	if got := hit(7, 3, 0, 0, 0.5); got != (CacheCost{}) {
 		t.Fatalf("price-less HIT: %+v", got)
+	}
+
+	// The prompt-cache tokens of the request that filled the entry are billed
+	// as that request billed them: 100 in @ 2 (40 of them reads at a tenth,
+	// 10 writes at 1.25, 4 of those at the 1-hour 2×) and 50 out @ 8 per 1K.
+	cache := &PromptCache{ReadTokens: 40, CreationTokens: 10, Creation1hTokens: 4,
+		Pricing: CachePricing{ReadDiscount: 0.9, WritePremium: 0.25, WritePremium1h: 1}}
+	entry := func() *CacheEntry {
+		return &CacheEntry{InputTokens: 100, OutputTokens: 50, InputPrice: 2, OutputPrice: 8, PromptCache: cache}
+	}
+	// plain 50 × 2 + reads 40 × 0.2 + writes 6 × 2.5 + 1h writes 4 × 4 + output 50 × 8 = 539.
+	const adjusted, full = 0.539, 0.6
+	for _, tc := range []struct {
+		name       string
+		multiplier float64
+		cost       float64
+	}{
+		{"at the filling request's cost", 1, adjusted},
+		{"half of it", 0.5, adjusted / 2},
+		{"a non-positive multiplier means 1", 0, adjusted},
+	} {
+		if got := entry().HitCost(tc.multiplier); !near(got.Full, full) || !near(got.Cost, tc.cost) || !near(got.Discount, full-tc.cost) {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+	}
+	// An entry from before the snapshot kept the prompt cache bills its whole
+	// input at the plain price, as HITs always did.
+	if got := (&CacheEntry{InputTokens: 100, OutputTokens: 50, InputPrice: 2, OutputPrice: 8}).HitCost(1); !near(got.Cost, full) || got.Discount != 0 {
+		t.Fatalf("an entry without a prompt-cache snapshot: %+v", got)
+	}
+	// Counts past the input are clamped to it, the way CostWithTTL clamps them:
+	// 500 reads on 100 input bill 100 at a tenth — 0.6 − 0.18 — and never eat
+	// into the output's charge.
+	over := &CacheEntry{InputTokens: 100, OutputTokens: 50, InputPrice: 2, OutputPrice: 8,
+		PromptCache: &PromptCache{ReadTokens: 500, CreationTokens: 500, Pricing: CachePricing{ReadDiscount: 0.9}}}
+	if got := over.HitCost(1); !near(got.Cost, 0.42) {
+		t.Fatalf("counts past the input are clamped: %+v", got)
 	}
 }

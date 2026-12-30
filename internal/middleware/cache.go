@@ -71,6 +71,25 @@ func PublishListPrices(c *gin.Context, listIn, listOut float64) {
 	c.Set(listOutputPriceKey, listOut)
 }
 
+// cachePricingKey holds the prompt-cache pricing a handler settled a non-stream
+// answer under (PublishCachePricing): the entry's snapshot keeps it, and a HIT
+// of that answer gives its prompt-cache tokens the same pricing.
+const cachePricingKey = "cache_pricing"
+
+// PublishCachePricing puts the prompt-cache pricing of a non-stream answer on
+// the request context for the response cache's snapshot (see Cache).
+func PublishCachePricing(c *gin.Context, pricing service.CachePricing) {
+	c.Set(cachePricingKey, pricing)
+}
+
+// cachePricingOf reads it back; the zero pricing when the handler published none.
+func cachePricingOf(c *gin.Context) (pricing service.CachePricing) {
+	if v, ok := c.Get(cachePricingKey); ok {
+		pricing, _ = v.(service.CachePricing)
+	}
+	return pricing
+}
+
 // Cache returns a middleware that caches non-streaming responses in Redis via CacheService.
 // It must be mounted INNERMOST (after BudgetCheck/TPM/ReportBudgetUsage, just
 // before the handlers): a cache HIT still passes admission control and is
@@ -235,6 +254,11 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 				c.Set("input_tokens", cached.InputTokens)
 				c.Set("output_tokens", cached.OutputTokens)
 			}
+			// The prompt-cache tokens the request that filled the entry was
+			// billed for — parts of that input.
+			c.Set("cache_read_tokens", cached.CacheRead())
+			c.Set("cache_creation_tokens", cached.CacheCreation())
+			c.Set("cache_creation_1h_tokens", cached.CacheCreation1h())
 			// Restore the billing snapshot so the unwinding settle middleware
 			// (ReportBudgetUsage) prices the HIT exactly like the request that
 			// populated the entry. Without prices the settle would compute
@@ -245,10 +269,11 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 			}
 			// Price the HIT once for both consumers — the ledger row the biller
 			// writes and the budget settle, which prefers the precomputed "cost"
-			// over tokens × prices: the entry's price snapshot × the mapping's
-			// HIT multiplier (1 = list price unless the mapping opts in).
-			cc := service.CacheHitCost(cached.InputTokens, cached.OutputTokens, cached.InputPrice, cached.OutputPrice,
-				cacheSvc.GetCacheHitMultiplier(ctx, probe.Model))
+			// over tokens × prices: the entry's token counts at its price
+			// snapshot, the prompt-cache tokens at the pricing the request that
+			// filled the entry gave them, × the mapping's HIT multiplier
+			// (1 = list price unless the mapping opts in).
+			cc := cached.HitCost(cacheSvc.GetCacheHitMultiplier(ctx, probe.Model))
 			c.Set("cost", cc.Cost)
 			// One durable ledger row per served HIT, before the abort cuts
 			// the chain down to the handlers (the row submit itself is
@@ -300,7 +325,14 @@ func Cache(cacheSvc service.CacheServiceInterface, cp crypto.CryptoProvider, gua
 			listOut, _ := c.Get(listOutputPriceKey)
 			lip, _ := listIn.(float64)
 			lop, _ := listOut.(float64)
-			if err := cacheSvc.Set(ctx, key, probe.Model, c.Request.URL.Path, capture.body.Bytes(), ttl, ip, op, lip, lop, it, ot); err != nil {
+			// What the request was billed for its prompt-cache tokens, and the
+			// pricing it gave them: a HIT re-bills them the same way, so a hit
+			// of an answer that read most of its input from the prompt cache
+			// costs what that answer cost, not every input token at the plain
+			// price.
+			promptCache := service.PromptCacheOf(c.GetInt("cache_read_tokens"), c.GetInt("cache_creation_tokens"),
+				c.GetInt("cache_creation_1h_tokens"), cachePricingOf(c))
+			if err := cacheSvc.Set(ctx, key, probe.Model, c.Request.URL.Path, capture.body.Bytes(), ttl, ip, op, lip, lop, it, ot, promptCache); err != nil {
 				slog.Warn("cache set failed", "error", err)
 			}
 		}

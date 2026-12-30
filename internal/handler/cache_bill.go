@@ -41,25 +41,30 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 			latencyMs, _ = v.(int64)
 		}
 		entry := &service.UsageEntry{
-			GinRequestID:    c.GetString("request_id"),
-			RouteType:       cacheBillRouteType(c.FullPath()),
-			ModelRequested:  cached.Model,
-			ModelUsed:       cached.Model,
-			InputTokens:     cached.InputTokens,
-			OutputTokens:    cached.OutputTokens,
-			InputPrice:      cached.InputPrice,
-			OutputPrice:     cached.OutputPrice,
-			StatusCode:      http.StatusOK,
-			LatencyMs:       latencyMs,
-			APIKeyID:        apiKeyID,
-			TeamID:          teamID,
-			OrgID:           orgID,
-			CacheHit:        true,
-			TokensEstimated: cached.TokensEstimated,
-			SessionID:       c.GetHeader("X-Session-ID"),
-			TemplateID:      readTemplateID(c),
-			PrecomputedCost: cost.Cost,
-			CacheDiscount:   &cost.Discount,
+			GinRequestID:   c.GetString("request_id"),
+			RouteType:      cacheBillRouteType(c.FullPath()),
+			ModelRequested: cached.Model,
+			ModelUsed:      cached.Model,
+			InputTokens:    cached.InputTokens,
+			OutputTokens:   cached.OutputTokens,
+			InputPrice:     cached.InputPrice,
+			OutputPrice:    cached.OutputPrice,
+			// The prompt-cache tokens of the request that filled the entry: the
+			// HIT was priced on them (CacheEntry.HitCost) and its row says so.
+			CacheReadTokens:       cached.CacheRead(),
+			CacheCreationTokens:   cached.CacheCreation(),
+			CacheCreation1hTokens: cached.CacheCreation1h(),
+			StatusCode:            http.StatusOK,
+			LatencyMs:             latencyMs,
+			APIKeyID:              apiKeyID,
+			TeamID:                teamID,
+			OrgID:                 orgID,
+			CacheHit:              true,
+			TokensEstimated:       cached.TokensEstimated,
+			SessionID:             c.GetHeader("X-Session-ID"),
+			TemplateID:            readTemplateID(c),
+			PrecomputedCost:       cost.Cost,
+			CacheDiscount:         &cost.Discount,
 			// A HIT is billed like any served request: the key's markup
 			// applies to it as it does to the row that populated the entry.
 			PriceMultiplier: readPriceMultiplier(c),
@@ -67,10 +72,21 @@ func NewCacheHitBiller(log usageEntryLogger) middleware.CacheHitBiller {
 		// A HIT row keeps no pricing record, and the snapshot's prices are the
 		// ones a pricing rule gave the request that filled the entry: the
 		// mapping's list prices behind them — where the entry carries them —
-		// are said here, so the lines still name the list price.
-		if cached.ListInputPrice > 0 || cached.ListOutputPrice > 0 {
-			entry.PricingInputs = (&service.PricingInputs{}).WithListPrices(cached.ListInputPrice, cached.ListOutputPrice)
+		// are said here, so the lines still name the list price. The prompt-cache
+		// pricing that request gave its cache tokens is said here too, so the
+		// lines split them the way its own lines did.
+		inputs := &service.PricingInputs{}
+		if cached.PromptCache != nil {
+			pricing := cached.PromptCache.Pricing
+			inputs.Cache = &pricing
 		}
+		if cached.ListInputPrice > 0 || cached.ListOutputPrice > 0 {
+			inputs = inputs.WithListPrices(cached.ListInputPrice, cached.ListOutputPrice)
+		}
+		if inputs.Cache == nil && inputs.ListIn == nil {
+			inputs = nil // nothing to say: the entry's own prices are the list prices
+		}
+		entry.PricingInputs = inputs
 		submitAttributedUsage(log, c, entry, func() {
 			if v, ok := c.Get("guardrail_triggered"); ok {
 				if b, _ := v.(bool); b {

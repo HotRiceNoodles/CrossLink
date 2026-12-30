@@ -113,6 +113,9 @@ func (h *OpenAIHandler) settleNonStreamUsage(c *gin.Context, req *domain.OpenAIR
 	// mapping opts in). The precomputed "cost" keeps the usage row and
 	// ReportBudgetUsage on the same number, as the /v1/messages path does.
 	u.cache = service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig)
+	// The pricing behind the cost, for the response cache's snapshot: a HIT of
+	// this answer gives its prompt-cache tokens the same pricing.
+	middleware.PublishCachePricing(c, u.cache)
 	u.cc = u.cache.CostWithTTL(
 		u.inputTokens, u.outputTokens, u.cacheRead, u.cacheCreation, u.cacheCreation1h, route.InputPrice, route.OutputPrice)
 	u.serviceTier = servedTier(resp.ServiceTier, req)

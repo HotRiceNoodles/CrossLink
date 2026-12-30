@@ -25,7 +25,7 @@ func TestCacheHitBiller_RowSaysTheCountsAreEstimates(t *testing.T) {
 	c.Set("api_key", &model.APIKey{ID: 990655})
 	c.Set("org_id", int64(990653))
 	bill(c, &service.CacheEntry{Model: "mock-est", InputTokens: 9, OutputTokens: 4, InputPrice: 3, OutputPrice: 12, TokensEstimated: true},
-		service.CacheHitCost(9, 4, 3, 12, 1))
+		(&service.CacheEntry{InputTokens: 9, OutputTokens: 4, InputPrice: 3, OutputPrice: 12}).HitCost(1))
 
 	type row struct {
 		CacheHit        bool
