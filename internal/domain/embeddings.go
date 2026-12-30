@@ -26,4 +26,9 @@ type EmbeddingData struct {
 type EmbeddingsUsage struct {
 	PromptTokens int `json:"prompt_tokens"`
 	TotalTokens  int `json:"total_tokens"`
+	// PromptTokensDetails carries the prompt-cache share of the input where
+	// the upstream reports one (prompt_tokens_details.cached_tokens), as the
+	// chat usage does: parts of PromptTokens, priced by the mapping's
+	// prompt-cache pricing.
+	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 }
