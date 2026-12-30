@@ -1140,8 +1140,11 @@ func (h *ResponsesHandler) handleStream(c *gin.Context, rawBody []byte, req *dom
 	}
 	h.observeResponsesStreamTools(c, route, req, invokedTools)
 	// A stream that is neither complete nor cut was abandoned by the client. (A
-	// stream the guardrail ended does not get here: its verdict was recorded.)
-	noteStreamEnd(c, streamEndOf(gotDone, false, !gotDone && !interrupted))
+	// stream the handler's own guard ended does not get here: its verdict was
+	// recorded.) A stream the route's output gate stopped (incremental
+	// inspection) does get here — its writes fail and its request is cancelled,
+	// which reads as a client that left.
+	noteStreamEnd(c, streamEndOf(gotDone, middleware.StreamStoppedByGate(c), !gotDone && !interrupted))
 	h.logSuccess(c, route, req, start, res.FallbackCount, 0)
 }
 

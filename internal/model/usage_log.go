@@ -218,3 +218,27 @@ const (
 	// rule is in GuardrailRule.
 	StreamEndGuardrailStopped = "guardrail_stopped"
 )
+
+// StreamEndOf names how a stream ended, for UsageLog.StreamEnd.
+//
+// terminal: the upstream's terminal marker arrived. guardrailStopped: the
+// output guardrail ended the stream. clientGone: the client went away, or a
+// write to it failed. A stream that is none of these broke off — the upstream
+// cut it, went silent until a timeout, exceeded a cap, or carried an error
+// frame. The guardrail's verdict comes first: a stream it ended is its doing,
+// whoever left afterwards.
+//
+// The gateway's handlers and the console's playground both name their streams'
+// ends with it.
+func StreamEndOf(terminal, guardrailStopped, clientGone bool) string {
+	switch {
+	case guardrailStopped:
+		return StreamEndGuardrailStopped
+	case clientGone:
+		return StreamEndClientDisconnected
+	case terminal:
+		return StreamEndCompleted
+	default:
+		return StreamEndInterrupted
+	}
+}

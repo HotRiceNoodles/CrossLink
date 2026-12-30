@@ -21,7 +21,9 @@ func noteStreamEnd(c *gin.Context, end string) {
 	}
 }
 
-// streamEndOf names how a stream ended, for usage_logs.stream_end.
+// streamEndOf names how a stream ended, for usage_logs.stream_end
+// (model.StreamEndOf, which the console's playground names its streams' ends
+// with as well).
 //
 // terminal: the upstream's terminal marker arrived. guardrailStopped: the
 // output guardrail ended the stream. clientGone: the client went away, or a
@@ -30,16 +32,7 @@ func noteStreamEnd(c *gin.Context, end string) {
 // frame. The guardrail's verdict comes first: a stream it ended is its doing,
 // whoever left afterwards.
 func streamEndOf(terminal, guardrailStopped, clientGone bool) string {
-	switch {
-	case guardrailStopped:
-		return model.StreamEndGuardrailStopped
-	case clientGone:
-		return model.StreamEndClientDisconnected
-	case terminal:
-		return model.StreamEndCompleted
-	default:
-		return model.StreamEndInterrupted
-	}
+	return model.StreamEndOf(terminal, guardrailStopped, clientGone)
 }
 
 // rawStreamEnd names how a /v1/responses passthrough stream ended. The relay

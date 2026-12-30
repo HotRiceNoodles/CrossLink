@@ -27,8 +27,12 @@ func installIncrementalStream(c *gin.Context, svc *guardrail.GuardrailService, m
 	c.Header("X-Guardrail-Stream-Mode", "incremental")
 	c.Header("X-Guardrail-Stream-Hold", strings.Join(stream.HoldReasons(), ","))
 	original := c.Writer
-	w := &incrementalResponseWriter{ResponseWriter: original, c: c, cancel: cancel}
-	w.gate = guardrail.NewIncrementalSSEWriter(c.Request.Context(), stream, original, original.Flush)
+	// The gate reports a write to the client that failed as a failure of its
+	// own, like a verdict on the content; it writes through the tracker, which
+	// tells the two apart (see StreamStoppedByGate).
+	client := &clientWriteTracker{ResponseWriter: original}
+	w := &incrementalResponseWriter{ResponseWriter: original, c: c, cancel: cancel, client: client}
+	w.gate = guardrail.NewIncrementalSSEWriter(c.Request.Context(), stream, client, original.Flush)
 	c.Writer = w
 	return func() {
 		defer cancel()
@@ -48,7 +52,45 @@ type incrementalResponseWriter struct {
 	gate   *guardrail.IncrementalSSEWriter
 	active bool
 	cancel context.CancelFunc
+	client *clientWriteTracker
 }
+
+// clientWriteTracker is the client's response writer as the output gate writes
+// through it: it notes whether a write to the client failed.
+type clientWriteTracker struct {
+	gin.ResponseWriter
+	failed bool
+}
+
+func (w *clientWriteTracker) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		w.failed = true
+	}
+	return n, err
+}
+
+func (w *clientWriteTracker) WriteString(s string) (int, error) {
+	n, err := w.ResponseWriter.WriteString(s)
+	if err != nil {
+		w.failed = true
+	}
+	return n, err
+}
+
+// streamStoppedByGateKey marks a request whose stream the incremental output
+// gate ended (see StreamStoppedByGate).
+const streamStoppedByGateKey = "guardrail_stream_stopped"
+
+// StreamStoppedByGate says whether the incremental output gate ended this
+// request's stream: the answer tripped a response rule, could not be
+// inspected, or overran one of the gate's limits. From then on the handler's
+// writes fail and its request is cancelled — which reads like a client that
+// left; this says it was not. A stream that broke because the client left is
+// not the gate's doing, and is not marked: either a write to the client
+// failed, or the request was already cancelled when the next frame came up
+// for inspection — the gate reports that as a failure of its own too.
+func StreamStoppedByGate(c *gin.Context) bool { return c.GetBool(streamStoppedByGateKey) }
 
 func (w *incrementalResponseWriter) Write(p []byte) (int, error) {
 	if !strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") {
@@ -58,6 +100,11 @@ func (w *incrementalResponseWriter) Write(p []byte) (int, error) {
 	n, err := w.gate.Write(p)
 	w.observe()
 	if err != nil && w.cancel != nil {
+		// The gate's own cancel comes after this, so a request that is already
+		// cancelled here was cancelled from outside: the client left.
+		if !w.client.failed && w.c.Request.Context().Err() == nil {
+			w.c.Set(streamStoppedByGateKey, true)
+		}
 		w.cancel()
 	}
 	return n, err

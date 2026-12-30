@@ -499,6 +499,18 @@ func estimateInputTokens(req *domain.OpenAIRequest) int {
 	return n
 }
 
+// EstimateChatInputTokens is estimateInputTokens for the callers outside this
+// package: the gateway's estimate of a chat request's input tokens — the seed
+// its stream translator starts from, and what a turn the upstream reported no
+// usage for is booked on. The console's playground books its own such turns on
+// the same estimate.
+func EstimateChatInputTokens(req *domain.OpenAIRequest) int {
+	if req == nil {
+		return 0
+	}
+	return estimateInputTokens(req)
+}
+
 type StreamResult struct {
 	InputTokens    int
 	OutputTokens   int

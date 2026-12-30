@@ -154,19 +154,11 @@ const maxResponseBuffer = 1 << 20 // 1 MB buffer cap for content logging
 // chat request, for pre-request budget reservation (C5). Mirrors the post-stream
 // fallback estimation; precision is not critical — the reservation is reconciled
 // against actual cost after the response.
+// estimateOpenAIInputTokens is the gateway's estimate of a chat request's
+// input tokens, for a turn the upstream reported no usage for
+// (service.EstimateChatInputTokens).
 func estimateOpenAIInputTokens(req *domain.OpenAIRequest) int {
-	if req == nil {
-		return 0
-	}
-	n := 0
-	for _, msg := range req.Messages {
-		n += token.Estimate(domain.ContentText(msg.Content))
-		n += token.Estimate(msg.ReasoningText())
-		for _, tc := range msg.ToolCalls {
-			n += token.Estimate(tc.Function.Name) + token.Estimate(tc.Function.Arguments)
-		}
-	}
-	return n
+	return service.EstimateChatInputTokens(req)
 }
 
 func (h *OpenAIHandler) HandleChatCompletions(c *gin.Context) {
@@ -968,9 +960,15 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	// clientGone: the client left, or a write to it failed (see streamEndOf).
 	var clientGone bool
 	var firstTokenAt time.Time
-	// refusedOutput is the output estimate of a stream the guardrail refused,
-	// counted over everything the upstream generated, released or not.
-	var refusedOutput int
+	// unreleasedOutput is an output estimate of a stream the loop never took
+	// whole, counted over everything the upstream generated, released or not:
+	// one the guardrail refused, or one that broke off while strict inspection
+	// was still holding it (see takeWrapperAccounting).
+	var unreleasedOutput int
+	// streamWrapper is the output guardrail's wrapper over the upstream's
+	// stream, when the guardrail is on. It sees every frame, whatever it then
+	// does with them.
+	var streamWrapper *guardrail.StreamGuardrailWrapper
 
 	// consumeChunk folds one upstream chunk into the request's usage and output
 	// accounting. Usage frames are merged field-wise so a trailing frame that
@@ -1036,6 +1034,22 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		}
 		streamToolNames = append(streamToolNames, streamToolCallNames(delta)...)
 	}
+	// takeWrapperAccounting books what the output guardrail's wrapper saw and
+	// the loop never took. Under strict inspection the wrapper holds every
+	// frame back until one check at the end, and a stream that broke off
+	// first — the client left, the upstream cut it — never gets there: the
+	// frames are dropped, the usage frame among them (it is the upstream's
+	// last). The upstream generated and billed that output all the same, and
+	// reported what it could: both are on the wrapper, and the turn is booked
+	// on them — the reported usage first, an estimate of everything the
+	// stream carried otherwise.
+	takeWrapperAccounting := func() {
+		if streamWrapper == nil {
+			return
+		}
+		consumeUsage(streamWrapper.Usage())
+		unreleasedOutput = max(unreleasedOutput, streamWrapper.OutputEstimate())
+	}
 
 	// A usage-only chunk (no choices) reaches the client only when it asked
 	// for one. A client that sent no stream_options keeps receiving it, as it
@@ -1057,9 +1071,10 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		if _, ok := c.Get("input_tokens"); ok {
 			return
 		}
+		takeWrapperAccounting()
 		it, ot := inputTokens, outputTokens
 		if ot == 0 {
-			ot = max(outputTally.Estimate(), refusedOutput)
+			ot = max(outputTally.Estimate(), unreleasedOutput)
 		}
 		if it == 0 && req.Messages != nil {
 			it = estimateOpenAIInputTokens(req)
@@ -1080,11 +1095,11 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	}
 
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() {
-		wrapper := guardrail.NewStreamGuardrailWrapper(ch, h.guardrailSvc, req.Model, apiKeyID, teamID, orgID, c.Request.Context())
-		wrapper.SetTurnPrompt(extractLastOpenAIUserMessage(req.Messages))
+		streamWrapper = guardrail.NewStreamGuardrailWrapper(ch, h.guardrailSvc, req.Model, apiKeyID, teamID, orgID, c.Request.Context())
+		streamWrapper.SetTurnPrompt(extractLastOpenAIUserMessage(req.Messages))
 	gwLoop:
 		for {
-			sr := wrapper.Next(c.Request.Context())
+			sr := streamWrapper.Next(c.Request.Context())
 			if sr.Done {
 				break
 			}
@@ -1096,8 +1111,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				// (strict) or everything up to it (window), and in strict mode
 				// its usage frame was buffered with the content now discarded.
 				// Book what it generated as on any delivered stream.
-				consumeUsage(wrapper.Usage())
-				refusedOutput = wrapper.OutputEstimate()
+				takeWrapperAccounting()
 				if sr.Blocked.Action == "mask" && sr.Blocked.MaskedContent != "" {
 					maskData, _ := json.Marshal(map[string]any{
 						"choices": []map[string]any{{
@@ -1150,6 +1164,13 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 				continue
 			}
 			if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
+				if middleware.StreamStoppedByGate(c) {
+					// The route's output gate refused this frame (incremental
+					// inspection): the upstream generated it all the same, so
+					// it counts toward the output estimate — as a frame the
+					// wrapper's own guard refused does.
+					consumeChunk(chunk.Chunk)
+				}
 				clientGone = true
 				break gwLoop
 			}
@@ -1219,10 +1240,18 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		}
 	}
 
+	takeWrapperAccounting()
+
+	// A stream the route's output gate stopped (incremental inspection) comes
+	// out of the loop as a write that failed and a cancelled request: the gate
+	// already answered the client with its refusal and [DONE].
+	gateStopped := middleware.StreamStoppedByGate(c)
+
 	// Graceful degradation: if provider disconnected mid-stream, emit a structured
 	// stream_interrupted event so clients can tell a truncation from a clean finish,
-	// then terminate with [DONE]. (guardrailBlocked already sent its own [DONE].)
-	if !gotDone && !guardrailBlocked {
+	// then terminate with [DONE]. (guardrailBlocked and the gate already sent
+	// their own [DONE].)
+	if !gotDone && !guardrailBlocked && !gateStopped {
 		slog.Warn("stream disconnected mid-stream, sending graceful end",
 			"provider", route.Provider.Name(),
 			"output_tokens", outputTokens)
@@ -1241,7 +1270,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 	// Fallback to estimation if provider didn't return usage
 	outputEstimated := false
 	if outputTokens == 0 {
-		outputTokens = max(outputTally.Estimate(), refusedOutput)
+		outputTokens = max(outputTally.Estimate(), unreleasedOutput)
 		outputEstimated = true
 	}
 	// Fallback input token estimation when provider didn't send usage in stream
@@ -1310,7 +1339,7 @@ func (h *OpenAIHandler) handleStream(c *gin.Context, routes []*router.RouteResul
 		SessionID:                sessionID,
 		TemplateID:               templateID,
 		PriceMultiplier:          priceMult,
-		StreamEnd:                streamEndOf(gotDone, guardrailBlocked, clientGone),
+		StreamEnd:                streamEndOf(gotDone, guardrailBlocked || gateStopped, clientGone),
 		TokensEstimated:          inputFromEstimate || outputEstimated,
 	}
 	submitAttributedUsage(h.usageSvc, c, entry, func() {

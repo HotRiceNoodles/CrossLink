@@ -60,22 +60,27 @@ type ledgerStreamProvider struct {
 	frames []domain.SSEChunk
 	// cut closes the stream without its terminal marker: the upstream cut it.
 	cut bool
-	// leave is called once the first frame is on its way — the client goes
-	// away while the upstream is still generating.
-	leave func()
+	// leave is called once the leaveAt-th frame is on its way (the first one
+	// by default) — the client goes away while the upstream is still
+	// generating.
+	leave   func()
+	leaveAt int
+	// hold keeps the stream open after its frames until it is released: the
+	// upstream is silent, not done.
+	hold <-chan struct{}
 }
 
 func (p *ledgerStreamProvider) StreamChat(ctx context.Context, _ *domain.OpenAIRequest, _ string) (<-chan domain.SSEChunk, error) {
 	ch := make(chan domain.SSEChunk)
 	go func() {
-		defer close(ch)
+	frames:
 		for i, f := range p.frames {
 			select {
 			case ch <- f:
 			case <-ctx.Done():
-				return
+				break frames
 			}
-			if i == 0 && p.leave != nil {
+			if i == p.leaveAt && p.leave != nil {
 				p.leave()
 			}
 		}
@@ -85,6 +90,10 @@ func (p *ledgerStreamProvider) StreamChat(ctx context.Context, _ *domain.OpenAIR
 			case <-ctx.Done():
 			}
 		}
+		if p.hold != nil {
+			<-p.hold
+		}
+		close(ch)
 	}()
 	return ch, nil
 }

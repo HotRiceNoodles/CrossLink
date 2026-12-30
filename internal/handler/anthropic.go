@@ -912,6 +912,12 @@ func (h *AnthropicHandler) handleStream(c *gin.Context, req *domain.AnthropicReq
 		}
 
 		if _, werr := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event.Event, event.Data); werr != nil {
+			if middleware.StreamStoppedByGate(c) {
+				// The route's output gate refused this event and cancelled the
+				// request (incremental inspection): the guardrail ended the
+				// stream, as the wrapper's own verdict would have.
+				guardrailStopped = true
+			}
 			clientGone = true
 			// Client is gone (or the write failed) â stop pulling from upstream.
 			slog.Debug("anthropic stream: write failed, stopping", "error", werr)
