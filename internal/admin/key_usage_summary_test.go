@@ -56,8 +56,10 @@ func TestKeyUsageSummary_MonthWindowAndOrgScope(t *testing.T) {
 	seed := []model.UsageLog{
 		{APIKeyID: &key101, OrgID: &org7, BillableCost: 10.5, CreatedAt: now},
 		{APIKeyID: &key101, OrgID: &org7, BillableCost: 2.5, CreatedAt: now},
-		// Same key, last month → excluded by the calendar-month window.
-		{APIKeyID: &key101, OrgID: &org7, BillableCost: 99, CreatedAt: now.AddDate(0, -1, 0)},
+		// Same key, last month → excluded by the calendar-month window. The first
+		// of the month, not "a month ago today": on the 29th–31st the latter
+		// lands in this month whenever the month before is the shorter one.
+		{APIKeyID: &key101, OrgID: &org7, BillableCost: 99, CreatedAt: now.AddDate(0, -1, -now.Day()+1)},
 		// Another key, same month.
 		{APIKeyID: &key102, OrgID: &org7, BillableCost: 4, CreatedAt: now},
 		// Other org → excluded by org scope.

@@ -132,7 +132,9 @@ func TestAccountAllocationTracker_MonthsAreCountedApart(t *testing.T) {
 	key := AllocationKey{AccountID: 7, Scope: model.AllocationScopeOrg, TargetID: 3}
 	now := time.Now().UTC()
 	tr.mem.record(key, 5, 50, now)
-	lastMonth := now.AddDate(0, -1, 0)
+	// The first of the month, not "a month ago today": on the 29th–31st the
+	// latter lands in this month whenever the month before is the shorter one.
+	lastMonth := now.AddDate(0, -1, -now.Day()+1)
 	tr.mem.record(key, 100, 1000, lastMonth)
 	tr.mem.record(AllocationKey{AccountID: 8, Scope: model.AllocationScopeOrg, TargetID: 3}, 100, 1000, lastMonth)
 
