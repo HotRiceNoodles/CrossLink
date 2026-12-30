@@ -40,9 +40,9 @@ func TestPlaygroundLogUsage_PersistsTeamID(t *testing.T) {
 	req := &domain.OpenAIRequest{Model: "gpt-4o"}
 
 	// Team-scoped caller (team_id = 42): persisted row must carry TeamID = 42.
-	h.logUsage("sess-1", 7, 42, service.Attribution{UserID: 5}, req, 100, 50, 0, 0, &service.CacheCost{Cost: 0.2}, nil, route, "openai", 10, 0, 0, 0, false, "", false, "hi")
+	h.logUsage("sess-1", 7, 42, service.Attribution{UserID: 5}, req, 100, 50, 0, 0, &service.CacheCost{Cost: 0.2}, nil, route, "openai", 10, 0, 0, 0, false, "", false, "hi", nil, "")
 	// Platform super-admin (team_id = 0): persisted row keeps TeamID NULL.
-	h.logUsage("sess-2", 7, 0, service.Attribution{}, req, 100, 50, 0, 0, &service.CacheCost{Cost: 0.2}, nil, route, "openai", 10, 0, 0, 0, false, "", false, "hi")
+	h.logUsage("sess-2", 7, 0, service.Attribution{}, req, 100, 50, 0, 0, &service.CacheCost{Cost: 0.2}, nil, route, "openai", 10, 0, 0, 0, false, "", false, "hi", nil, "")
 
 	var rows []model.UsageLog
 	require.NoError(t, db.Order("id ASC").Find(&rows).Error)

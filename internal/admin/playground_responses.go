@@ -21,6 +21,7 @@ import (
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
 	"github.com/crosslink/internal/translator"
+	"github.com/crosslink/pkg/token"
 	"github.com/gin-gonic/gin"
 )
 
@@ -181,6 +182,7 @@ func (h *PlaygroundHandler) responsesNonStream(c *gin.Context, rawBody []byte, r
 		// The upstream's usage rides the result body; it is billed even when
 		// the response-direction guardrail then withholds the body.
 		usage, _ := pgResponsesUsageFromPayload(r.raw)
+		usage = pgNonStreamUsage(usage, req, r.raw)
 		// Response-direction check on the raw body BEFORE it is delivered.
 		if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() && pgResponsesGuardBlocked(c, h.guardrailSvc, req.Model, pgExtractResponsesText(r.raw)) {
 			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil, usage)
@@ -198,7 +200,7 @@ func (h *PlaygroundHandler) responsesNonStream(c *gin.Context, rawBody []byte, r
 		}
 		// The translated object carries the chat upstream's usage in the
 		// Responses shape (cached reads and cache writes included).
-		usage := pgResponsesUsageFromTranslated(r, buf)
+		usage := pgNonStreamUsage(pgResponsesUsageFromTranslated(r, buf), req, buf)
 		if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() && pgResponsesGuardBlocked(c, h.guardrailSvc, req.Model, pgExtractResponsesText(buf)) {
 			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latency, result.FallbackCount, 0, nil, usage)
 			return
@@ -240,6 +242,15 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		h.writeStreamHeader(c)
 		end := pgCopySSEGuarded(c, rc, h.guardrailSvc, req.Model)
 		rc.Close()
+		// A stream the guardrail ended — by the relay's own verdict, or by the
+		// route's output gate, which fails the relay's writes and cancels the
+		// request — is written on its row as such (see pgRefuse).
+		if end.refused || (!end.terminal && pgStreamStoppedByOutputGate(c)) {
+			pgRefuseStream(c)
+		}
+		// How the stream ended otherwise, for the row: whole, cut before its
+		// terminal event, or abandoned by the client.
+		pgStreamEnded(c, end.terminal, end.clientGone)
 		if !end.terminal && !end.settled {
 			// The stream stopped short of its terminal event while the client
 			// was still listening; it gets an event naming the cause instead
@@ -257,6 +268,13 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		completed, _ := c.Get(responsesCompletedKey)
 		payload, _ := completed.([]byte)
 		usage, _ := pgResponsesUsageFromPayload(payload)
+		if !usage.measured {
+			// The usage is read off the terminal event. A stream that stopped
+			// before it — cut by the upstream, given up by the client, or
+			// stopped by the output gate — reported none, and the turn is
+			// estimated (see pgEstimatedUsage).
+			usage = pgEstimatedUsage(req, &end.output)
+		}
 		latencyMs := time.Since(start).Milliseconds()
 		// The console is told what the turn took as the chat stream tells it:
 		// for a stream that ran to its terminal event, and for one that broke
@@ -349,6 +367,8 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		}
 	}
 	capFail := func() {
+		// The guardrail ended the stream; the row says so (see pgRefuse).
+		pgRefuseStream(c)
 		c.Set("guardrail_triggered", true)
 		c.Set("guardrail_rule", "guardrail_stream_cap")
 		fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"guardrail_blocked","message":"streamed response exceeds strict-mode guardrail buffer limit"}`)
@@ -370,6 +390,9 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 		}
 		return pgResponsesUsageFromChunkUsage(lastChunkUsage)
 	}
+	// The output the upstream produced so far, for the turn a stream the
+	// output gate stops leaves no usage frame for (pgEstimatedUsage).
+	var outputTally token.Tally
 	var finishReason string
 	completed := false
 	for chunk := range res.StreamCh {
@@ -396,19 +419,56 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			if len(chunk.Chunk.Choices) > 0 && translator.StreamDeltaWrote(chunk.Chunk.Choices[0].Delta) {
 				notePlaygroundFirstToken(c)
 			}
+			// Counted as it arrives, for the same reason: the output gate may
+			// refuse the very event this delta becomes.
+			if len(chunk.Chunk.Choices) > 0 {
+				pgTallyDelta(&outputTally, chunk.Chunk.Choices[0].Delta)
+			}
 			emit(builder.Next(chunk.Chunk))
 		}
 		if clientGone || overflow {
 			break
 		}
 	}
+	// A client that left without the loop noticing: the relay stops with the
+	// request, so the stream can end before the loop's own check runs.
+	if !completed && c.Request.Context().Err() != nil {
+		clientGone = true
+	}
+	// turnUsage is the turn for the row: what the upstream's usage frames
+	// reported or — its usage frame is its last message, and this stream ended
+	// before it — an estimate (pgEstimatedUsage), as the gateway's /v1/responses
+	// books a turn it has no usage for.
+	turnUsage := func() pgResponsesUsage {
+		usage := streamUsage()
+		if !usage.measured {
+			usage = pgEstimatedUsage(req, &outputTally)
+		}
+		return usage
+	}
 	if clientGone {
+		if pgStreamStoppedByOutputGate(c) {
+			// The route's output gate stopped the stream where it was written and
+			// cancelled the request (incremental mode); the loop took that for a
+			// client that left. The upstream generated up to there: the turn goes
+			// on the ledger with the guardrail named, and is booked like any
+			// refused answer.
+			pgRefuseStream(c)
+			slog.Info("playground: responses stream stopped by the output guardrail", "model", req.Model)
+			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, turnUsage())
+			return
+		}
+		// The client went away. The upstream generated up to there all the same:
+		// the turn is on the ledger and booked, as a gateway stream a client
+		// abandoned is, and the row says how the stream ended.
+		pgStreamEnded(c, false, true)
 		slog.Debug("playground: client disconnected during responses stream")
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, turnUsage())
 		return
 	}
 	if overflow {
 		capFail()
-		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, turnUsage())
 		return
 	}
 	// The provider closes the channel without a Done chunk when the upstream
@@ -416,12 +476,13 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	// Finishing such a stream would dress a partial answer up as a complete
 	// one; the client is told the stream was interrupted instead (audit #19).
 	if !completed {
+		pgStreamEnded(c, false, false)
 		pgStreamError(c, "upstream stream interrupted")
 		// The console still gets what the turn took, as the chat stream tells
 		// it for a stream that broke off — after the event that says so.
 		latencyMs := time.Since(start).Milliseconds()
-		h.writeGatewayEvent(c, responsesUsageBlock(c, latencyMs, route.Provider.Name(), streamUsage()))
-		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latencyMs, 0, 0, nil, streamUsage())
+		h.writeGatewayEvent(c, responsesUsageBlock(c, latencyMs, route.Provider.Name(), turnUsage()))
+		h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), latencyMs, 0, 0, nil, turnUsage())
 		return
 	}
 	emit(builder.Finish(lastChunkUsage.ToUsage(), finishReason, req.Model))
@@ -429,7 +490,7 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 	// with everything else, and withheld with it when the guardrail refuses.
 	// Under incremental inspection it follows the terminal event, so it takes
 	// the gateway's way round the relay (writeGatewayEvent).
-	doneBlock := responsesUsageBlock(c, time.Since(start).Milliseconds(), route.Provider.Name(), streamUsage()) + "data: [DONE]\n\n"
+	doneBlock := responsesUsageBlock(c, time.Since(start).Milliseconds(), route.Provider.Name(), turnUsage()) + "data: [DONE]\n\n"
 	if strict {
 		held = append(held, doneBlock)
 	} else {
@@ -446,13 +507,14 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 				// Fail-closed: the strict buffer must NOT be released and the
 				// stream terminates with a guardrail error.
 				slog.Error("playground: responses stream guardrail check failed", "error", grErr)
+				pgRefuseStream(c)
 				c.Set("guardrail_triggered", true)
 				c.Set("guardrail_rule", "guardrail_unavailable")
 				fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"guardrail_error","message":"guardrail service unavailable"}`)
 				if f, _ := c.Writer.(http.Flusher); f != nil {
 					f.Flush()
 				}
-				h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
+				h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, turnUsage())
 				return
 			}
 		}
@@ -463,13 +525,14 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			// Strict: nothing was released — withhold the buffer and emit only
 			// the guardrail error. Window: content already emitted; the error
 			// event still terminates the stream for the client.
+			pgRefuseStream(c)
 			c.Set("guardrail_triggered", true)
 			c.Set("guardrail_rule", grResult.RuleName)
 			fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"guardrail_blocked","message":"blocked by guardrail"}`)
 			if f, _ := c.Writer.(http.Flusher); f != nil {
 				f.Flush()
 			}
-			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
+			h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, turnUsage())
 			return
 		}
 		if grErr == nil && grResult != nil && grResult.Action == "log" {
@@ -486,7 +549,9 @@ func (h *PlaygroundHandler) responsesStream(c *gin.Context, rawBody []byte, req 
 			flusher.Flush()
 		}
 	}
-	h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, streamUsage())
+	// The upstream's terminal marker arrived and the answer went out whole.
+	pgStreamEnded(c, true, false)
+	h.logResponsesUsage(c, rawBody, req, route, route.Provider.Name(), time.Since(start).Milliseconds(), 0, 0, nil, turnUsage())
 }
 
 func (h *PlaygroundHandler) writeStreamHeader(c *gin.Context) {
@@ -666,6 +731,15 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 	br := bufio.NewReaderSize(source, 64<<10)
 	var held []string
 	var text strings.Builder
+	// What the upstream produced, event by event, for the estimate of a turn
+	// the output gate leaves no usage for (pgEstimatedUsage).
+	var seen token.Tally
+	// finish is how the relay returns: with what it saw of the upstream's output,
+	// for the estimate of a turn it reports no usage for (pgEstimatedUsage).
+	finish := func(end pgRelayEnd) pgRelayEnd {
+		end.output = seen
+		return end
+	}
 	heldBytes, heldEvents := 0, 0
 	maxBytes, maxEvents := int(^uint(0)>>1), int(^uint(0)>>1)
 	if strict {
@@ -688,7 +762,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 		slice, err := br.ReadSlice('\n')
 		if len(pending)+len(slice) > pgMaxSSELineBytes {
 			tooLong(len(pending) + len(slice))
-			return pgRelayEnd{settled: true}
+			return finish(pgRelayEnd{settled: true})
 		}
 		if err == bufio.ErrBufferFull {
 			pending = append(pending, slice...)
@@ -708,6 +782,9 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 					heldEvents++
 					pgNoteFirstToken(c, data)
 					text.WriteString(pgExtractResponsesText(data))
+					// Counted here too: a held stream that breaks off before its
+					// terminal event is estimated on what the relay saw.
+					seen.Add(pgExtractResponsesText(data))
 					terminal = terminal || pgNoteTerminal(c, data)
 				}
 				if heldBytes > maxBytes || heldEvents > maxEvents {
@@ -718,6 +795,12 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 				// before the client is written to.
 				data, hasData := pgSSEData(line)
 				pgNoteFirstToken(c, data)
+				// The text is counted as its event arrives, before the client
+				// is written to: the output gate may refuse this very line,
+				// and the upstream produced it all the same.
+				if hasData {
+					seen.Add(pgExtractResponsesText(data))
+				}
 				if _, werr := c.Writer.WriteString(line); werr != nil {
 					// Client disconnected — stop pulling the upstream (it would
 					// keep burning provider quota until EOF).
@@ -747,13 +830,28 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 	if interrupted {
 		slog.Debug("playground: responses stream ended by the idle watchdog")
 	}
+	// A client that left while the relay waited on the upstream shows up only
+	// as the upstream's read failing: the cancelled request closed it. Window
+	// mode holds nothing, so the stream is over for that reason alone — named
+	// so on the row, and the end-check is skipped: on a cancelled request it
+	// could only fail closed, and read as the guardrail's doing.
+	if !strict && !clientGone && c.Request.Context().Err() != nil {
+		clientGone = true
+	}
 	if clientGone && !strict {
 		// Window mode: nothing is held, the client is gone — stop writing and
 		// skip the end-check. Strict mode must NOT return here: its buffer is
 		// still unverified, and the cancelled request context routes the final
 		// guardrail check into the fail-closed branch (guardrail_error event).
-		slog.Debug("playground: client disconnected during responses stream relay")
-		return pgRelayEnd{settled: true, clientGone: true}
+		if pgStreamStoppedByOutputGate(c) {
+			// The route's output gate stopped the stream where it was written
+			// (incremental mode) and cancelled the request; the caller writes
+			// the turn on its row with what the relay saw.
+			slog.Info("playground: responses stream stopped by the output guardrail", "model", model)
+		} else {
+			slog.Debug("playground: client disconnected during responses stream relay")
+		}
+		return finish(pgRelayEnd{settled: true, clientGone: true})
 	}
 	if overflow {
 		c.Set("guardrail_triggered", true)
@@ -762,13 +860,13 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return pgRelayEnd{settled: true, refused: true}
+		return finish(pgRelayEnd{settled: true, refused: true})
 	}
 	if svc == nil || !svc.IsEnabled() || svc.StreamModeFor(c.Request.Context()) == "incremental" {
 		if interrupted {
 			pgStreamError(c, "upstream stream stalled")
 		}
-		return pgRelayEnd{terminal: terminal, settled: interrupted}
+		return finish(pgRelayEnd{terminal: terminal, settled: interrupted})
 	}
 	grCtx, grCancel := guardResponseCtx(c, svc)
 	grResult, grErr := svc.Check(grCtx, &guardrail.CheckRequest{Content: text.String(), Direction: guardrail.DirectionResponse, Model: model, OrgID: c.GetInt64("org_id"), TeamID: c.GetInt64("team_id")})
@@ -786,7 +884,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 			if flusher != nil {
 				flusher.Flush()
 			}
-			return pgRelayEnd{settled: true, refused: true}
+			return finish(pgRelayEnd{settled: true, refused: true})
 		}
 	}
 	if grResult != nil && grResult.Truncated {
@@ -801,14 +899,14 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 			if flusher != nil {
 				flusher.Flush()
 			}
-			return pgRelayEnd{settled: true, refused: true}
+			return finish(pgRelayEnd{settled: true, refused: true})
 		}
 		// Window mode: content already emitted; terminate with the error.
 		fmt.Fprintf(c.Writer, "event: error\ndata: %s\n\n", `{"type":"guardrail_blocked","message":"blocked by guardrail"}`)
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return pgRelayEnd{settled: true, refused: true}
+		return finish(pgRelayEnd{settled: true, refused: true})
 	}
 	if grErr == nil && grResult != nil && grResult.Action == "log" {
 		c.Set("guardrail_triggered", true)
@@ -828,7 +926,7 @@ func pgCopySSEGuarded(c *gin.Context, rc io.ReadCloser, svc *guardrail.Guardrail
 	// Strict mode does not return early on a client that left (see above): the
 	// checked buffer is released all the same, and the caller is told nobody is
 	// listening.
-	return pgRelayEnd{terminal: terminal, settled: interrupted, clientGone: clientGone}
+	return finish(pgRelayEnd{terminal: terminal, settled: interrupted, clientGone: clientGone})
 }
 
 // pgRelayEnd says how pgCopySSEGuarded left the client's stream.
@@ -841,6 +939,10 @@ type pgRelayEnd struct {
 	refused bool
 	// clientGone says nobody is listening any more.
 	clientGone bool
+	// output tallies the text the upstream produced as its events arrived —
+	// the output estimate of a turn the gate stopped before its usage
+	// (pgEstimatedUsage). Set where clientGone is.
+	output token.Tally
 }
 
 // pgSSETerminal reports whether a data: payload is the event that ends a
@@ -941,6 +1043,9 @@ func pgAnswerLineForClient(line, clientModel string) string {
 // delivered: policy block, or a mask that cannot be applied field-safely to
 // the structured body (controlled rejection, never degrade to forwarding the
 // original). log hits and partial coverage only set observability flags.
+//
+// A refusal is answered here and noted on the request for the usage row the
+// caller then writes (pgRefuse): the status and the message the console gets.
 func pgResponsesGuardBlocked(c *gin.Context, svc *guardrail.GuardrailService, model, text string) bool {
 	if text == "" {
 		return false
@@ -959,7 +1064,11 @@ func pgResponsesGuardBlocked(c *gin.Context, svc *guardrail.GuardrailService, mo
 		slog.Error("playground: responses guardrail check failed", "error", grErr)
 		c.Set("guardrail_triggered", true)
 		c.Set("guardrail_rule", "guardrail_unavailable")
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "guardrail_error", "message": "guardrail service unavailable"}})
+		// Refused, with the status and the message the console is answered:
+		// the row the caller writes says so (see pgRefuse).
+		const message = "guardrail service unavailable"
+		pgRefuse(c, http.StatusServiceUnavailable, message)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "guardrail_error", "message": message}})
 		return true
 	}
 	if grResult == nil {
@@ -975,6 +1084,7 @@ func pgResponsesGuardBlocked(c *gin.Context, svc *guardrail.GuardrailService, mo
 		if grResult.Reason != "" {
 			reason = grResult.Reason
 		}
+		pgRefuse(c, http.StatusBadRequest, reason)
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": reason}})
 		return true
 	}
@@ -983,7 +1093,9 @@ func pgResponsesGuardBlocked(c *gin.Context, svc *guardrail.GuardrailService, mo
 		// structured Responses body field-safely — refuse rather than leak.
 		c.Set("guardrail_triggered", true)
 		c.Set("guardrail_rule", grResult.RuleName)
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": "guardrail mask could not be applied safely"}})
+		const message = "guardrail mask could not be applied safely"
+		pgRefuse(c, http.StatusBadRequest, message)
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": message}})
 		return true
 	}
 	if grResult.Action == "log" {
@@ -1099,7 +1211,8 @@ func pgCanonicalJSON(raw string) string {
 // path captured from the upstream (zero value = nothing was measured); it is
 // priced exactly like the gateway's /v1/responses row (see
 // priceResponsesUsage). rawResp is the non-stream result body for the content
-// log; streams pass none, as before.
+// log; streams pass none, as before. A refusal the path noted on the request
+// (pgRefuse) is written on the row.
 func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, rawBody []byte, req *PlaygroundResponsesRequest, route *router.RouteResult, providerName string, latencyMs int64, fallbackCount, retryCount int, rawResp []byte, usage pgResponsesUsage) {
 	// Translate to OpenAI request shape for content logging consistency.
 	oaiReq, _ := translator.ResponsesToOpenAI(&domain.ResponsesRequest{
@@ -1114,5 +1227,5 @@ func (h *PlaygroundHandler) logResponsesUsage(c *gin.Context, rawBody []byte, re
 	grTriggered, grRule, grTruncated := guardrailContext(c)
 	cost, extra := priceResponsesUsage(c, rawBody, route, usage)
 	h.logUsage("", orgID, teamID, middleware.UsageAttribution(c), oaiReq, usage.inputTokens, usage.outputTokens, usage.cacheRead, usage.cacheCreation, cost, extra,
-		route, providerName, latencyMs, playgroundFirstTokenMs(c), fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary)
+		route, providerName, latencyMs, playgroundFirstTokenMs(c), fallbackCount, retryCount, grTriggered, grRule, grTruncated, respSummary, pgRefusalOf(c), pgStreamEndOf(c))
 }

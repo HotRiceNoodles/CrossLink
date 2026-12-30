@@ -6,6 +6,7 @@ import (
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/router"
 	"github.com/crosslink/internal/service"
+	"github.com/crosslink/pkg/token"
 	"github.com/gin-gonic/gin"
 	"gorm.io/datatypes"
 )
@@ -22,7 +23,10 @@ import (
 // (nothing came back, a stream was cut before its terminal event): the row is
 // then written without token counts, as this path always has.
 type pgResponsesUsage struct {
-	measured                                  bool
+	measured bool
+	// estimated says the counts are the gateway's estimate, not numbers the
+	// upstream reported (pgEstimatedUsage): the row is marked as one.
+	estimated                                 bool
 	inputTokens, outputTokens                 int
 	cacheRead, cacheCreation, cacheCreation1h int
 	reasoningTokens                           int
@@ -42,6 +46,9 @@ type playgroundUsageExtra struct {
 	ToolsUsed             datatypes.JSON
 	// EngineCacheCreatedTokens rides the chat paths too (see logUsage).
 	EngineCacheCreatedTokens int
+	// TokensEstimated marks a row whose token counts are the gateway's
+	// estimate, as model.UsageLog.TokensEstimated says.
+	TokensEstimated bool
 	// PricingInputs is how priceResponsesUsage priced the row, for its
 	// billing lines; nil on the chat paths.
 	PricingInputs *service.PricingInputs
@@ -137,6 +144,20 @@ func pgResponsesUsageFromChunkUsage(u *domain.OpenAIChunkUsage) pgResponsesUsage
 	return usage
 }
 
+// pgNonStreamUsage is the usage of a non-stream Responses answer: what the
+// upstream reported or, where it reported none (or a bare zero), an estimate —
+// the input from the request, the output from the answer's text — as the
+// gateway's /v1/responses books a turn it has no usage for. A row that reads
+// like a measured zero would bill a turn the upstream did run at nothing.
+func pgNonStreamUsage(usage pgResponsesUsage, req *PlaygroundResponsesRequest, body []byte) pgResponsesUsage {
+	if usage.measured && (usage.inputTokens != 0 || usage.outputTokens != 0) {
+		return usage
+	}
+	var output token.Tally
+	output.Add(pgExtractResponsesText(body))
+	return pgEstimatedUsage(req, &output)
+}
+
 // responsesCompletedKey holds the terminal response.completed payload a
 // passthrough stream (3A) relay saw: the relay copies bytes through without
 // deserializing, so this is the one place its usage can be read from.
@@ -174,6 +195,7 @@ func priceResponsesUsage(c *gin.Context, rawBody []byte, route *router.RouteResu
 	return &service.CacheCost{Full: cost.TokenCost*cost.TierMult + discount, Cost: cost.TotalCost, Discount: discount},
 		&playgroundUsageExtra{ReasoningTokens: u.reasoningTokens, CacheCreation1hTokens: u.cacheCreation1h, ServiceTier: billing.ServiceTier, ToolsUsed: tools,
 			EngineCacheCreatedTokens: u.engineCacheCreated,
+			TokensEstimated:          u.estimated,
 			// The settlement's own inputs, for the billing lines.
 			PricingInputs: service.TokenPricingInputs(cachePricing, cost.TierMult).
 				WithTools(service.BuiltinToolFees(billing.Executed, pricingRules.ToolPrices))}

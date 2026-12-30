@@ -37,17 +37,10 @@ func guardrailUnavailable() guardrailRejection {
 // markRefused turns the usage row of a delivered response into the row of a
 // refused one: the same tokens and cost, the refusal's status, and — in the
 // terms the usage middleware types an unanswered status by — what decided it.
+// The status and the error fields are service.MarkGuardrailRefusal, which the
+// console's playground writes its refused rows through as well.
 func (r guardrailRejection) markRefused(entry *service.UsageEntry) {
-	entry.StatusCode = r.status
-	entry.ErrorType = "other"
-	switch r.status {
-	case http.StatusBadRequest:
-		entry.ErrorType = "bad_request"
-	case http.StatusServiceUnavailable:
-		entry.ErrorType = "service_unavailable"
-	}
-	entry.ErrorMessage = r.message
-	entry.ErrorStage = "guardrail"
+	service.MarkGuardrailRefusal(entry, r.status, r.message)
 	entry.GuardrailTriggered = r.rule != ""
 	entry.GuardrailRule = r.rule
 }

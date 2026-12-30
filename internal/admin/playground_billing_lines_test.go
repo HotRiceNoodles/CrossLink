@@ -411,9 +411,11 @@ func TestPlaygroundResponses_ContextTierFollowsTheReportedTokens(t *testing.T) {
 	}
 }
 
-// A Responses stream cut before its terminal event measured nothing: the row
-// is written with no cost, and it has no lines — nothing to split.
-func TestPlaygroundResponses_BillingLines_NoneWhereNothingWasMeasured(t *testing.T) {
+// A Responses stream cut before its terminal event reports no usage — it rides
+// the terminal event. The turn is estimated, as the gateway's /v1/responses
+// estimates a turn it has no usage for: the row carries the estimate, and its
+// lines split it, each marked estimated.
+func TestPlaygroundResponses_BillingLines_OfAnEstimatedTurn(t *testing.T) {
 	h, db := newResponsesPlayground(t, pgRespCutStream, pgRespExtra)
 	withLinesTable(t, db)
 	c, w := responsesContext(t, `{"model":"test-model","input":"hi","stream":true,"service_tier":"priority"}`)
@@ -421,8 +423,15 @@ func TestPlaygroundResponses_BillingLines_NoneWhereNothingWasMeasured(t *testing
 	require.Equal(t, http.StatusOK, w.Code)
 
 	row := playgroundRowOf(t, db)
-	assert.Zero(t, row.Cost)
-	assert.Empty(t, playgroundLinesOf(t, db, row))
+	assert.True(t, row.TokensEstimated, "the row says its tokens are the gateway's estimate")
+	assert.Equal(t, 1, row.InputTokens, "the input, as asked: token.Estimate(`\"hi\"`)")
+	assert.Equal(t, 0, row.OutputTokens, "the cut stream carried no text")
+	assert.Greater(t, row.Cost, 0.0, "the turn is priced like any other")
+	lines := playgroundLinesOf(t, db, row)
+	for _, l := range lines {
+		assert.Contains(t, string(l.Attrs), `"estimated":true`, l.Meter)
+	}
+	assertLinesSumToRow(t, row, lines)
 }
 
 // pgLinesImageProvider generates as many images as asked for; the mapping

@@ -263,12 +263,23 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	latencyMs := time.Since(start).Milliseconds()
 	pn := result.Route.ProviderRow.Name
 	cacheRead, cacheCreation := promptCacheTokens(resp.Usage.PromptTokensDetails, resp.Usage.PromptCacheHitTokens, resp.Usage.CacheCreationTokens)
+	// An answer the upstream reports no usage for is estimated, as the gateway's
+	// chat handler estimates it, each side on its own: the input from the request,
+	// the output from the answer. A row that reads like a measured zero would
+	// bill a turn the upstream did run at nothing.
+	inTok, outTok, estimated := resp.Usage.PromptTokens, resp.Usage.CompletionTokens, false
+	if inTok == 0 && openaiReq.Messages != nil {
+		inTok, estimated = service.EstimateChatInputTokens(openaiReq), true
+	}
+	if outTok == 0 {
+		outTok, estimated = domain.EstimateOutputTokens(resp), true
+	}
 	// A pricing rule's context tier is chosen at routing on an estimate of the
 	// prompt, which a playground request carries none of: re-run it with the
-	// tokens the upstream reported, as /v1/chat/completions does, so the row,
+	// tokens the turn is booked on, as /v1/chat/completions does, so the row,
 	// the org budget and the console all bill the request the same.
-	result.Route.Reprice(resp.Usage.PromptTokens)
-	cc := playgroundCacheCostWithTTL(result.Route, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, resp.Usage.CacheCreation1hTokens())
+	result.Route.Reprice(inTok)
+	cc := playgroundCacheCostWithTTL(result.Route, inTok, outTok, cacheRead, cacheCreation, resp.Usage.CacheCreation1hTokens())
 	// Reasoning is a subset of output tokens; it is recorded for observability
 	// only and never added on top of the output count.
 	chatExtra := &playgroundUsageExtra{
@@ -276,6 +287,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 		CacheCreation1hTokens: resp.Usage.CacheCreation1hTokens(),
 		// What the engine's KV prefix cache wrote: recorded, never priced.
 		EngineCacheCreatedTokens: resp.Usage.CreatedCacheTokens(),
+		TokensEstimated:          estimated,
 	}
 
 	// Response-side guardrail check
@@ -297,8 +309,32 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 				OrgID:     orgID,
 				Prompt:    guardLastUserText(req.Messages),
 			})
+			// refuse answers the console with a refusal, with the status and the
+			// message the row then carries (see pgRefuse), and writes the turn:
+			// the upstream tokens were already consumed, so it is recorded — and
+			// booked on the request as a delivered answer is booked — before
+			// returning, whoever gets to see the answer.
+			refuseAnswer := func(status int, kind, message, rule string, truncated bool) {
+				pgRefuse(c, status, message)
+				publishPlaygroundUsage(c, result.Route, inTok, outTok, cc)
+				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq,
+					inTok, outTok, cacheRead, cacheCreation, &cc, chatExtra,
+					result.Route, pn, latencyMs, 0, result.FallbackCount, totalRetries,
+					true, rule, truncated, "", pgRefusalOf(c), "")
+				c.JSON(status, gin.H{"error": gin.H{"type": kind, "message": message}})
+			}
 			if grErr != nil {
-				slog.Warn("playground: guardrail response check failed", "error", grErr)
+				if h.guardrailSvc.IsFailOpen() {
+					slog.Warn("playground: guardrail response check failed, fail-open", "error", grErr)
+				} else {
+					// Fail-closed: an answer that could not be verified is not
+					// delivered — /v1/chat/completions refuses it the same way.
+					slog.Error("playground: guardrail response check failed", "error", grErr)
+					c.Set("guardrail_triggered", true)
+					c.Set("guardrail_rule", "guardrail_unavailable")
+					refuseAnswer(http.StatusServiceUnavailable, "guardrail_error", "guardrail service unavailable", "guardrail_unavailable", false)
+					return
+				}
 			}
 			// Partial coverage surfaced for usage/security observability.
 			if grResult != nil && grResult.Truncated {
@@ -306,16 +342,11 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 			}
 			if grErr == nil && grResult != nil {
 				if grResult.Blocked && (grResult.Action == "block" || grResult.Action == "review") {
-					// Upstream tokens were already consumed — record usage before returning.
-					go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq,
-						resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
-						result.Route, pn, latencyMs, 0, result.FallbackCount, totalRetries,
-						true, grResult.RuleName, grResult.Truncated, "")
 					reason := "blocked by guardrail"
 					if grResult.Reason != "" {
 						reason = grResult.Reason
 					}
-					c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "guardrail_blocked", "message": reason}})
+					refuseAnswer(http.StatusBadRequest, "guardrail_blocked", reason, grResult.RuleName, grResult.Truncated)
 					return
 				}
 				if grResult.Action == "mask" && grResult.MaskedContent != "" {
@@ -334,14 +365,7 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 		}
 	}
 
-	c.Set("provider", pn)
-	c.Set("input_tokens", resp.Usage.PromptTokens)
-	c.Set("output_tokens", resp.Usage.CompletionTokens)
-	c.Set("input_price", result.Route.InputPrice)
-	c.Set("output_price", result.Route.OutputPrice)
-	// The budget middleware charges this number, so the org budget and the
-	// usage row agree (it would otherwise price the tokens at list).
-	c.Set("cost", cc.Cost)
+	publishPlaygroundUsage(c, result.Route, inTok, outTok, cc)
 
 	var respText string
 	if len(resp.Choices) > 0 {
@@ -351,8 +375,8 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 	sessionID := c.GetHeader("X-Session-ID")
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
-	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, cacheRead, cacheCreation, &cc, chatExtra,
-		result.Route, pn, latencyMs, 0, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText)
+	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, inTok, outTok, cacheRead, cacheCreation, &cc, chatExtra,
+		result.Route, pn, latencyMs, 0, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, respText, nil, "")
 
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
@@ -360,7 +384,8 @@ func (h *PlaygroundHandler) Chat(c *gin.Context) {
 			"model":    result.Route.ProviderModel,
 			"provider": pn,
 			"tokens": gin.H{
-				"input": resp.Usage.PromptTokens, "output": resp.Usage.CompletionTokens,
+				// What the row is booked on: the upstream's counts, or the estimate.
+				"input": inTok, "output": outTok,
 				// prompt-cache and reasoning counters the row is settled on (subsets of input / output)
 				"cache_read_tokens": cacheRead, "cache_creation_tokens": cacheCreation,
 				"reasoning_tokens": chatExtra.ReasoningTokens,
@@ -508,6 +533,28 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 			outputTally.Add(tc.Function.Arguments)
 		}
 	}
+	// streamWrapper is the output guardrail's wrapper over the upstream's
+	// stream, when the guardrail is on. It sees every frame, whatever it then
+	// does with them; unreleasedOutput counts what it saw and the loop never
+	// took.
+	var streamWrapper *guardrail.StreamGuardrailWrapper
+	var unreleasedOutput int
+	// takeWrapperAccounting books what the wrapper saw and the loop never
+	// took. Under strict inspection the wrapper holds every frame back until
+	// one check at the end, and a stream that broke off first — the client
+	// left, the upstream cut it — never gets there: the frames are dropped,
+	// the usage frame among them (it is the upstream's last). The upstream
+	// generated and billed that output all the same, and reported what it
+	// could: both are on the wrapper, and the turn is booked on them — the
+	// reported usage first, an estimate of everything the stream carried
+	// otherwise. As the gateway's chat stream books it.
+	takeWrapperAccounting := func() {
+		if streamWrapper == nil {
+			return
+		}
+		consume(streamWrapper.Usage(), domain.OpenAIChunkDelta{})
+		unreleasedOutput = max(unreleasedOutput, streamWrapper.OutputEstimate())
+	}
 	// The clock of the time to first token starts with the first thing the model
 	// wrote (the gateway's own rule for it), and is taken when the delta reaches
 	// the gateway — before the client is written to, so a slow reader does not
@@ -519,17 +566,23 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	}
 
 	if h.guardrailSvc != nil && h.guardrailSvc.IsEnabled() {
-		wrapper := guardrail.NewStreamGuardrailWrapper(result.StreamCh, h.guardrailSvc, req.Model, 0, c.GetInt64("team_id"), orgID, c.Request.Context())
-		wrapper.SetTurnPrompt(guardLastUserText(req.Messages))
+		streamWrapper = guardrail.NewStreamGuardrailWrapper(result.StreamCh, h.guardrailSvc, req.Model, 0, c.GetInt64("team_id"), orgID, c.Request.Context())
+		streamWrapper.SetTurnPrompt(guardLastUserText(req.Messages))
 	guardLoop:
 		for {
 			select {
 			case <-ctxDone:
-				slog.Info("playground: client disconnected during stream", "model", req.Model)
+				if pgStreamStoppedByOutputGate(c) {
+					// The route's output gate stopped the stream where it was
+					// written and cancelled the request (incremental mode).
+					slog.Info("playground: stream stopped by the output guardrail", "model", req.Model)
+				} else {
+					slog.Info("playground: client disconnected during stream", "model", req.Model)
+				}
 				break guardLoop
 			default:
 			}
-			sr := wrapper.Next(c.Request.Context())
+			sr := streamWrapper.Next(c.Request.Context())
 			if sr.Done {
 				break
 			}
@@ -560,18 +613,31 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 				// The guardrail refuses the answer, not what it cost: its usage
 				// frame may have been buffered with the content now discarded, and
 				// what it never released still counts as generated.
-				consume(wrapper.Usage(), domain.OpenAIChunkDelta{})
-				outTok := outputTokens
+				takeWrapperAccounting()
+				// Fallback to estimation when no usage frame arrived, as at the
+				// end of this handler: the output from everything the upstream
+				// produced, released or not; the input from the request.
+				outTok, estimated := outputTokens, false
 				if outTok == 0 {
-					outTok = max(outputTally.Estimate(), wrapper.OutputEstimate())
+					outTok = max(outputTally.Estimate(), unreleasedOutput)
+					estimated = true
+				}
+				if inputTokens == 0 && openaiReq.Messages != nil {
+					inputTokens = service.EstimateChatInputTokens(openaiReq)
+					estimated = true
 				}
 				result.Route.Reprice(inputTokens)
 				cc := playgroundCacheCost(result.Route, inputTokens, outTok, cacheRead, cacheCreation)
+				// Booked on the request as a delivered stream is (see the end of
+				// this handler): the upstream generated and billed it all the same.
+				publishPlaygroundUsage(c, result.Route, inputTokens, outTok, cc)
+				// Refused: the row says how the stream ended (see pgRefusal).
+				pgRefuseStream(c)
 				_, _, grTrunc := guardrailContext(c)
 				go h.logUsage(c.GetHeader("X-Session-ID"), orgID, c.GetInt64("team_id"), middleware.UsageAttribution(c), openaiReq, inputTokens, outTok, cacheRead, cacheCreation, &cc,
-					&playgroundUsageExtra{ReasoningTokens: reasoningTokens, EngineCacheCreatedTokens: engineCacheCreated},
+					&playgroundUsageExtra{ReasoningTokens: reasoningTokens, EngineCacheCreatedTokens: engineCacheCreated, TokensEstimated: estimated},
 					result.Route, pn, time.Since(start).Milliseconds(), playgroundFirstTokenMs(c), result.FallbackCount, totalRetries,
-					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String())
+					true, sr.Blocked.RuleName, grTrunc, modelRespBuf.String(), pgRefusalOf(c), "")
 				return
 			}
 			chunk := sr.Chunk
@@ -631,19 +697,44 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 		}
 	}
 
+	// A stream the route's output gate stopped (incremental mode) comes out of
+	// the loop the way a client that left does: the gate failed a write and
+	// cancelled the request. The console already has its refusal; the row says
+	// the guardrail ended the stream (see pgRefusal), not that it broke off.
+	takeWrapperAccounting()
+
+	stoppedByGate := !gotDone && pgStreamStoppedByOutputGate(c)
+	if stoppedByGate {
+		pgRefuseStream(c)
+	}
+
 	// An upstream stream that ended without [DONE] is a truncation, not a
 	// completion: name it (same marker the gateway's /v1/chat/completions
 	// emits) instead of closing with a [DONE] that would precede the usage
 	// event and be repeated after it. The single [DONE] is sent last.
-	if !gotDone {
+	if !gotDone && !stoppedByGate {
 		slog.Warn("playground: stream disconnected mid-stream", "model", req.Model)
 		fmt.Fprintf(c.Writer, "data: %s\n\n", `{"error":{"type":"stream_interrupted","message":"upstream stream ended unexpectedly"}}`)
 		flusher.Flush()
 	}
 
-	// Fallback to estimation if provider did not return usage
+	// How the stream ended, for the row — as the gateway's chat stream names it
+	// (model.StreamEndOf): whole, cut by the upstream, or abandoned by the client.
+	// A refusal noted above says the guardrail stopped it instead.
+	pgStreamEnded(c, gotDone, !gotDone && !stoppedByGate && c.Request.Context().Err() != nil)
+
+	// Fallback to estimation when the upstream's usage frame did not arrive —
+	// it is its last message, so a stream that ends before it reported none.
+	// As the gateway's stream does: the output from the text the upstream
+	// produced, the input from the request. Either makes the row an estimate.
+	estimated := false
 	if outputTokens == 0 {
-		outputTokens = outputTally.Estimate()
+		outputTokens = max(outputTally.Estimate(), unreleasedOutput)
+		estimated = true
+	}
+	if inputTokens == 0 && openaiReq.Messages != nil {
+		inputTokens = service.EstimateChatInputTokens(openaiReq)
+		estimated = true
 	}
 	latencyMs := time.Since(start).Milliseconds()
 	firstTokenMs := playgroundFirstTokenMs(c)
@@ -653,11 +744,7 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	// discounts included).
 	result.Route.Reprice(inputTokens)
 	cc := playgroundCacheCostWithTTL(result.Route, inputTokens, outputTokens, cacheRead, cacheCreation, cacheCreation1h)
-	// The budget middleware charges this number, so the org budget and the
-	// usage row agree (it would otherwise price the tokens at list).
-	c.Set("cost", cc.Cost)
-	c.Set("input_price", result.Route.InputPrice)
-	c.Set("output_price", result.Route.OutputPrice)
+	publishPlaygroundUsage(c, result.Route, inputTokens, outputTokens, cc)
 
 	// Send usage metadata before [DONE]
 	usageData, _ := json.Marshal(map[string]any{
@@ -686,15 +773,14 @@ func (h *PlaygroundHandler) StreamChat(c *gin.Context) {
 	fmt.Fprintln(c.Writer)
 	flusher.Flush()
 
-	c.Set("input_tokens", inputTokens)
-	c.Set("output_tokens", outputTokens)
-
 	sessionID := c.GetHeader("X-Session-ID")
 	teamID := c.GetInt64("team_id")
 	grTriggered, grRule, grTruncated := guardrailContext(c)
+	// Read here, not in the goroutine: the request is left once this returns.
+	refused, streamEnd := pgRefusalOf(c), pgStreamEndOf(c)
 	go h.logUsage(sessionID, orgID, teamID, middleware.UsageAttribution(c), openaiReq, inputTokens, outputTokens, cacheRead, cacheCreation, &cc,
-		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h, EngineCacheCreatedTokens: engineCacheCreated},
-		result.Route, pn, latencyMs, firstTokenMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String())
+		&playgroundUsageExtra{ReasoningTokens: reasoningTokens, CacheCreation1hTokens: cacheCreation1h, EngineCacheCreatedTokens: engineCacheCreated, TokensEstimated: estimated},
+		result.Route, pn, latencyMs, firstTokenMs, result.FallbackCount, totalRetries, grTriggered, grRule, grTruncated, modelRespBuf.String(), refused, streamEnd)
 }
 
 // reasoningTokensOf reads the reasoning subset of an upstream completion
@@ -741,6 +827,26 @@ func playgroundChatCachePricing(route *router.RouteResult) service.CachePricing 
 	return service.CachePricingOf(service.DefaultCachePricing("openai"), route.ExtraConfig)
 }
 
+// publishPlaygroundUsage books on the request context what a playground chat
+// request cost: the tokens, the route's prices and the priced cost — the
+// numbers its usage row carries. The budget middleware that runs after the
+// handler (middleware.AdminReportBudgetUsage) charges what the context says,
+// so a request the handler does not book here is free to the org and team
+// budgets however much its row says. Every chat path books the same way, a
+// delivered answer and one the output guardrail refuses alike: the upstream
+// generated and billed both, and the gateway's handlers book a refused answer
+// the same way.
+func publishPlaygroundUsage(c *gin.Context, route *router.RouteResult, inputTokens, outputTokens int, cost service.CacheCost) {
+	c.Set("provider", route.ProviderRow.Name)
+	c.Set("input_tokens", inputTokens)
+	c.Set("output_tokens", outputTokens)
+	c.Set("input_price", route.InputPrice)
+	c.Set("output_price", route.OutputPrice)
+	// The budget middleware charges this number, so the org budget and the
+	// usage row agree (it would otherwise price the tokens at list).
+	c.Set("cost", cost.Cost)
+}
+
 // playgroundPricingInputs is what the billing lines need to split a
 // playground row's cost (service.BuildBillingLines). A chat row is priced as
 // playgroundCacheCostWithTTL prices it, at no service tier; a Responses row
@@ -781,6 +887,12 @@ func (h *PlaygroundHandler) logUsage(
 	guardrailTriggered bool, guardrailRule string,
 	guardrailTruncated bool,
 	modelResponse string,
+	// refused says the output guardrail refused the answer; nil for a
+	// delivered one (see pgRefusal).
+	refused *pgRefusal,
+	// streamEnd is how a stream ended (model.StreamEndOf); "" for a non-stream
+	// request. Read off the request before it is left (pgStreamEndOf).
+	streamEnd string,
 ) {
 	defer func() { recover() }()
 
@@ -815,6 +927,7 @@ func (h *PlaygroundHandler) logUsage(
 		entry.ReasoningTokens = extra.ReasoningTokens
 		entry.CacheCreation1hTokens = extra.CacheCreation1hTokens
 		entry.EngineCacheCreatedTokens = extra.EngineCacheCreatedTokens
+		entry.TokensEstimated = extra.TokensEstimated
 		entry.ServiceTier = extra.ServiceTier
 		entry.ToolsUsed = extra.ToolsUsed
 	}
@@ -824,6 +937,12 @@ func (h *PlaygroundHandler) logUsage(
 	}
 	if guardrailTruncated {
 		entry.GuardrailTruncated = true
+	}
+	if refused != nil {
+		// Refused, not delivered: the row says so the way a gateway's does.
+		refused.applyTo(entry)
+	} else if streamEnd != "" {
+		entry.StreamEnd = streamEnd
 	}
 	if h.usageSvc.IsContentLogEnabled() {
 		entry.UserMessage = truncateMessages(req.Messages)

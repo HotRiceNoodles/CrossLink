@@ -12,6 +12,7 @@ import (
 
 	"github.com/crosslink/internal/domain"
 	"github.com/crosslink/internal/guardrail"
+	"github.com/crosslink/internal/model"
 	"github.com/crosslink/internal/provider"
 	"github.com/crosslink/internal/service"
 	"github.com/gin-gonic/gin"
@@ -122,8 +123,8 @@ func TestPlaygroundResponses_TranslatedStream_EndsWithAUsageEvent(t *testing.T) 
 
 // A stream the upstream cut before its terminal event still tells the console
 // what the turn took — as the chat stream does for a stream that broke off —
-// after the event that says so. The row is written as before, with nothing
-// measured, and still times the first token that did arrive.
+// after the event that says so. It reports no usage, so the turn is the
+// gateway's estimate, and still times the first token that did arrive.
 func TestPlaygroundResponses_PassthroughStreamCutShort_StillEndsWithAUsageEvent(t *testing.T) {
 	t.Parallel()
 	up := &pgSlowStartResponses{
@@ -139,11 +140,14 @@ func TestPlaygroundResponses_PassthroughStreamCutShort_StillEndsWithAUsageEvent(
 	body := w.Body.String()
 	require.Contains(t, body, "upstream stream ended before completion")
 	row := waitForPlaygroundRow(t, db)
-	assert.Equal(t, 0, row.OutputTokens, "a stream cut before its terminal event measured nothing")
+	assert.True(t, row.TokensEstimated, "a stream cut before its terminal event is estimated")
+	assert.Equal(t, 1, row.OutputTokens, "the text the upstream did produce: token.Estimate(\"Hello\")")
+	assert.Equal(t, model.StreamEndInterrupted, row.StreamEnd)
 	require.NotNil(t, row.FirstTokenMs, "the first token that did arrive is timed")
 	ev, at := playgroundResponsesUsageEvent(t, body)
 	assert.Equal(t, *row.FirstTokenMs, *ev.FirstTokenMs, "the console is told what the row records")
-	assert.Equal(t, 0, ev.Output, "nothing was measured")
+	assert.Equal(t, row.InputTokens, ev.Input, "as for the tokens")
+	assert.Equal(t, row.OutputTokens, ev.Output)
 	assert.Equal(t, "fake", ev.Provider)
 	assert.Greater(t, at, strings.Index(body, `"type":"stream_error"`), "it follows the event that ends the stream for the client")
 }

@@ -220,9 +220,11 @@ func TestPlaygroundResponses_TranslatedStream_RecordsCacheReadAndWrite(t *testin
 	assert.InDelta(t, pgRespDiscount, *row.CacheDiscount, 1e-12)
 }
 
-// A stream cut before its terminal event measured nothing: the row is written as
-// before, without token counts, cost or discount.
-func TestPlaygroundResponses_StreamCutBeforeCompletion_RecordsNoUsage(t *testing.T) {
+// A stream cut before its terminal event reports no usage — the usage rides
+// the terminal event. The turn is estimated, as the gateway's /v1/responses
+// estimates a turn it has no usage for: the row carries the estimate, says so,
+// and says how the stream ended.
+func TestPlaygroundResponses_StreamCutBeforeCompletion_RecordsAnEstimate(t *testing.T) {
 	t.Parallel()
 	h, db := newResponsesPlayground(t, pgRespCutStream, pgRespExtra)
 	c, w := responsesContext(t, `{"model":"test-model","input":"hi","stream":true,"service_tier":"priority"}`)
@@ -232,11 +234,12 @@ func TestPlaygroundResponses_StreamCutBeforeCompletion_RecordsNoUsage(t *testing
 	assert.Equal(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	assert.Contains(t, w.Body.String(), "upstream stream ended before completion")
 	_, hasCost := c.Get("cost")
-	assert.False(t, hasCost, "nothing measured, nothing charged")
+	assert.True(t, hasCost, "the turn is booked on the estimate")
 	row := waitForPlaygroundRow(t, db)
-	assert.Equal(t, 0, row.InputTokens)
-	assert.Equal(t, 0, row.OutputTokens)
-	assert.Nil(t, row.CacheDiscount)
+	assert.True(t, row.TokensEstimated, "the row says its tokens are the gateway's estimate")
+	assert.Equal(t, 1, row.InputTokens, "the input, as asked")
+	assert.Equal(t, 0, row.OutputTokens, "the cut stream carried no text")
+	assert.Equal(t, model.StreamEndInterrupted, row.StreamEnd)
 }
 
 func TestPGResponsesUsageFromPayload(t *testing.T) {
